@@ -1935,6 +1935,90 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   } finally { fs.writeFileSync(world, original); }
 };
 
+gapTests['restart-placement'] = async () => {
+  const original = fs.readFileSync(world, 'utf8');
+  try {
+    for (const deferred of [false, true]) {
+      const name = `return-unlocked-${deferred}`, f = joinSpaceFixture(name), old = f.spawn('old');
+      f.done(old);
+      if (deferred) {
+        f.guest(old); assert.equal(f.call(['finish', old.id]).code, 0); f.leave();
+      }
+      f.save({ ...f.task(old.id), via: 'delivery' });
+      const ready = path.join(f.dir, 'return-ready'), release = path.join(f.dir, 'return-release'), tool = path.join(f.dir, 'delivery.mjs');
+      fs.writeFileSync(tool, `import fs from 'node:fs';import {spawnSync} from 'node:child_process';
+fs.writeFileSync(${JSON.stringify(ready)},'ready');const end=Date.now()+60000;
+while(!fs.existsSync(${JSON.stringify(release)})){if(Date.now()>end)process.exit(99);Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}
+const result=spawnSync('git',['-C',${JSON.stringify(f.repo)},'worktree','remove','--force',process.argv[3]],{encoding:'utf8'});process.exitCode=result.status;`);
+      const pending = projectProcess(f, deferred ? ['start'] : ['finish', old.id], { terminal: `owner-spaces-${name}`, env: { ...f.env, CREW_TOOL_DELIVERY: tool } });
+      try {
+        await until(() => fs.existsSync(ready));
+        assert.ok(!fs.existsSync(path.join(f.home, 'worker-spaces.lock')), 'Slow immediate and swept copy returns must leave placement free');
+        const next = f.spawn('during-return'); assert.equal(f.task(next.id).state, 'working');
+        const duplicate = f.call(['finish', old.id]); assert.notEqual(duplicate.code, 0, duplicate.out);
+        assert.ok(fs.existsSync(old.worktree), 'A competing finish cannot return the same copy twice');
+        fs.writeFileSync(release, 'go'); const result = await pending.result; assert.equal(result.code, 0, result.out);
+        assert.ok(!f.task(old.id).copyToReturn); assert.ok(!fs.existsSync(old.worktree));
+      } finally { fs.writeFileSync(release, 'go'); await pending.result; }
+    }
+  } finally { fs.writeFileSync(world, original); }
+};
+
+gapTests['restart-gate-retry'] = async () => {
+  const original = fs.readFileSync(world, 'utf8');
+  try {
+    for (const action of ['spawn', 'relaunch', 'review', '_launch-check']) {
+      const f = joinSpaceFixture(`restart-retry-${action.replace('_', '')}`), old = f.spawn('old', 'demo', ['--kind', 'ship']);
+      if (action === 'review') f.done(old);
+      const lock = path.join(f.home, 'worker-spaces.lock'), token = 'owner-11111111-1111-4111-8111-111111111111.json';
+      fs.mkdirSync(lock); fs.writeFileSync(path.join(lock, token), JSON.stringify(spawnerIdentity()));
+      const ready = path.join(f.dir, 'retry-ready'), script = path.join(f.dir, 'retry.mjs');
+      // Advance past the old two-second foreground / thirty-second launch-check
+      // limit without sleeping. A second attempt must still wait for this owner.
+      fs.writeFileSync(script, `import fs from 'node:fs';const rename=fs.renameSync,clock=Date.now;let offset=0,attempts=0;Date.now=()=>clock()+offset;
+fs.renameSync=(from,to,...args)=>{if(to===${JSON.stringify(lock)}){if(++attempts===2)fs.writeFileSync(${JSON.stringify(ready)},'retry');try{return rename(from,to,...args);}catch(error){offset=${action === '_launch-check' ? 31000 : 2500};throw error;}}return rename(from,to,...args);};
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+      const args = action === 'spawn' ? ['spawn', 'new', '--project', 'demo', '--agent', 'pi', 'Count.']
+        : action === '_launch-check' ? [action, old.id, old.terminalLaunches.at(-1).nonce]
+        : [action, old.id, '--agent', 'pi', '--model', 'replacement'];
+      const pending = projectProcess(f, args, { script, terminal: `owner-spaces-restart-retry-${action.replace('_', '')}`, cwd: action === '_launch-check' ? old.worktree : f.home, env: f.env });
+      try {
+        await until(() => fs.existsSync(ready) || pending.child.exitCode !== null);
+        assert.ok(fs.existsSync(ready), `${action} must retry beyond its old contention deadline`);
+        fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock);
+        const result = await pending.result; assert.equal(result.code, 0, result.out);
+      } finally {
+        if (fs.existsSync(path.join(lock, token))) { fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock); }
+        await pending.result;
+      }
+    }
+  } finally { fs.writeFileSync(world, original); }
+};
+
+gapTests['restart-recovery'] = () => {
+  const original = fs.readFileSync(world, 'utf8');
+  try {
+    const f = joinSpaceFixture('restart-recovery'), ended = f.spawn('ended'), reported = f.spawn('reported'), live = f.spawn('live');
+    f.done(reported); setTerminal(ended.terminal, { state: 'finished' }); setTerminal(reported.terminal, { state: 'finished' });
+    const identity = spawnerIdentity(), dead = { ...identity, pid: 99999999 };
+    const candidates = ['dead', 'live', 'unknown'].map((name, i) => {
+      const dir = path.join(f.home, `.worker-spaces.lock-${name}`); fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'owner-11111111-1111-4111-8111-111111111111.json'), JSON.stringify([dead, identity, { ...dead, started: 'unknown' }][i]));
+      return dir;
+    });
+    const gate = path.join(f.home, 'worker-spaces.lock'); fs.mkdirSync(gate);
+    fs.writeFileSync(path.join(gate, 'owner-22222222-2222-4222-8222-222222222222.json'), JSON.stringify(dead));
+    const result = f.call(['start']); assert.equal(result.code, 0, result.out);
+    assert.ok(!fs.existsSync(candidates[0]), 'Start removes a provably dead private placement candidate');
+    assert.ok(fs.existsSync(candidates[1]) && fs.existsSync(candidates[2]), 'Live and unverifiable candidates stay protected');
+    assert.equal(f.task(ended.id).state, 'failed'); assert.match(result.out, /crew relaunch ended/);
+    assert.equal(f.task(reported.id).state, 'reported', 'Restart preserves completed reports');
+    assert.equal(f.task(live.id).state, 'working', 'Restart does not replace a live worker');
+    const resumed = f.call(['relaunch', ended.id, '--agent', 'pi', '--model', 'resumed']); assert.equal(resumed.code, 0, resumed.out);
+    assert.equal(f.task(ended.id).state, 'working'); assert.notEqual(f.task(ended.id).terminal, ended.terminal);
+  } finally { fs.writeFileSync(world, original); }
+};
+
 gapTests['finish-contention'] = async () => {
   for (const change of ['none', 'tell', 'relaunch']) {
     const f = joinSpaceFixture(`finish-settle-${change}`), old = f.spawn('old'), other = f.spawn('other');
@@ -2140,7 +2224,7 @@ gapTests['launch-commandline'] = () => {
       // not merely its first assignment. No actual agent is executed here.
       const blocked = line.replace(check, 'false').replaceAll(shq(harness), "printf 'AGENT_RAN'").replace('exec bash --login -i', ':');
       const denied = spawnSync(bash, ['--noprofile', '--norc', '-c', blocked], { cwd: task.worktree, encoding: 'utf8', env: { ...process.env, HOME: fakeUser, USERPROFILE: fakeUser, TMPDIR: root } });
-      assert.equal(denied.status, 0, denied.stderr); assert.equal(denied.stdout, '', 'No agent/fallback executes after nonce denial');
+      assert.notEqual(denied.status, 0, 'Denied authorization must end the terminal, not leave an idle working shell'); assert.equal(denied.stdout, '', 'No agent/fallback executes after nonce denial');
     }
     assert.equal(fs.readFileSync(claudeConfig, 'utf8'), sharedConfig, 'Focused launches cannot leak Claude trust entries into the main suite');
   } finally { fs.writeFileSync(world, before); }
@@ -5711,7 +5795,7 @@ try {
   assert.equal(call[call.indexOf('--cwd') + 1], slash(wt));
   const line = call.at(-1);
   assert.ok(line.includes(`PATH=${shq(bashPath(path.join(here, 'bin')))}`), 'Workers use this root-layout tool bin');
-  assert.match(line, /^export CREW_HOME='[^']+' CREW_TASK='t1' PATH='[^']+\/bin':"\$PATH"; '[^']+' '[^']+\/crew\.mjs' _launch-check 't1' '[a-f0-9-]{36}' && \{ 'pi' 'Read the brief at [^']+brief\.md and carry it out exactly\.'; \}; exec bash --login -i$/);
+  assert.match(line, /^export CREW_HOME='[^']+' CREW_TASK='t1' PATH='[^']+\/bin':"\$PATH"; '[^']+' '[^']+\/crew\.mjs' _launch-check 't1' '[a-f0-9-]{36}' \|\| exit \$\?; \{ 'pi' 'Read the brief at [^']+brief\.md and carry it out exactly\.'; \}; exec bash --login -i$/);
   assert.equal(crew(['spawn', 't1', '--project', 'demo', 'again'], { terminal: 'c1' }).code, 2, 'An id is used once');
 
   // Done: only the task's own terminal, and only with a report.

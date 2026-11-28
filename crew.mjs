@@ -499,6 +499,25 @@ function recoverPreparingTask(h, task) {
 function lastReceipt(file) {
   try { return JSON.parse(lastLine(fs.readFileSync(file, 'utf8'))); } catch { return null; }
 }
+// Crashes can leave unpublished or retired private candidates. Only complete
+// claims with proven OS-instance death are disposable; never age/PID guesses.
+function cleanPlacementCandidates(h) {
+  for (const name of fs.readdirSync(h.dir).filter(name => /^\.worker-spaces\.lock-[a-zA-Z0-9]+$/.test(name))) {
+    const dir = path.join(h.dir, name);
+    try {
+      const stat = fs.lstatSync(dir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      const files = fs.readdirSync(dir);
+      if (files.length !== 1 || !/^owner-[a-f0-9-]+\.json$/.test(files[0])) continue;
+      const file = path.join(dir, files[0]);
+      if (spawnerState(readJson(file)) !== 'dead') continue;
+      fs.unlinkSync(file);
+      fs.rmdirSync(dir); // never recursively delete a shared or ambiguous path
+    } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+}
 const placementGates = new Set();
 function withPlacementGate(h, action, options = {}) {
   // Exported task helpers also accept the longstanding minimal { tasks } home.
@@ -521,7 +540,7 @@ function withPlacementGate(h, action, options = {}) {
       }
     }
     return action();
-  }, options);
+  }, { waitMs: 10000, ...options });
 }
 function withOwnedProcessLock(lock, action, { observation = false, waitMs = 2000, reentrant = true, busyCode = 4, busyMessage } = {}) {
   if (reentrant && placementGates.has(lock)) return action();
@@ -1300,6 +1319,16 @@ function cmdStart() {
     fs.writeFileSync(rules, COORDINATOR_RULES);
     console.log(`the coordinator rules changed with this crew version: read ${slash(rules)} again before going on`);
   }
+  withPlacementGate(h, () => cleanPlacementCandidates(h));
+  for (const task of allTasks(h).filter(t => t.state === 'working' && t.terminal)) {
+    const seen = probe(task.terminal).state;
+    if (!['absent', 'finished'].includes(seen)) continue;
+    taskTransaction(h, task.id, current => {
+      if (!sameWorker(current, task)) return;
+      writeJson(taskFile(h, task.id), { ...current, state: 'failed', error: ENDED_WITHOUT_REPORT, failed: now(), updated: now() });
+      console.log(`worker ${task.id} ended without a report; resume with CREW_HOME=${shq(slash(h.dir))} crew relaunch ${task.id} [who]`);
+    });
+  }
   const open = allTasks(h).filter(t => t.state !== 'closed');
   console.log(`you hold ${slash(h.dir)} (terminal ${mine})`);
   console.log(open.length ? `unfinished tasks: ${open.map(t => `${t.id}[${t.state}]`).join(' ')}` : 'no unfinished tasks');
@@ -1908,7 +1937,7 @@ function startTerminal(h, { id, worktree, label, pick, instruction, workerSpace,
   const { command, note } = workerLaunch(agent, instruction, pick);
   const line = [
     `export CREW_HOME=${shq(bashPath(h.dir))} CREW_TASK=${shq(id)} PATH=${shq(`${bashPath(path.join(HERE, 'bin'))}`)}:"$PATH"`,
-    `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(HERE, 'crew.mjs')))} _launch-check ${shq(id)} ${shq(nonce)} && { ${command}; }`,
+    `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(HERE, 'crew.mjs')))} _launch-check ${shq(id)} ${shq(nonce)} || exit $?; { ${command}; }`,
     'exec bash --login -i',
   ].join('; ');
   const tag = h.config.tag;
@@ -1940,7 +1969,7 @@ function cmdLaunchCheck(args) {
         || intent.preparation && task.preparation?.cancelled || !sameLaunchDirectory(process.cwd(), intent.worktree)) {
       refuse(`launch-cancelled: ${id} no longer authorizes this worker.`, 6);
     }
-  }, { waitMs: 30000 });
+  }, { waitMs: 600000 }); // match the admitted launch's publication allowance
 }
 // Persist a capability-like, one-run ownership nonce BEFORE Core can create a
 // terminal. Receipt loss cannot erase this recorded launch authority. Generic
@@ -3063,13 +3092,22 @@ function removeOneStoppedTerminal(task) {
 // and not over work written or marked in it since finish, unless the person asks for that
 // now (`crew finish <id> --force` on the closed task). A --force given at finish covered only
 // what was there then. { state: returned | gone | held | silent | kept | failed, line }.
+// Return serialization is per task, outside placement. Never acquire this lock
+// while holding placement: final state writes acquire placement in that order.
+function withCopyReturn(h, id, action) {
+  return withOwnedProcessLock(`${taskFile(h, id)}.return.lock`, action, { waitMs: 10000,
+    busyMessage: `task-busy: ${id} is returning its working copy; retry.` });
+}
 function returnWaiting(h, task, options = {}) {
-  const back = withPlacementGate(h, () => {
-    const current = readJson(taskFile(h, task.id));
-    if (current?.state !== 'closed' || !current.copyToReturn) return { state: 'gone', line: `the working copy of ${task.id} is no longer pending; nothing was removed` };
-    return tryReturnWaiting(h, current, options);
+  return withCopyReturn(h, task.id, () => {
+    const prepared = withPlacementGate(h, () => {
+      const current = readJson(taskFile(h, task.id));
+      if (current?.state !== 'closed' || !current.copyToReturn) return { state: 'gone', line: `the working copy of ${task.id} is no longer pending; nothing was removed` };
+      return tryReturnWaiting(h, current, options);
+    });
+    const back = typeof prepared === 'function' ? prepared() : prepared;
+    return { ...back, line: back.line + discardSummary(back.disposal) };
   });
-  return { ...back, line: back.line + discardSummary(back.disposal) };
 }
 function tryReturnWaiting(h, task, { force = false } = {}) {
   const { copyToReturn, ...rest } = task, project = projectOf(h, task);
@@ -3103,9 +3141,11 @@ function tryReturnWaiting(h, task, { force = false } = {}) {
   }
   if (!fs.existsSync(task.worktree)) {
     // Removed by hand: git still lists it and the merged branch is still there.
-    if (project?.path) run('git', ['-C', project.path, 'worktree', 'prune']);
-    saveTask(h, { ...rest, copyReturned: now() });
-    return { state: 'gone', line: `the working copy of finished task ${task.id} was already gone${dropMergedBranch(h, project, task)}` };
+    return () => {
+      if (project?.path) run('git', ['-C', project.path, 'worktree', 'prune']);
+      saveTask(h, { ...rest, copyReturned: now() });
+      return { state: 'gone', line: `the working copy of finished task ${task.id} was already gone${dropMergedBranch(h, project, task)}` };
+    };
   }
   const holders = otherTerminalsIn(task.worktree, task.terminal);
   if (holders === null) return { state: 'silent', line: `${CORE_SILENT} the terminals in ${task.worktree}; the working copy of ${task.id} was kept. Try again.` };
@@ -3113,10 +3153,12 @@ function tryReturnWaiting(h, task, { force = false } = {}) {
   const check = checkWaitingCopy(task, accepted, { discardUnseen: force, scratch: Boolean(scratch) });
   if (check.kept) return { state: 'kept', line: `the working copy of finished task ${task.id} waits: ${check.kept.text}. ${force ? 'The copy changed during this forced attempt; stop writes to it before retrying force.' : `\`crew finish ${task.id} --force\` discards its present contents and returns the copy.`}` };
   // What is left was accepted at finish (or now): discarding it is what was asked.
-  const back = returnCopy(task, project, { force: check.leftovers, scratch, accepted });
-  if (!back.ok) return { state: 'failed', disposal: back, line: `the working copy of ${task.id} was not returned yet: ${back.why}` };
-  saveTask(h, { ...rest, copyReturned: now() });
-  return { state: 'returned', disposal: { ...back, unseen: Boolean(check.unseen) || back.unseen }, line: `returned the working copy of finished task ${task.id}${back.said}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}` };
+  return () => {
+    const back = returnCopy(task, project, { force: check.leftovers, scratch, accepted });
+    if (!back.ok) return { state: 'failed', disposal: back, line: `the working copy of ${task.id} was not returned yet: ${back.why}` };
+    saveTask(h, { ...rest, copyReturned: now() });
+    return { state: 'returned', disposal: { ...back, unseen: Boolean(check.unseen) || back.unseen }, line: `returned the working copy of finished task ${task.id}${back.said}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}` };
+  };
 }
 
 const finishGeneration = task => JSON.stringify([task.state, task.terminal, task.relaunched, task.reported, task.told, task.tells,
@@ -3144,6 +3186,7 @@ function cmdFinish(args, options = {}) {
     // finishTask always reloads and validates the current task under this gate.
     return finishTask(h, args, options);
   });
+  result?.complete?.();
   reviewLabels(h, id, 'abandon');
   if (result?.backlog && loadTask(h, id).state === 'closed') backlogMove(h, id, 'done');
   returnWaitingCopies(h, { skip: id });
@@ -3164,16 +3207,17 @@ function finishTask(h, args, { scratchProof } = {}) {
     }
     // A closed task whose copy still waits: --force is the person's word to discard what was
     // found in it and return it now. A terminal in it still keeps it, forced or not.
-    if (task.copyToReturn && force) {
-      const back = returnWaiting(h, task, { force: true });
-      if (['held', 'silent', 'failed'].includes(back.state)) refuse(back.line, back.state === 'silent' ? 4 : 6);
-      console.log(back.line);
-    } else if (task.copyToReturn) {
-      // Asked again, perhaps after the tab was closed: try this copy now and say how it stands.
-      const back = returnWaiting(h, task);
-      console.log(back.state === 'returned' || back.state === 'gone' ? `${id} is already closed; ${back.line}` : `${id} is already closed; its working copy still waits to be returned: ${back.line}`);
-    } else console.log(`${id} is already closed; discarded none`);
-    return { backlog: false };
+    return { backlog: false, complete: () => {
+      if (task.copyToReturn && force) {
+        const back = returnWaiting(h, task, { force: true });
+        if (['held', 'silent', 'failed'].includes(back.state)) refuse(back.line, back.state === 'silent' ? 4 : 6);
+        console.log(back.line);
+      } else if (task.copyToReturn) {
+        // Asked again, perhaps after the tab was closed: try this copy now and say how it stands.
+        const back = returnWaiting(h, task);
+        console.log(back.state === 'returned' || back.state === 'gone' ? `${id} is already closed; ${back.line}` : `${id} is already closed; its working copy still waits to be returned: ${back.line}`);
+      } else console.log(`${id} is already closed; discarded none`);
+    } };
   }
   // Somebody else's terminal in the copy is never ended with it, forced or not: the copy then
   // stays until it is free, and everything else is finished. Core is asked before anything is
@@ -3228,19 +3272,41 @@ function finishTask(h, args, { scratchProof } = {}) {
   // copy needs explicit discard-unseen authority; never infer that authority for a retry.
   const comparison = reason ? null : checkWaitingCopy(waiting, left, { discardUnseen: force, scratch: Boolean(scratch) });
   reason ??= comparison?.kept?.text ?? null;
-  const back = reason ? null : returnCopy(task, project, { force, scratch, accepted: left });
-  reason ??= back && !back.ok ? back.why : null;
-  forget();
-  if (reason) {
-    waiting.copyToReturn.heldBy = holders?.map(t => t.address) ?? [];
-    saveTask(h, waiting);
-    console.log(`finished ${id} (${result.how}); its working copy is kept for now (${reason})${holders?.length ? ' and crew returns it by itself once nothing holds it' : '; the next crew finish or crew start retries its return'}; report kept at ${task.report}${discardSummary(back)}`);
-  } else {
-    saveTask(h, closed);
-    console.log(`finished ${id} (${result.how})${back.said}; report kept at ${task.report}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}${discardSummary({ ...back, unseen: Boolean(comparison?.unseen) || back.unseen })}`);
-  }
-  // Optional effects run after releasing placement, never over an old task save.
-  return { backlog: task.kind === 'scout' && task.state === 'reported' && (task.pool === 'treehouse' || !task.reviews) };
+  waiting.copyToReturn.heldBy = holders?.map(t => t.address) ?? [];
+  saveTask(h, waiting);
+  // Cancellation and terminal transitions are now published. Only this task's
+  // return lock spans slow delivery/Git cleanup; unrelated placement can proceed.
+  return { backlog: task.kind === 'scout' && task.state === 'reported' && (task.pool === 'treehouse' || !task.reviews),
+    complete: () => withCopyReturn(h, id, () => {
+      const current = withPlacementGate(h, () => {
+        const current = readJson(taskFile(h, id));
+        if (current?.state !== 'closed' || !current.copyToReturn) return null;
+        if (current.copyToReturn.since !== waiting.copyToReturn.since) refuse(`Task ${id} cleanup changed; retry.`, 6);
+        if (!reason) {
+          // Another return may have raced for the per-task lock. Revalidate the
+          // accepted snapshot and terminal inventory after acquiring it.
+          const holders = otherTerminalsIn(task.worktree, task.terminal);
+          reason = holders === null ? 'Core did not say which terminals are in it'
+            : holders.length ? `terminal ${describeHolders(holders, task.worktree)} holds it` : null;
+          if (!reason) {
+            const changed = checkWaitingCopy(current, left, { discardUnseen: force, scratch: Boolean(scratch) }).kept;
+            if (changed) reason = `protected work changed before return: ${changed.text}`;
+          }
+        }
+        return current;
+      });
+      if (!current) { console.log(`${id} is already closed; discarded none`); return; }
+      const back = reason ? null : returnCopy(task, project, { force, scratch, accepted: left });
+      reason ??= back && !back.ok ? back.why : null;
+      forget();
+      if (reason) {
+        console.log(`finished ${id} (${result.how}); its working copy is kept for now (${reason})${holders?.length ? ' and crew returns it by itself once nothing holds it' : '; the next crew finish or crew start retries its return'}; report kept at ${task.report}${discardSummary(back)}`);
+      } else {
+        const { copyToReturn, ...returned } = current;
+        saveTask(h, { ...returned, copyReturned: now() });
+        console.log(`finished ${id} (${result.how})${back.said}; report kept at ${task.report}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}${discardSummary({ ...back, unseen: Boolean(comparison?.unseen) || back.unseen })}`);
+      }
+    }) };
 }
 
 // --- follow-ups, review and delivery ------------------------------------------------
