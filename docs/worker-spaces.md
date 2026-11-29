@@ -74,7 +74,9 @@ cannot authorize deletion. An unacknowledged Core error keeps the copy and its i
 assumption that no worker exists. Actual Core start and publication share one gate interval.
 
 The worker shell performs a task-read-only `_launch-check` under the same placement gate before
-executing the agent. Authorization therefore cannot slip between a cleanup's negative inventory
+executing the agent. It retries gate acquisition for up to ten minutes, matching launch publication.
+Authorization failure exits the shell before the agent or interactive prompt can run, so wait
+can observe the ended terminal and record failure instead of hanging on an idle working task. Authorization therefore cannot slip between a cleanup's negative inventory
 and its cancellation write. Cancelled,
 superseded or closed generations cannot start agents later, including in a reused folder. If a
 queued Core request creates a terminal after cancellation, admission reconciles its recorded nonce
@@ -100,7 +102,12 @@ Release retires the owned directory before deleting it privately. Transient Wind
 errors retry retirement for up to one second with the same populated claim intact; exhaustion
 refuses with the claim retained for later proven-dead recovery, never shared-path deletion.
 Live, unverifiable and old
-file-format gates are never stolen by PID/age guesses. Actual terminal transitions and copy-return safety checks remain serialized within a home.
+file-format gates are never stolen by PID/age guesses. At start, private `.worker-spaces.lock-*`
+directories with a complete, provably dead owner claim are cleaned; live, incomplete and
+unverifiable candidates remain protected. Start also marks working tasks with provably ended
+terminals failed and prints their relaunch command. Existing reports remain reported; live or
+unverifiable workers are untouched. Actual terminal transitions and copy-return safety checks
+remain serialized within a home.
 Finish waits for a reported worker's last turn **outside** the placement gate, then reloads
 and compares its task/terminal generation before mutation. A follow-up or replacement during
 that wait refuses the stale finish attempt without stopping newer work. A competing finish
@@ -112,8 +119,14 @@ copy is reloaded and returned under its own guarded attempt. Opportunistic merge
 uses a five-second shared budget with at most two seconds per subprocess; unknown proof keeps
 the branch. Foreground tell/spawn acquisition allows ten seconds for brief gate contention;
 observation writers still yield immediately and publication keeps its longer allowance.
-Delivery-managed copy return and actual stop confirmation can still be slow and remain
-serialized for safety, so a longer transition can still require another command to retry. Registry locks
+Copy returns, including delivery-managed returns, run outside placement after terminal removal
+and generation cancellation are saved. A separate per-task process-owned return lock spans
+return validation, deletion and final publication; contenders recheck pending state after taking
+it, preventing duplicate returns or deletion of a reused folder. Start's sweep and repeated
+finish use the same protocol. Terminal inventory and accepted-work protections still run under
+placement before returning a copy. Actual stop confirmation can still be slow and remains
+serialized for safety, so a longer terminal transition can still require another command to retry.
+Manual relaunch and review use the same ten-second foreground placement allowance as spawn. Registry locks
 remain regular files with complete OS identity and claim nonce. Under the placement gate, a dead
 registry claim is removed only after death proof and a fresh matching-nonce read; registry-only
 writers stay independent, but all reclaimers serialize through the gate. Legacy/unverifiable file
@@ -511,6 +524,14 @@ The existing `--gaps=preparation-recovery` concurrent finish assertions remain u
 tell/spawn progress, same-task follow-up/replacement protection, foreign-holder preservation,
 brief-contention retry and optional backlog work outside placement. Existing gate and
 launch-authorization groups continue to cover exclusion during actual terminal transitions.
+
+`--gaps=restart-placement` pauses immediate and swept delivery returns and proves unrelated
+admission progresses while a competing same-task return is refused. `--gaps=restart-gate-retry`
+checks bounded foreground and launch-check contention beyond their former deadlines.
+`--gaps=restart-recovery` covers dead shared/private gates, protected live/unknown candidates,
+ended working tasks, preserved reports/live workers and explicit resumption. Launch-commandline
+coverage also proves authorization denial exits nonzero without running an agent or idle shell.
+These are isolated fake-Core checks, not native restart or connected-space rendering evidence.
 
 ## Named limits
 

@@ -234,7 +234,15 @@ the decision and reservation. Task writers and terminal transitions use that sam
 the whole replacement gap, so admission cannot see a transient empty space. Copy allocation stays
 outside the gate; unpublished reservations cause bounded wait/retry rather than a duplicate space
 request. Registry-only settings/registration remain independent and Core/copy operations never hold
-the registry lock. Slow terminal transitions can require another command to retry. Preparation
+the registry lock. Foreground placement acquisition waits up to ten seconds; admitted publication and the
+worker's launch check allow up to ten minutes. Slow copy returns hold only a per-task return
+lock, not the home-wide placement gate, so unrelated launches and reviews can proceed.
+A denied launch check exits the terminal rather than opening an idle shell marked working;
+`crew wait` records the ended worker as failed. At `crew start`, provably dead private gate
+temporary directories are cleaned, and working tasks whose terminals ended are marked failed
+with a relaunch command. Reports and live or unverifiable workers are retained; restart does
+not silently rerun completed work or discard copies. Slow terminal transitions can still
+require another command to retry. Preparation
 records the spawner's PID and OS start identity: live/unknown allocators stay protected, while a
 proven-dead reservation can be cancelled with `crew finish <id> --force` using normal cleanup
 guards. A new spawn identifies abandoned preparation with the exact home-qualified recovery
