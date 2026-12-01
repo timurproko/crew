@@ -7,10 +7,18 @@ import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState } from './crew.mjs';
+import { runGroups, suiteJobs } from './docs/suite-runner.mjs';
+// Clear session policy before importing crew: it captures home/Core/tool defaults
+// at module evaluation, not only when the child CLI is launched.
+for (const key of Object.keys(process.env)) {
+  if ((/^(CREW_|HC_|HERDR_|CLAUDE_|PI_|A1_)/i.test(key) && !/^CREW_TEST_(JOBS|GROUP_CHILD|PROGRESS_FILE|IGNORED_FILES)$/.test(key)) || key === 'NODE_OPTIONS') delete process.env[key];
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crew-test-'));
+const fakeUser = path.join(root, 'user'); fs.mkdirSync(fakeUser);
+process.env.HOME = fakeUser; process.env.USERPROFILE = fakeUser;
+const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState } = await import('./crew.mjs');
 const slash = p => p.replace(/\\/g, '/');
 const WINDOWS = process.platform === 'win32';
 const githubFixture = name => JSON.parse(fs.readFileSync(path.join(here, 'docs', 'fixtures', 'github', name), 'utf8'));
@@ -132,6 +140,29 @@ else if (a[0] === 'send') {
 }
 else save();
 `);
+// Keep real CLI processes and real locks, but execute the tiny deterministic
+// fake Core in-process. Starting another Node per 2-second Core probe measures
+// Windows process scheduling, not Crew's protocol, and flakes under concurrent
+// suites. The exact same fake source is used; fixture subprocess hooks still see
+// every spawnSync call. Custom tools and agents remain real child processes.
+const fakeCorePreload = path.join(root, 'fake-core.cjs');
+fs.writeFileSync(fakeCorePreload, `const cp=require('node:child_process'),fs=require('node:fs'),vm=require('node:vm');
+const original=cp.spawnSync, fake=${JSON.stringify(fake)};
+cp.spawnSync=function(command,args,options={}){
+ if(command!==process.execPath||args[0]!==fake||process.env.TEST_FAKE_CORE_PROCESS==='1')return original.apply(this,arguments);
+ let stdout='',stderr='',status=0;const exit={};
+ const text=value=>String(value);
+ const childProcess={argv:[process.execPath,...args],pid:process.pid,env:options.env??process.env,
+  stdout:{write:value=>{stdout+=text(value);}},stderr:{write:value=>{stderr+=text(value);}},exit:code=>{status=code;throw exit;}};
+ try{vm.runInNewContext(fs.readFileSync(fake,'utf8').replace("import fs from 'node:fs';","const fs=require('node:fs');"),
+  {require,process:childProcess,console:{log:(...v)=>{stdout+=v.join(' ')+'\\n';},error:(...v)=>{stderr+=v.join(' ')+'\\n';}}},{filename:fake});}
+ catch(error){if(error!==exit){status=1;stderr+=error.stack;}}
+ const encode=(value,index)=>{const target=options.stdio?.[index];if(typeof target==='number'){fs.writeSync(target,value);return null;}return options.encoding?value:Buffer.from(value);};
+ const out=encode(stdout,1),err=encode(stderr,2);
+ return {status,signal:null,pid:process.pid,stdout:out,stderr:err,output:[null,out,err]};
+};require('node:module').syncBuiltinESMExports();`);
+const fakeCoreOptions = options => `--require ${JSON.stringify(fakeCorePreload)} ${options ?? ''}`;
+
 const readWorld = () => {
   // The fake child publishes via truncate/write. A barrier reader can land between those
   // operations; wait for a complete fixture snapshot, but still fail persistent corruption.
@@ -146,8 +177,7 @@ const readWorld = () => {
 };
 const setTerminal = (address, patch) => { const w = readWorld(); Object.assign(w.terminals[address], patch); fs.writeFileSync(world, JSON.stringify(w)); };
 
-const homeDir = path.join(root, 'home'), project = path.join(root, 'project'), fakeUser = path.join(root, 'user');
-fs.mkdirSync(fakeUser);
+const homeDir = path.join(root, 'home'), project = path.join(root, 'project');
 const claudeConfig = path.join(root, 'claude.json');
 fs.writeFileSync(claudeConfig, JSON.stringify({ theme: 'dark', projects: { 'C:/mine': { hasTrustDialogAccepted: true, history: [1] } } }));
 // HOME alone does not isolate ancestor discovery when TMPDIR sits under a real
@@ -172,6 +202,7 @@ function crew(args, { terminal, cwd = homeDir, env: extra = {}, script = path.jo
     NODE_OPTIONS: `${fs.existsSync(path.join(cwd, 'crew.json')) ? '' : `--require ${JSON.stringify(homeSandbox)}`} ${process.env.NODE_OPTIONS ?? ''}`,
     ...Object.fromEntries(TOOLS.map(t => [`CREW_TOOL_${t.id.toUpperCase().replace(/-/g, '_')}`, ''])), ...extra };
   delete env.CREW_HOME;
+  env.NODE_OPTIONS = fakeCoreOptions(env.NODE_OPTIONS);
   const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd: fs.existsSync(cwd) ? cwd : root, env, shell: false });
   return { code: r.status, out: r.stdout + r.stderr };
 }
@@ -193,6 +224,119 @@ console.log = () => { throw new TypeError('injected project list failure'); }; m
 
 // Run a focused regression with --gaps=ignored (or all new regressions with --gaps).
 const gapTests = {};
+gapTests['suite-runner'] = async () => {
+  assert.equal(suiteJobs('1'), 1); assert.equal(suiteJobs('8'), 8);
+  assert.equal(suiteJobs(), process.env.CREW_TEST_JOBS === undefined ? Math.min(2, os.availableParallelism()) : Number(process.env.CREW_TEST_JOBS));
+  for (const value of ['', '0', '9', '1.5', 'no']) assert.throws(() => suiteJobs(value), /integer from 1 to 8/);
+  const dir = path.join(root, 'runner'); fs.mkdirSync(dir);
+  const script = path.join(dir, 'group.mjs'), progressFile = path.join(dir, 'progress.jsonl');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os';
+const name=process.argv[2], folder=fs.mkdtempSync(path.join(os.tmpdir(),'crew-runner-'));
+try {
+ fs.writeFileSync(path.join(${JSON.stringify(dir)},name+'.json'),JSON.stringify({pid:process.pid,folder,progress:process.env.CREW_TEST_PROGRESS_FILE}));
+ if(name==='a'||name==='b') {const end=Date.now()+10000;while(!fs.existsSync(path.join(${JSON.stringify(dir)},(name==='a'?'b':'a')+'.json'))){if(Date.now()>end)throw Error('Groups were not concurrent');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}}
+ if(name==='bad'){console.error('AssertionError [ERR_ASSERTION]: expected group failure');process.exitCode=3;}
+} finally {fs.rmSync(folder,{recursive:true,force:true});}`);
+  const output = [], result = await runGroups(['a', 'b', 'bad', 'last'], { script, jobs: 2, progressFile, log: line => output.push(line), args: name => [name] });
+  assert.deepEqual(result.failures.map(r => r.name), ['bad']);
+  const records = fs.readFileSync(progressFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(records.length, 8);
+  for (const name of ['a', 'b', 'bad', 'last']) {
+    assert.deepEqual(records.filter(r => r.name === name).map(r => r.event), ['start', name === 'bad' ? 'fail' : 'pass']);
+    assert.ok(records.find(r => r.name === name && r.seconds !== undefined).seconds >= 0);
+  }
+  const a = JSON.parse(fs.readFileSync(path.join(dir, 'a.json'))), b = JSON.parse(fs.readFileSync(path.join(dir, 'b.json')));
+  assert.notEqual(a.pid, b.pid); assert.notEqual(a.folder, b.folder);
+  assert.equal(a.progress, ''); assert.ok(!fs.existsSync(a.folder) && !fs.existsSync(b.folder));
+  assert.ok(output.some(line => line.includes('expected group failure')));
+  assert.ok(output.some(line => /4\/4 groups, 1 failed/.test(line)));
+  assert.match(result.failures[0].failure, /AssertionError.*expected group failure/);
+  assert.match(records.find(r => r.event === 'fail').failure, /expected group failure/);
+  assert.match(output.at(-1), /Failed groups: bad: AssertionError.*expected group failure/);
+};
+gapTests['fake-core-transport'] = () => {
+  const before = fs.readFileSync(world, 'utf8'), script = path.join(root, 'core-parity.mjs');
+  fs.writeFileSync(script, `import {spawnSync} from 'node:child_process';
+const commands=[['run','--cwd','fixture','--label','crew.task=parity'],['get','--json','t1'],['read','t1'],['send','t1','message'],['label','t1','crew.pr=proof'],['ls','--json'],['kill','t1'],['rm','t1'],['get','--json','missing']];
+const results=commands.map(args=>{const r=spawnSync(process.execPath,[${JSON.stringify(fake)},...args],{encoding:'utf8'});return {code:r.status,out:r.stdout,err:r.stderr,inProcess:r.pid===process.pid};});console.log(JSON.stringify(results));`);
+  try {
+    const run = native => {
+      fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
+      const r = spawnSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: fakeCoreOptions(''), TEST_FAKE_CORE_PROCESS: native ? '1' : '' } });
+      assert.equal(r.status, 0, r.stderr); return { results: JSON.parse(r.stdout), world: readWorld() };
+    };
+    const fast = run(false), native = run(true);
+    assert.ok(fast.results.every(r => r.inProcess)); assert.ok(native.results.every(r => !r.inProcess));
+    const protocol = r => r.results.map(({ inProcess, ...entry }) => entry);
+    assert.deepEqual(protocol(fast), protocol(native), 'Same fake protocol, statuses, output and writes without process-startup variance');
+    assert.deepEqual(fast.world, native.world);
+  } finally { fs.writeFileSync(world, before); }
+};
+
+gapTests['suite-environment'] = async () => {
+  if (process.argv.includes('--environment-probe')) {
+    assert.deepEqual(Object.keys(process.env).filter(key => /^(CREW_|HC_|HERDR_|CLAUDE_|PI_|A1_)/i.test(key) && !/^CREW_TEST_(JOBS|GROUP_CHILD|PROGRESS_FILE|IGNORED_FILES)$/.test(key)), [], 'No caller session, dispatch, tool or account settings reach tests');
+    const { DEFAULT_HOME } = await import('./crew.mjs');
+    assert.equal(DEFAULT_HOME, path.join(fakeUser, '.crew'), 'Even module-level default homes use the sandbox');
+    assert.equal(os.homedir(), fakeUser);
+    assert.equal(process.env.CREW_TEST_JOBS, '2');
+    const f = gapFixture('environment'); assert.equal(f.call(['status']).code, 0);
+    return;
+  }
+  const hostile = path.join(root, 'caller-home'); fs.mkdirSync(hostile);
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--gaps=suite-environment', '--environment-probe'], {
+    encoding: 'utf8', env: { ...process.env, HOME: hostile, USERPROFILE: hostile, NODE_OPTIONS: '',
+      CREW_HOME: hostile, CREW_TASK: 'caller', CREW_HC: 'do-not-call-hc', CREW_NO_FALLBACK: '1', CREW_NO_QUOTA: '1',
+      CREW_CLAUDE_ACCOUNT: 'caller@example.test', CREW_SELFTEST: 'exit 0', CREW_TOOL_DELIVERY: 'do-not-call-delivery',
+      HC_TERMINAL_ID: 'caller', HC_TERMINAL_SOCKET: 'do-not-connect', HERDR_SESSION: 'caller',
+      CLAUDE_CONFIG_DIR: hostile, PI_CODING_AGENT_DIR: hostile, CREW_TEST_JOBS: '2' },
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+};
+
+gapTests['abandoned-admission'] = async () => {
+  for (const phase of ['before-copy', 'after-copy']) {
+    const f = joinSpaceFixture(`auto-abandoned-${phase}`); f.add('other'); f.mode('per-project');
+    const barrier = joinCoreBarrier(f, phase, 'worktree', 'add', phase === 'after-copy');
+    const owner = `owner-spaces-auto-abandoned-${phase}`;
+    const pending = projectProcess(f, ['spawn', 'abandoned', '--project', 'demo', '--kind', 'ship', '--agent', 'pi', 'Count.'], { script: barrier.script, terminal: owner, env: f.env });
+    try {
+      await until(() => fs.existsSync(barrier.ready));
+      const task = f.task('abandoned'); pending.child.kill('SIGKILL'); await pending.result;
+      if (phase === 'after-copy') fs.writeFileSync(path.join(task.worktree, 'partial.txt'), 'preserve partial work');
+      const r = f.call(['spawn', 'unrelated', '--project', 'other', '--agent', 'pi', 'Count.']);
+      assert.equal(r.code, 0, r.out); assert.match(r.out, /recovered abandoned preparation abandoned/);
+      assert.equal(f.task('unrelated').state, 'working');
+      const recovered = f.task(task.id); assert.equal(recovered.state, 'failed'); assert.ok(recovered.preparation.cancelled);
+      assert.equal(recovered.terminal, null);
+      if (phase === 'after-copy') assert.equal(fs.readFileSync(path.join(task.worktree, 'partial.txt'), 'utf8'), 'preserve partial work');
+    } finally { fs.writeFileSync(barrier.release, 'go'); if (pending.child.exitCode === null && pending.child.signalCode === null) pending.child.kill('SIGKILL'); await pending.result; }
+  }
+};
+
+gapTests['allocation-failure-records'] = () => {
+  const f = gapFixture('allocation-failures'), ship = f.spawn('ship', ['--kind', 'ship', '--agent', 'pi']);
+  f.save({ ...ship, state: 'reported' }); fs.writeFileSync(ship.report, 'Complete.');
+  const delivery = path.join(f.dir, 'exhausted.mjs');
+  fs.writeFileSync(delivery, "console.error('all 16 worktrees are in use or dirty'); process.exit(1);\n");
+  const before = fs.readdirSync(path.join(f.home, 'tasks')).sort(), runs = readWorld().log.filter(a => a[0] === 'run').length;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = f.call(['review', ship.id, '--agent', 'pi'], { CREW_TOOL_DELIVERY: delivery });
+    assert.equal(r.code, 5, r.out); assert.match(r.out, /all 16 worktrees/);
+    assert.deepEqual(fs.readdirSync(path.join(f.home, 'tasks')).sort(), before, 'Failed allocation leaves no phantom review or consumed ID');
+    assert.equal(readWorld().log.filter(a => a[0] === 'run').length, runs, 'No terminal was launched');
+  }
+  const hook = path.join(f.dir, 'unknown-allocation.cjs');
+  fs.writeFileSync(hook, `const cp=require('node:child_process'),original=cp.spawnSync;
+cp.spawnSync=function(command,args,options){if(args[0]===${JSON.stringify(delivery)})return {status:null,stdout:'',stderr:'allocator timed out',error:Object.assign(Error('allocator timeout'),{code:'ETIMEDOUT'})};return original.apply(this,arguments);};require('node:module').syncBuiltinESMExports();`);
+  const unknown = f.call(['spawn', 'uncertain', '--project', 'demo', '--agent', 'pi', 'Count.'], { CREW_TOOL_DELIVERY: delivery, NODE_OPTIONS: `--require ${JSON.stringify(hook)}` });
+  assert.equal(unknown.code, 5, unknown.out);
+  assert.equal(f.task('uncertain').state, 'failed', 'A timed-out allocator may still own a copy: retain its recovery evidence');
+  assert.equal(f.task('uncertain').terminal, null);
+  const r = f.call(['review', ship.id, '--agent', 'pi']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task('ship-review').state, 'working', 'Retry reuses the first review ID once allocation is available');
+};
+
 gapTests['home-discovery-sandbox'] = () => {
   const before = fs.readFileSync(world, 'utf8');
   try {
@@ -570,9 +714,14 @@ gapTests['selfrepair-deadline'] = () => {
   fs.writeFileSync(hook, `const fs=require('node:fs'),cp=require('node:child_process'),original=cp.spawnSync;
 cp.spawnSync=function(command,args,options){
  if(options?.shell&&options.cwd===${JSON.stringify(t.worktree)}){
-  const leaking=Object.keys(options.env).filter(k=>/^(CREW_|HC_TERMINAL_ID$)/i.test(k));
+  const leaking=Object.keys(options.env).filter(k=>/^(CREW_|HC_|HERDR_|CLAUDE_|PI_|A1_)/i.test(k)||k==='NODE_OPTIONS');
   fs.writeFileSync(${JSON.stringify(observed)},JSON.stringify({command,timeout:options.timeout,leaking}));
   const mode=fs.readFileSync(${JSON.stringify(mode)},'utf8');
+  if(options.env.CREW_TEST_PROGRESS_FILE) fs.writeFileSync(options.env.CREW_TEST_PROGRESS_FILE,[
+   {event:'start',name:'slow-gap',at:Date.now()-1900},
+   {event:'fail',name:'broken-gap',seconds:0.1,failure:'AssertionError [ERR_ASSERTION]: original failing assertion'},
+   {event:'pass',name:'finished-gap',seconds:0.125}
+  ].map(r=>JSON.stringify(r)+'\\n').join(''));
   return mode==='pass'?{status:0,stdout:'complete suite passed',stderr:''}
    :mode==='fail'?{status:1,stdout:'a failing test',stderr:''}
    :{status:null,stdout:'last completed test',stderr:'',error:Object.assign(Error('fixture error'),{code:mode})};
@@ -589,13 +738,18 @@ cp.spawnSync=function(command,args,options){
     fs.writeFileSync(mode, value);
     const r = f.call(['selfrepair', t.id], { ...env, CREW_SELFTEST_TIMEOUT_SECONDS: '2' });
     assert.equal(r.code, 6, r.out); assert.match(r.out, pattern);
+    assert.match(r.out, /Failed groups: broken-gap: AssertionError.*original failing assertion/);
+    if (value === 'ETIMEDOUT') {
+      assert.match(r.out, /Running groups: slow-gap \([\d.]+s\)/);
+      assert.match(r.out, /Completed groups: .*finished-gap=0\.125s/);
+    }
     assert.equal(JSON.parse(fs.readFileSync(observed, 'utf8')).timeout, 2000);
     assert.equal(spawnSync('git', ['-C', f.origin, 'rev-parse', '--verify', `refs/heads/${t.branch}`]).status, 128);
     assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).length, 0, 'No publication on suite failure');
   }
   fs.writeFileSync(mode, 'pass');
   const r = f.call(['selfrepair', t.id], env); assert.equal(r.code, 0, r.out); assert.match(r.out, /tests passed in [\d.]+s/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(observed, 'utf8')), { command: 'node crew.test.mjs', timeout: 3600000, leaking: [] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(observed, 'utf8')), { command: 'node crew.test.mjs', timeout: 3600000, leaking: ['CREW_TEST_PROGRESS_FILE'] });
   assert.ok(f.task(t.id).pr, 'Successful complete suite still permits publication');
 };
 
@@ -1137,14 +1291,17 @@ function projectProcess(f, args, { script = path.join(here, 'crew.mjs'), termina
     CREW_HOME: f.home, CREW_HC: fake, CREW_TERMINAL: terminal, HC_TERMINAL_ID: '', CLAUDE_CONFIG_DIR: '', CREW_CLAUDE_ACCOUNT: '', CREW_CLAUDE_ACCOUNTS: '',
     CREW_TOOL_PATH: path.join(root, 'no-tools'), CREW_WORKTREES: path.join(f.dir, 'copies'),
     ...Object.fromEntries(TOOLS.map(t => [`CREW_TOOL_${t.id.toUpperCase().replace(/-/g, '_')}`, ''])), ...env,
+    NODE_OPTIONS: fakeCoreOptions(env.NODE_OPTIONS ?? process.env.NODE_OPTIONS),
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   child.stdout.on('data', data => { out += data; }); child.stderr.on('data', data => { out += data; });
   const result = new Promise((resolve, reject) => { child.on('error', reject); child.on('close', code => resolve({ code, out })); });
   return { child, result };
 }
-const until = async predicate => {
-  const deadline = Date.now() + 15000;
+// A hang guard for fixture handshakes, not a production latency assertion.
+// Real protocol deadline tests inspect subprocess timeouts or control the clock.
+const until = async (predicate, timeoutMs = 60000) => {
+  const deadline = Date.now() + timeoutMs;
   while (!predicate()) { assert.ok(Date.now() < deadline, 'Timed out waiting for CLI barrier'); await new Promise(r => setTimeout(r, 10)); }
 };
 function projectBarrier(f, phase, label = phase) {
@@ -1768,7 +1925,7 @@ async function joinProjectSpaceRaceTests() {
       if (scenario === 'failure') fs.renameSync(f.repo, `${f.repo}-away`);
       fs.writeFileSync(gate.release, 'go'); r = await pending.result;
       if (scenario === 'failure') {
-        assert.notEqual(r.code, 0, r.out); assert.equal(f.task('race').state, 'failed'); fs.renameSync(`${f.repo}-away`, f.repo);
+        assert.notEqual(r.code, 0, r.out); assert.ok(!fs.existsSync(path.join(f.home, 'tasks', 'race')), 'Failed allocation leaves no phantom worker'); fs.renameSync(`${f.repo}-away`, f.repo);
       } else assert.equal(r.code, 0, r.out);
       const next = f.spawn('contender', nextProject);
       if (scenario === 'different') assert.notEqual(next.workerSpace.id, old.workerSpace.id);
@@ -1952,7 +2109,10 @@ while(!fs.existsSync(${JSON.stringify(release)})){if(Date.now()>end)process.exit
 const result=spawnSync('git',['-C',${JSON.stringify(f.repo)},'worktree','remove','--force',process.argv[3]],{encoding:'utf8'});process.exitCode=result.status;`);
       const pending = projectProcess(f, deferred ? ['start'] : ['finish', old.id], { terminal: `owner-spaces-${name}`, env: { ...f.env, CREW_TOOL_DELIVERY: tool } });
       try {
-        await until(() => fs.existsSync(ready));
+        // Safe copy inspection can take longer than 15s on a loaded Windows
+        // host. Await the actual phase, not an unrelated CLI startup deadline.
+        await until(() => fs.existsSync(ready) || pending.child.exitCode !== null, 60000);
+        if (!fs.existsSync(ready)) assert.fail((await pending.result).out);
         assert.ok(!fs.existsSync(path.join(f.home, 'worker-spaces.lock')), 'Slow immediate and swept copy returns must leave placement free');
         const next = f.spawn('during-return'); assert.equal(f.task(next.id).state, 'working');
         const duplicate = f.call(['finish', old.id]); assert.notEqual(duplicate.code, 0, duplicate.out);
@@ -2019,6 +2179,68 @@ gapTests['restart-recovery'] = () => {
   } finally { fs.writeFileSync(world, original); }
 };
 
+gapTests['tell-wait-without-placement'] = () => {
+  const f = gapFixture('tell-wait-no-placement'), told = f.spawn('told', ['--kind', 'ship', '--agent', 'pi']), waiting = f.spawn('waiting', ['--agent', 'pi']);
+  f.save({ ...told, state: 'reported', reviewVerdict: { verdict: 'APPROVE', needsReview: false } });
+  setTerminal(waiting.terminal, { status: { app: 'pi', state: 'idle' } });
+  const gate = path.join(f.home, 'worker-spaces.lock'), marker = path.join(f.dir, 'placement-attempts'), preload = path.join(f.dir, 'no-placement.cjs');
+  fs.writeFileSync(preload, `const fs=require('node:fs'),rename=fs.renameSync;fs.renameSync=(from,to,...a)=>{if(to===${JSON.stringify(gate)})fs.appendFileSync(${JSON.stringify(marker)},'attempt\\n');return rename(from,to,...a)};`);
+  fs.mkdirSync(gate); fs.writeFileSync(path.join(gate, 'owner-11111111-1111-4111-8111-111111111111.json'), JSON.stringify(spawnerIdentity()));
+  try {
+    const env = { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CREW_RECOVERY_SECONDS: '0.1' };
+    let r = f.call(['tell', told.id, 'Continue while unrelated placement is busy.'], env);
+    assert.equal(r.code, 0, r.out); assert.equal(f.task(told.id).state, 'working'); assert.equal(f.task(told.id).tells, 1);
+    assert.equal(f.task(told.id).reviewVerdict.needsReview, true);
+    assert.ok(readWorld().log.some(a => a[0] === 'send' && a[1] === told.terminal));
+    // A few real fake-Core subprocesses can exceed three seconds on Windows
+    // under parallel load; this ceiling is not the recovery interval being tested.
+    r = f.call(['wait', waiting.id, '--timeout', '10'], env);
+    assert.equal(r.code, 7, r.out); assert.match(r.out, /idle without a report after its reminder/);
+    assert.equal(f.task(waiting.id).nudges.length, 1); assert.ok(f.task(waiting.id).recovery.idleNudged);
+    assert.ok(!fs.existsSync(marker), 'Tell, recovery bookkeeping and waiting never acquire placement');
+    assert.ok(fs.existsSync(gate), 'An unrelated live placement claim stays protected');
+  } finally { fs.rmSync(gate, { recursive: true }); }
+};
+
+gapTests['tell-transition-safety'] = async () => {
+  for (const action of ['finish', 'stop', 'relaunch']) {
+    const f = joinSpaceFixture(`tell-transition-${action}`), old = f.spawn('old'), other = f.spawn('other');
+    const barrier = joinCoreBarrier(f, action, 'kill', old.terminal);
+    const args = action === 'relaunch' ? [action, old.id, '--agent', 'pi', '--model', 'second'] : [action, old.id];
+    const writer = projectProcess(f, args, { script: barrier.script, terminal: `owner-spaces-tell-transition-${action}`, env: f.env });
+    try {
+      await until(() => fs.existsSync(barrier.ready));
+      let r = f.call(['tell', other.id, 'Continue unrelated work.']); assert.equal(r.code, 0, r.out);
+      r = f.call(['tell', old.id, 'Do not deliver during a terminal transition.']);
+      assert.equal(r.code, 4, r.out); assert.match(r.out, /task-busy/);
+      assert.ok(!readWorld().log.some(a => a[0] === 'send' && a[1] === old.terminal));
+      fs.writeFileSync(barrier.release, 'go'); r = await writer.result; assert.equal(r.code, 0, r.out);
+    } finally { fs.writeFileSync(barrier.release, 'go'); await writer.result; }
+  }
+};
+
+gapTests['tell-send-transition-safety'] = async () => {
+  const f = joinSpaceFixture('tell-send-transition'), old = f.spawn('old', 'demo', ['--kind', 'ship']);
+  const barrier = joinCoreBarrier(f, 'tell', 'send', old.terminal);
+  const teller = projectProcess(f, ['tell', old.id, 'Deliver before stopping.'], { script: barrier.script, terminal: 'owner-spaces-tell-send-transition', env: f.env });
+  try {
+    await until(() => fs.existsSync(barrier.ready));
+    const stopped = f.call(['stop', old.id]);
+    assert.equal(stopped.code, 6, stopped.out); assert.match(stopped.out, /task-busy/);
+    assert.equal(readWorld().terminals[old.terminal].state, 'live', 'A checked terminal cannot disappear before the message is sent');
+    fs.writeFileSync(barrier.release, 'go'); const r = await teller.result; assert.equal(r.code, 0, r.out);
+    assert.ok(readWorld().log.some(a => a[0] === 'send' && a[1] === old.terminal));
+  } finally { fs.writeFileSync(barrier.release, 'go'); await teller.result; }
+  // Advisory GitHub work must not hold lifecycle after delivery: a fast worker
+  // needs that lock for done, even if the label service is slow.
+  const gh = path.join(f.dir, 'label-lock.mjs'), seen = path.join(f.dir, 'label-lock.json');
+  const lifecycle = path.join(f.home, 'tasks', old.id, 'task.json.lifecycle.lock');
+  fs.writeFileSync(gh, `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(seen)},JSON.stringify({locked:fs.existsSync(${JSON.stringify(lifecycle)})}));console.log(JSON.stringify({state:'closed'}));`);
+  f.save({ ...f.task(old.id), pr: 'https://github.com/acme/demo/pull/42' });
+  const r = f.call(['tell', old.id, 'Allow immediate reporting.'], { CREW_GH: gh });
+  assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(fs.readFileSync(seen)).locked, false);
+};
+
 gapTests['finish-contention'] = async () => {
   for (const change of ['none', 'tell', 'relaunch']) {
     const f = joinSpaceFixture(`finish-settle-${change}`), old = f.spawn('old'), other = f.spawn('other');
@@ -2058,7 +2280,15 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   }
   for (const action of ['tell', 'spawn']) {
     const f = joinSpaceFixture(`finish-brief-${action}`), old = f.spawn('old'), other = f.spawn('other');
-    const barrier = joinCoreBarrier(f, 'finish-blocked', 'rm', old.terminal, true), owner = `owner-spaces-finish-brief-${action}`;
+    const readyToRelease = path.join(f.dir, 'release-ready'), release = path.join(f.dir, 'release-go'), releaseScript = path.join(f.dir, 'release.mjs');
+    const lockPath = path.join(f.home, 'worker-spaces.lock'), owner = `owner-spaces-finish-brief-${action}`;
+    fs.writeFileSync(releaseScript, `import fs from 'node:fs';const rename=fs.renameSync;let paused=false;
+fs.renameSync=(from,to,...args)=>{if(!paused&&from===${JSON.stringify(lockPath)}){paused=true;fs.writeFileSync(${JSON.stringify(readyToRelease)},'ready');const end=Date.now()+60000;
+while(!fs.existsSync(${JSON.stringify(release)})){if(Date.now()>end)throw Error('release barrier timeout');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}}return rename(from,to,...args);};
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
+    // Brief contention means ready-to-release, not rm followed by many expensive
+    // safety probes still inside the gate. Those legitimately exceed 10s on load.
+    const barrier = { ready: readyToRelease, release, script: releaseScript };
     const writer = projectProcess(f, ['finish', old.id], { script: barrier.script, terminal: owner, env: f.env });
     let contender;
     try {
@@ -2068,7 +2298,11 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
 fs.renameSync=(from,to,...args)=>{if(to===${JSON.stringify(lock)})fs.writeFileSync(${JSON.stringify(ready)},'ready');return rename(from,to,...args);};
 const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
       contender = projectProcess(f, action === 'tell' ? ['tell', other.id, 'Continue.'] : ['spawn', 'new', '--project', 'demo', '--agent', 'pi', 'Count.'], { script, terminal: owner, env: f.env });
-      await until(() => fs.existsSync(ready)); fs.writeFileSync(barrier.release, 'go');
+      if (action === 'tell') {
+        const told = await contender.result; assert.equal(told.code, 0, told.out);
+        assert.ok(!fs.existsSync(ready), 'An unrelated tell does not wait for placement');
+      } else await until(() => fs.existsSync(ready));
+      fs.writeFileSync(barrier.release, 'go');
       const stopped = await writer.result; assert.equal(stopped.code, 0, stopped.out);
       const admitted = await contender.result; assert.equal(admitted.code, 0, admitted.out);
     } finally { fs.writeFileSync(barrier.release, 'go'); await writer.result; if (contender) await contender.result; }
@@ -2258,7 +2492,8 @@ gapTests['launch-nonce-recovery'] = async () => {
       const call = args => crew(args, { cwd: f.home, terminal: owner, env: f.env });
       let information;
       try {
-        await until(() => fs.existsSync(client.ready));
+        await until(() => fs.existsSync(client.ready) || pending.child.exitCode !== null);
+        if (!fs.existsSync(client.ready)) assert.fail(`Launch phase ${phase}: ${(await pending.result).out}`);
         const task = f.task('abandoned'), intent = task.terminalLaunches.at(-1);
         assert.equal(intent.task, task.id); assert.equal(intent.home, f.labels ? JSON.parse(fs.readFileSync(path.join(f.home, 'crew.json'), 'utf8')).tag : null);
         if (!['ack', 'published'].includes(phase)) {
@@ -2540,14 +2775,38 @@ const r=spawnSync('git',args,{encoding:'utf8'});if(r.status!==0){console.error(r
           owner = `restart-${name}`; const w = readWorld(); w.terminals[owner] = { address: owner, state: 'live', labels: {} }; fs.writeFileSync(world, JSON.stringify(w));
           assert.equal(call(['start']).code, 0, 'A new coordinator can recover a prior spawn reservation');
         }
-        // Two admissions may simultaneously discover/reclaim a dead placement
-        // gate. They must preserve the dead task and name the same safe command.
-        const contenders = ['one', 'two'].map(id => projectProcess(f, ['spawn', id, '--project', 'demo', '--agent', 'pi', 'Count.'], { terminal: owner, env: f.env }));
-        for (const contender of contenders) {
-          const result = await contender.result; assert.equal(result.code, 4, result.out);
-          assert.match(result.out, /worker-space-abandoned/); assert.match(result.out, /crew finish abandoned --force/);
+        // Two admissions may simultaneously reclaim a dead publisher. Pre-launch
+        // reservations are fenced automatically; any launch authority stays
+        // explicit and conservative. Partial copies are never discarded here.
+        // This allocator deliberately owns one fixed interrupted copy, not the
+        // contenders' fresh copies. Keep its receipt/return checks unchanged.
+        const admissionEnv = { ...f.env, ...(phase === 'delivery' ? { CREW_TOOL_DELIVERY: '' } : {}) };
+        const contenders = ['one', 'two'].map(id => projectProcess(f, ['spawn', id, '--project', 'demo', '--agent', 'pi', 'Count.'], { terminal: owner, env: admissionEnv }));
+        const admissions = await Promise.all(contenders.map(contender => contender.result));
+        for (const [index, admission] of admissions.entries()) {
+          let result = admission;
+          if (phase !== 'launch' && result.code === 4 && /worker-space-busy: a worker is still being published/.test(result.out)) {
+            assert.ok(!fs.existsSync(path.join(f.home, 'tasks', ['one', 'two'][index])), 'A pending live allocator refuses before reserving a contender');
+            // Its competing admission has now finished publishing. This is the
+            // documented live-preparation retry, not an abandoned-home refusal.
+            result = await projectProcess(f, ['spawn', ['one', 'two'][index], '--project', 'demo', '--agent', 'pi', 'Count.'], { terminal: owner, env: admissionEnv }).result;
+          }
+          // Native process identity can briefly become unreadable after kill
+          // (notably with Windows PID reuse under parallel process churn). A
+          // fail-closed unknown is documented retryable, never proof of death.
+          // Retry only that refusal; retain real OS death proof, partial-copy
+          // preservation and explicit recovery for possible launches.
+          for (let retry = 0; retry < 3 && result.code === 4 && /preparation abandoned has unverifiable spawner identity/.test(result.out); retry++) {
+            assert.equal(f.task(task.id).preparation.token, task.preparation.token);
+            result = await projectProcess(f, ['spawn', ['one', 'two'][index], '--project', 'demo', '--agent', 'pi', 'Count.'], { terminal: owner, env: admissionEnv }).result;
+          }
+          assert.equal(result.code, phase === 'launch' ? 4 : 0, result.out);
+          if (phase === 'launch') {
+            assert.match(result.out, /worker-space-abandoned/); assert.match(result.out, /crew finish abandoned --force/);
+          }
         }
-        assert.equal(f.task(task.id).state, 'preparing', 'Detection does not silently discard partial work');
+        assert.equal(f.task(task.id).state, phase === 'launch' ? 'preparing' : 'failed');
+        if (phase !== 'launch') assert.ok(f.task(task.id).preparation.cancelled, 'Dead publisher is fenced without discarding partial work');
         if (phase === 'after-copy') {
           fs.writeFileSync(path.join(task.worktree, 'protected.txt'), 'keep until explicit force');
           const protectedResult = call(['finish', task.id]); assert.equal(protectedResult.code, 6, protectedResult.out);
@@ -2558,9 +2817,18 @@ const r=spawnSync('git',args,{encoding:'utf8'});if(r.status!==0){console.error(r
         const finishers = [1, 2].map(() => projectProcess(f, ['finish', task.id, '--force'], { terminal: owner, env: f.env }));
         for (const finisher of finishers) {
           const result = await finisher.result; assert.ok([0, 4].includes(result.code), result.out);
-          if (result.code === 4) assert.match(result.out, /worker-space-busy/);
+          if (result.code === 4) assert.match(result.out, /worker-space-busy|spawner is unverifiable/);
         }
-        const retried = call(['finish', task.id, '--force']); assert.equal(retried.code, 0, retried.out);
+        let retried = call(['finish', task.id, '--force']);
+        // A killed Windows PID can be reused between the real death check and
+        // finish. An unreadable new instance must remain protected; retry only
+        // that documented unknown, still requiring successful guarded cleanup.
+        for (let retry = 0; retry < 3 && retried.code === 4 && /spawner is unverifiable/.test(retried.out); retry++) {
+          assert.equal(f.task(task.id).preparation.token, task.preparation.token);
+          assert.ok(!f.task(task.id).preparation.cancelled, 'Unknown process identity cannot cancel preparation');
+          retried = call(['finish', task.id, '--force']);
+        }
+        assert.equal(retried.code, 0, retried.out);
         const closed = f.task(task.id); assert.equal(closed.state, 'closed'); assert.ok(closed.preparation.cancelled);
         assert.ok(!fs.existsSync(task.worktree), 'Owned partial copy returned after confirmed spawner death and force');
         if (phase === 'delivery') {
@@ -3169,6 +3437,28 @@ else console.log(JSON.stringify(pr.state === 'MERGED' ? [pr] : []));`);
   const pr = patch => fs.writeFileSync(control, JSON.stringify({ ...JSON.parse(fs.readFileSync(control)), ...patch }));
   return { ...f, origin, control, call, spawn, pr };
 }
+gapTests['merged-publication-proof'] = () => {
+  const f = leftoversFixture('merged-publication');
+  for (const mode of ['exact', 'ancestor', 'private', 'unknown']) {
+    const t = f.spawn(mode), published = git('-C', t.worktree, 'rev-parse', 'HEAD').trim();
+    // Squash publication deliberately does not retain source commits on main.
+    git('-C', f.repo, 'merge', '--squash', t.branch);
+    git('-C', f.repo, 'commit', '-qm', `squash ${mode}`);
+    f.pr({ mergeCommit: { oid: git('-C', f.repo, 'rev-parse', 'HEAD').trim() } });
+    git('-C', t.worktree, 'push', '-q', 'origin', '--delete', t.branch);
+    if (mode === 'ancestor') git('-C', t.worktree, 'reset', '--hard', `${published}^`);
+    if (mode === 'private') commit(t.worktree, { 'private.txt': 'not published' }, 'private');
+    if (mode === 'unknown') f.pr({ down: true });
+    const preload = path.join(f.dir, `${mode}.cjs`);
+    fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;cp.spawnSync=(p,a,o)=>p==='git'&&a.some(v=>['ls-remote','fetch'].includes(v))?{status:1,stdout:'',stderr:'transport unavailable'}:orig(p,a,o);require('node:module').syncBuiltinESMExports();`);
+    const r = f.call(['finish', t.id], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    const safe = ['exact', 'ancestor'].includes(mode);
+    assert.equal(r.code, safe ? 0 : 6, r.out);
+    assert.equal(fs.existsSync(t.worktree), !safe, r.out);
+    if (!safe) assert.equal(readWorld().terminals[t.terminal].state, 'live', 'Unproven work is never stopped');
+  }
+};
+
 gapTests['closed-scratch'] = async () => {
   const f = leftoversFixture('scratch');
   for (const state of ['MERGED', 'CLOSED']) {
@@ -3244,7 +3534,7 @@ gapTests['closed-safety'] = () => {
     const t = f.spawn(`failed-${command}`), preload = path.join(f.dir, `${command}.cjs`);
     fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;cp.spawnSync=(p,a,o)=>p==='git'&&a.includes(${JSON.stringify(command)})?{status:1,stdout:'',stderr:'injected git failure'}:orig(p,a,o);require('node:module').syncBuiltinESMExports();`);
     r = f.call(['finish', t.id], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
-    assert.equal(r.code, 6, r.out); assert.equal(readWorld().terminals[t.terminal].state, 'live'); assert.ok(fs.existsSync(t.worktree));
+    assert.equal(r.code, 0, r.out); assert.ok(!fs.existsSync(t.worktree), 'Verified PR publication needs no second Git transport proof');
   }
 };
 
@@ -5573,19 +5863,26 @@ gapTests['plain-land-lifecycle-facts'] = () => {
 };
 
 gapTests['review-label-pr-state-failures'] = () => {
-  const f = reviewLabelsFixture('pr-state-failures');
+  const probe = path.join(root, 'state-timeouts.cjs'), observed = path.join(root, 'state-timeouts.jsonl');
+  fs.writeFileSync(probe, `const cp=require('node:child_process'),fs=require('node:fs'),original=cp.spawnSync;
+cp.spawnSync=function(command,args,options){const r=original.apply(this,arguments);
+ if(args[0]?.endsWith('gh.mjs')&&args[0].includes('labels-pr-state-failures')&&args.includes('repos/acme/demo/pulls/42'))fs.appendFileSync(${JSON.stringify(observed)},JSON.stringify({timeout:options.timeout,error:r.error?.code})+'\\n');return r;};require('node:module').syncBuiltinESMExports();`);
+  const f = reviewLabelsFixture('pr-state-failures', { NODE_OPTIONS: `--require ${JSON.stringify(probe)}` });
+  const bounds = () => fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
   for (const [id, patch] of [['denied', { prDenied: true }], ['invalid', { prResponse: { state: 'unknown' } }], ['timeout', { prDelay: 5000 }]]) {
     f.parent(id); f.control({ prDenied: false, prResponse: null, prDelay: 0, ...patch });
-    let at = f.calls().length, started = performance.now();
+    let at = f.calls().length;
     const { task, result } = f.start(id);
     assert.equal(task.state, 'working'); assert.equal(f.warnings(result).length, 1, result.out);
     assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1, 'Failed state reads are never retried');
-    assert.ok(performance.now() - started < 8000, 'State reads have a bounded timeout');
-    at = f.calls().length; started = performance.now();
+    assert.ok(bounds().every(r => r.timeout === 2000), 'Each state read has the actual two-second subprocess bound, independent of unrelated review setup');
+    if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT', 'The delayed state read really times out');
+    at = f.calls().length;
     const done = f.done(task, 'APPROVE');
     assert.equal(done.code, 0, done.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(done).length, 1, done.out);
     assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
-    assert.ok(performance.now() - started < 8000);
+    assert.equal(bounds().at(-1).timeout, 2000);
+    if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT');
     assert.deepEqual(f.control().labels, ['unrelated']);
   }
   assert.equal(f.writes().length, 0, 'Unknown PR state never permits label mutations');
@@ -5632,10 +5929,26 @@ gapTests['review-label-failures'] = () => {
   f.control({ removeDenied: false }); n = f.calls().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.calls().length, n, 'No retry after failure');
 };
 
+let testFailure;
 try {
   const onlyGaps = process.argv.find(a => a === '--gaps' || a.startsWith('--gaps='));
-  for (const [name, test] of Object.entries(gapTests)) if ((!onlyGaps && !process.argv.includes('--main')) || onlyGaps === '--gaps' || onlyGaps === `--gaps=${name}`) { await test(); console.log(`PASS: gap ${name}`); }
-  if (!onlyGaps) {
+  const mainOnly = process.argv.includes('--main');
+  const fullRun = !mainOnly && (!onlyGaps || onlyGaps === '--gaps');
+  if (fullRun) {
+    // Each process gets its own root, environment, fake Core and mutable globals.
+    // Start the large legacy integration group first so it overlaps the gaps.
+    const result = await runGroups([...(onlyGaps ? [] : ['main']), ...Object.keys(gapTests)], { script: fileURLToPath(import.meta.url) });
+    if (result.failures.length) process.exitCode = 1;
+  } else {
+    if (onlyGaps && !Object.hasOwn(gapTests, onlyGaps.slice('--gaps='.length))) throw Error(`Unknown test gap: ${onlyGaps}`);
+    for (const [name, test] of Object.entries(gapTests)) if (onlyGaps === `--gaps=${name}`) {
+      const at = Date.now();
+      if (!process.env.CREW_TEST_GROUP_CHILD) console.log(`START: gap ${name}`);
+      await test();
+      if (!process.env.CREW_TEST_GROUP_CHILD) console.log(`PASS: gap ${name} (${((Date.now() - at) / 1000).toFixed(3)}s)`);
+    }
+  }
+  if (mainOnly) {
   // The focused fixtures have their own homes and copies, but share the fake Core transport.
   fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
   // Status uses spawn time (creation while preparing), freezes settled tasks, and formats
@@ -6270,7 +6583,7 @@ if (a[0] === 'start') {
   // A copy that was already there belongs to other work: the task fails and the copy is left alone.
   git('-C', project, 'worktree', 'add', '-q', '-b', 'feature/taken', path.join(root, 'taken'), 'HEAD');
   r = dl(['spawn', 'taken', '--project', 'pooled', '--kind', 'ship', '--agent', 'pi', 'x']); assert.equal(r.code, 5); assert.match(r.out, /feature\/taken already has a working copy at .*; it was left alone/);
-  assert.equal(taskOf('taken').state, 'failed'); assert.ok(fs.existsSync(path.join(root, 'taken')) && !calls().some(e => e.a[0] === 'finish'));
+  assert.ok(!fs.existsSync(path.join(homeDir, 'tasks', 'taken')), 'Refused foreign allocation consumes no task ID'); assert.ok(fs.existsSync(path.join(root, 'taken')) && !calls().some(e => e.a[0] === 'finish'));
   // A failure after stopping closes the task with a durable postponed return, not a dead worker on an open task.
   fs.writeFileSync(stuck, '');
   r = dl(['finish', 'p1']); assert.equal(r.code, 0); assert.match(r.out, /delivery did not take the working copy back \(kept .*the worktree is locked/);
@@ -6991,6 +7304,10 @@ if (a[0] === '--version') process.exit(0);`);
 
   console.log('PASS: who does the work (profiles, per-account quota, passing over, hand-over on a limit, relaunch), companion tools (list, backlog, copies from the delivery workflow, no-mistakes delivery, a repository\'s own delivery workflow), follow-ups, review, delivery as a pull request, self-repair (crash record, fix, guarded pull request, update after merge, rollback) and crew helpers, status durations, home and project setup, single ownership, spawn request, worker report, wait outcomes, guarded finish, owner takeover, project removal, the Claude worker command, its folder trust and account choice, and the five reviewed defects');
   }
+} catch (error) {
+  testFailure = error;
+  throw error;
 } finally {
-  fs.rmSync(root, { recursive: true, force: true });
+  try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+  catch (error) { if (testFailure) console.error(`Cleanup also failed: ${error.message}`); else throw error; }
 }

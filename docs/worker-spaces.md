@@ -25,13 +25,18 @@ and Core launch. A setting change before reservation affects that task; a settin
 after reservation does not, even if its terminal starts physically after the setting
 command returns. Placement uses a home-wide `worker-spaces.lock` gate, not comparisons of task
 records and lock-file existence. **Invariant:** admission owns the gate continuously while reading
-tasks, observing Core, selecting placement and reserving the task; every participating task writer
-and terminal start/stop/replacement owns that same gate. A replacement owns it from before removing
-the old terminal until the replacement is published (or failure is saved). Admission therefore
+tasks, observing Core, selecting placement and reserving the task; terminal start/stop/replacement
+and placement-affecting task writers own that same gate. Follow-ups and recovery metadata use
+only per-task writer/lifecycle locks, never placement. Stop/finish hold the task's lifecycle
+lock across their terminal transition, as replacement already does through its transaction;
+this excludes same-task follow-ups without blocking messages to unrelated workers. A tell
+also holds lifecycle continuously through terminal validation, bookkeeping and the actual send.
+A replacement owns the gate from before removing the old terminal until the replacement is
+published (or failure is saved). Admission therefore
 cannot observe a temporary empty space, nor can a replacement finish between its task and Core
 reads. Automatic observation-only hand-over, manual relaunch, finish/cleanup retries, review and
-ordinary launches all participate. Task transactions acquire the gate before their per-task locks;
-admission acquires it before the short registry transaction. Registry-only settings and project
+ordinary launches all participate. Placement-affecting task transactions acquire the gate before
+their per-task locks; admission acquires it before the short registry transaction. Registry-only settings and project
 edits do not need it and remain usable during slow Core calls.
 
 Copy allocation stays outside both gate and registry lock. A saved preparing reservation with no
@@ -52,10 +57,16 @@ an older task record still says preparing. For a proven-dead spawner, finish can
 under the placement gate, then applies ordinary copy/terminal protections; --force is required
 when unfinished work could be discarded. Every preparation update and the final launch check
 its token/state under that gate, so cancelled preparation cannot publish late. New per-project
-admission encountering a dead reservation refuses in one line naming the exact home-qualified
-`crew finish <id> --force` command, rather than endlessly claiming a worker is still launching.
-It does not silently discard another task's partial work. Concurrent recovery commands serialize;
-losers may retry and an already-finished recovery is idempotent.
+admission automatically fences a proven-dead reservation when no Core launch intent or receipt
+exists, warns once and continues. It keeps the failed task and any partial copy/allocator evidence
+for guarded finish, never silently discarding that work. Possible launches still refuse with the
+exact home-qualified `crew finish <id> --force` command for explicit reconciliation. Concurrent
+recovery commands serialize; losers may retry and an already-finished recovery is idempotent.
+A known allocation failure removes its empty task directory only when no working copy, positive
+allocation receipt or launch authority exists. Exhausted-pool review retries therefore reuse the
+first review ID instead of accumulating permanent failed tasks; foreign and partial copies stay.
+Timeout/launch errors from the allocator remain ambiguous and retain their task/receipt evidence,
+since an unacknowledged allocation is not proof that no copy was created.
 
 Every Core launch, including replacements, first persists an immutable per-run intent containing
 a fresh random nonce, publisher OS identity, task/home, cwd, placement and agent. Only then is
@@ -117,7 +128,7 @@ and validates current preparation/terminal authority under the gate. Optional po
 labels/backlog work and the sweep driver also run outside the outer finish gate; each waiting
 copy is reloaded and returned under its own guarded attempt. Opportunistic merged-branch proof
 uses a five-second shared budget with at most two seconds per subprocess; unknown proof keeps
-the branch. Foreground tell/spawn acquisition allows ten seconds for brief gate contention;
+the branch. Foreground spawn acquisition allows ten seconds for brief gate contention;
 observation writers still yield immediately and publication keeps its longer allowance.
 Copy returns, including delivery-managed returns, run outside placement after terminal removal
 and generation cancellation are saved. A separate per-task process-owned return lock spans
@@ -518,7 +529,18 @@ registrations, internal fallback IDs, and legacy saved-name inheritance without 
 
 `--gaps=finish-idempotent-race` pauses ordinary and forced finishes before gate acquisition,
 lets another finish close the task, and proves duplicate cleanup preserves a reused folder.
-The existing `--gaps=preparation-recovery` concurrent finish assertions remain unchanged.
+The `--gaps=preparation-recovery` concurrent finish assertions retain partial-copy and launch
+protections while checking automatic pre-launch fencing. `--gaps=abandoned-admission` checks
+unrelated-project admission after interrupted allocations, retaining partial user work.
+`--gaps=allocation-failure-records` checks repeated exhausted-pool review attempts leave no
+phantom task/terminal and reuse the first review ID once allocation becomes available.
+
+`--gaps=tell-wait-without-placement` holds a live placement claim while proving follow-up
+message delivery, review invalidation, wait recovery persistence and sleeping never acquire
+placement. `--gaps=tell-transition-safety` pauses stop/finish/replacement and proves same-task
+messages remain excluded while unrelated tells succeed. `--gaps=tell-send-transition-safety`
+pauses the actual send and proves a terminal transition cannot remove the checked worker
+before delivery. These use isolated fake Core only.
 
 `--gaps=finish-contention` uses deterministic settle/transition barriers to prove unrelated
 tell/spawn progress, same-task follow-up/replacement protection, foreign-holder preservation,

@@ -412,7 +412,8 @@ function reviveRelaunchedTask(h, task) {
 }
 const sameWorker = (a, b) => a && b && a.state === b.state && a.terminal === b.terminal && a.relaunched === b.relaunched;
 // Placement invariant: while this gate is held, no other participating command can
-// reserve a task, publish task state, or start/stop/replace a task terminal.
+// reserve a task or start/stop/replace a task terminal. Follow-ups and recovery
+// metadata use only per-task locks; they never change terminal placement.
 // Admission holds it continuously across task reads, Core observation, decision
 // and registry reservation. Replacement holds it across the entire terminal gap.
 // Lock order is placement gate -> registry (if needed) -> task transaction;
@@ -634,13 +635,19 @@ function lockedTaskTransaction(h, id, action, { observation = false, waitMs = 20
   const options = { observation, waitMs, reentrant: false, busyCode: 6,
     busyMessage: `task-busy: ${id}; retry the command after its writer releases the task locks. Do not remove a live or unverifiable lock.` };
   const write = () => withOwnedProcessLock(lock, () => {
-    if (observation && fs.existsSync(priority)) return;
+    if (observation && !placementGates.has(priority) && fs.existsSync(priority)) return;
     return action(readJson(taskFile(h, id)));
   }, options);
-  if (observation) return fs.existsSync(priority) ? undefined : write();
+  if (observation) return !placementGates.has(priority) && fs.existsSync(priority) ? undefined : write();
   // These locks need the same atomic populated ownership proof as the outer
   // gate: a publisher can die between acknowledgement and its final task write.
-  return withOwnedProcessLock(priority, write, options);
+  return withOwnedProcessLock(priority, write, { ...options, reentrant: true });
+}
+// Terminal transitions exclude same-task follow-ups without blocking messages to
+// unrelated tasks. The lock order stays placement -> lifecycle -> task writer.
+function withTaskLifecycle(h, id, action, busyCode = 6) {
+  return withOwnedProcessLock(`${taskFile(h, id)}.lifecycle.lock`, action, { waitMs: 10000, busyCode,
+    busyMessage: `task-busy: ${id}; retry after its terminal transition completes.` });
 }
 // Historical addresses are ownership evidence, not a cwd/label-based adoption list.
 function ownedTerminals(task) {
@@ -2219,14 +2226,23 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
         refuse('The crew registration changed during repair admission; retry. No task or terminal was created.');
       }
       const independent = !Object.hasOwn(record, 'workerSpace');
-      const tasks = independent && h.config.workerSpaceMode === 'per-project' ? workerSpaceTasks(h) : null;
+      let tasks = independent && h.config.workerSpaceMode === 'per-project' ? workerSpaceTasks(h) : null;
       const preparations = tasks?.filter(t => t.state === 'preparing' && !t.terminal) ?? [];
       const owners = preparations.map(task => ({ task, state: spawnerState(task.preparation?.owner) }));
-      const abandoned = owners.find(item => item.state === 'dead')?.task;
-      if (abandoned) refuse(`worker-space-abandoned: preparation ${abandoned.id} lost its spawner; clear it with ${preparationClearCommand(h, abandoned.id)}. Nothing was launched.`, 4);
+      for (const { task: abandoned } of owners.filter(item => item.state === 'dead')) {
+        // No launch intent means Core was never called. Fence the dead publisher
+        // automatically, but retain any partial copy/allocator receipt for guarded
+        // finish. A possibly issued launch still requires explicit reconciliation.
+        if (abandoned.terminalLaunches !== undefined || fs.existsSync(path.join(taskDir(h, abandoned.id), `launch-${abandoned.preparation?.token}.json`))) {
+          refuse(`worker-space-abandoned: preparation ${abandoned.id} lost its spawner; clear it with ${preparationClearCommand(h, abandoned.id)}. Nothing was launched.`, 4);
+        }
+        const recovered = recoverPreparingTask(h, abandoned);
+        tasks = tasks.map(task => task.id === abandoned.id ? recovered : task);
+        console.error(`crew: recovered abandoned preparation ${abandoned.id}; no launch was issued. Partial copy evidence retained; ${preparationClearCommand(h, abandoned.id)} returns it.`);
+      }
       const unknown = owners.find(item => item.state === 'unknown')?.task;
       if (unknown) refuse(`worker-space-unavailable: preparation ${unknown.id} has unverifiable spawner identity; restore process-identity access or inspect ${slash(taskFile(h, unknown.id))} before recovery. Nothing was launched.`, 4);
-      pending = preparations.length > 0;
+      pending = owners.some(item => item.state !== 'dead');
       if (pending) return false; // release the gate so this launch can publish
       const occupancy = tasks ? workerSpaceOccupancy(h, tasks, deadline) : null;
       // Resolve outside projects.lock, then recheck the exact registration at
@@ -2283,12 +2299,22 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
   };
   const savePreparing = value => withPlacementGate(h, () => { assertPreparing(); saveTask(h, value); }, publicationWait);
 
-  const failed = why => { savePreparing({ ...record, state: 'failed', error: why.slice(0, 400) }); refuse(`Could not create the working copy: ${why}`, 5); };
+  const failed = (why, uncertain = false) => {
+    withPlacementGate(h, () => {
+      assertPreparing();
+      const receipt = lastReceipt(path.join(dir, `copy-${record.preparation.token}.json`));
+      // Delete only our never-launched, empty allocation reservation, not an
+      // existing/partially allocated copy or any ambiguous launch authority.
+      if (!uncertain && !fs.existsSync(worktree) && receipt?.created !== true && !record.terminalLaunches) fs.rmSync(dir, { recursive: true });
+      else saveTask(h, { ...record, state: 'failed', error: why.slice(0, 400) });
+    }, publicationWait);
+    refuse(`Could not create the working copy: ${why}`, 5);
+  };
   if (delivered) {
     const got = runTool('delivery', ['start', ...(branch ? [branch] : ['--detach', id]), '--json'], { cwd: project.path, timeout: 600000, stdoutFile: path.join(dir, `copy-${record.preparation.token}.json`) });
     let started = null;
     try { started = JSON.parse(lastLine(got.stdout)); } catch { /* reported below */ }
-    if (got.code !== 0 || typeof started?.path !== 'string') failed(`delivery gave no working copy (${lastLine(got.stderr || got.stdout)})`);
+    if (got.code !== 0 || typeof started?.path !== 'string') failed(`delivery gave no working copy (${lastLine(got.stderr || got.stdout)})`, Boolean(got.error));
     // Invariant: a task gets a copy made for it. One that was already there belongs to other work and is left alone.
     if (started.created !== true) failed(`${branch ?? id} already has a working copy at ${slash(started.path)}; it was left alone`);
     worktree = slash(started.path);
@@ -2298,7 +2324,7 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
     const wt = branch
       ? run('git', ['-C', project.path, 'worktree', 'add', '-b', branch, worktree, 'HEAD'])
       : run('git', ['-C', project.path, 'worktree', 'add', '--detach', worktree, 'HEAD']);
-    if (wt.code !== 0) failed(wt.stderr.trim());
+    if (wt.code !== 0) failed(wt.stderr.trim(), Boolean(wt.error));
   }
   if (intent) fs.writeFileSync(intent, `${task.trim()}\n`);
   // Frozen at reservation: newer settings or copy signals cannot reclassify this task.
@@ -2459,7 +2485,7 @@ function recoverWorker(h, task, state, observed, timing) {
   if (!previous && !error && !idle) return {};
   let recovery = previous ? { ...previous } : { terminal: task.terminal, errors: 0 };
   if (recovery.state !== state) { recovery.state = state; recovery.since = now(); }
-  const persist = () => taskTransaction(h, task.id, latest => {
+  const persist = () => lockedTaskTransaction(h, task.id, latest => {
     if (sameWorker(latest, task) && JSON.stringify(latest.recovery) !== JSON.stringify(recovery)) {
       writeJson(taskFile(h, task.id), { ...latest, recovery, updated: now() });
     }
@@ -2487,7 +2513,7 @@ function recoverWorker(h, task, state, observed, timing) {
   if (error) { recovery.errors = attempt; recovery.lastErrorNudge = at; }
   else recovery.idleNudged = at;
   // A fast worker may have reported during send: append history to its newest record.
-  taskTransaction(h, task.id, latest => {
+  lockedTaskTransaction(h, task.id, latest => {
     writeJson(taskFile(h, task.id), { ...latest, ...(latest.terminal === task.terminal ? { recovery } : {}), updated: now(),
       nudges: [...(latest.nudges ?? []), { at, kind: error ? 'error' : 'idle', why: line ?? 'idle without a report', terminal: task.terminal, attempt }] });
   }, { observation: true });
@@ -2725,14 +2751,15 @@ function cmdStop(args) {
   requireOwner(h, 'stop work');
   const force = args.includes('--force'), id = args.find(a => !a.startsWith('--'));
   if (!id) refuse('Usage: crew stop <id> [--force]');
-  return withPlacementGate(h, () => {
+  loadTask(h, id);
+  return withPlacementGate(h, () => withTaskLifecycle(h, id, () => {
     const task = reconcileTerminalLaunches(h, recoverPreparingTask(h, loadTask(h, id)));
     const result = stopWorker(task, { force });
     if (result.stopped && task.state !== 'closed') saveTask(h, { ...loadTask(h, id), state: task.state === 'reported' ? 'reported' : 'stopped', stopped: now(), terminalLaunches: (task.terminalLaunches ?? []).map(item => ({ ...item, cancelled: item.cancelled ?? now() })) });
     if (result.stopped) reviewLabels(h, id, 'abandon');
     console.log(`${result.stopped ? 'stopped' : 'not stopped'} ${id}: ${result.how}`);
     if (!result.stopped) process.exitCode = 6;
-  });
+  }));
 }
 
 // A ship task's branch outlives its working copy on purpose: it holds the commits.
@@ -2918,11 +2945,10 @@ function closedPrScratch(h, task) {
     return ahead ? { state: pr.state, why: `${ahead} unpushed commits` } : null;
   }
   const head = git('rev-parse', '--verify', 'HEAD');
-  const behind = unpushedCommits(git, branchOf(task));
-  if (behind === undefined) return { state: pr.state, why: 'publication that could not be checked against origin' };
-  if (behind > 0) return { state: pr.state, why: `${behind} unpushed commits` };
-  // With zero unpushed commits (or an auto-deleted branch), the merged PR head
-  // or merge commit can also prove that an older local HEAD was published.
+  // The fresh, repository/branch-verified closed PR itself proves publication.
+  // Requiring another origin round trip can strand squash-merged copies forever
+  // when the source branch is deleted or Git transport is slow/unavailable.
+  // Only exact head equality or merged-history containment authorizes cleanup.
   const contained = head.code === 0 && pr.headRefOid !== head.stdout.trim() && pr.state === 'MERGED' && [pr.headRefOid, pr.mergeCommit?.oid].some(sha =>
     /^[a-f0-9]{40,64}$/i.test(sha ?? '') && git('merge-base', '--is-ancestor', head.stdout.trim(), sha).code === 0);
   if (head.code !== 0 || (pr.headRefOid !== head.stdout.trim() && !contained)) return { state: pr.state, why: 'unpublished work or a local head not covered by the closed PR' };
@@ -3175,7 +3201,7 @@ function cmdFinish(args, options = {}) {
   if (settling) {
     for (const worker of ownedTerminals(before)) workerToStop({ ...before, terminal: worker.address, agent: worker.agent }, false);
   }
-  const result = withPlacementGate(h, () => {
+  const result = withPlacementGate(h, () => withTaskLifecycle(h, id, () => {
     if (settling) {
       const current = loadTask(h, id);
       // A competing finish may already have closed this task. Its current closed
@@ -3185,7 +3211,7 @@ function cmdFinish(args, options = {}) {
     // No unlocked settling observation authorizes force/preparation cleanup;
     // finishTask always reloads and validates the current task under this gate.
     return finishTask(h, args, options);
-  });
+  }));
   result?.complete?.();
   reviewLabels(h, id, 'abandon');
   if (result?.backlog && loadTask(h, id).state === 'closed') backlogMove(h, id, 'done');
@@ -3317,7 +3343,11 @@ function cmdTell(args) {
   const [id, ...words] = args, message = words.join(' ').trim();
   if (!id || !message) refuse('Usage: crew tell <id> "<message for the worker>"');
   const task = loadTask(h, id);
-  try { sendTaskTell(h, task, message); } catch (error) { refuse(error.message, error.code ?? 4); }
+  // Hold lifecycle through the actual send, not just its bookkeeping: otherwise a
+  // stop/relaunch could remove the checked terminal between the write and send.
+  try { withTaskLifecycle(h, id, () => sendTaskTell(h, task, message), 4); } catch (error) { refuse(error.message, error.exitCode ?? error.code ?? 4); }
+  // Slow advisory lookups must not exclude the worker's immediate done command.
+  reviewLabels(h, id, 'rework');
   console.log(`told ${id}; next: crew wait ${id}`);
 }
 function sendTaskTell(h, task, message) {
@@ -3332,17 +3362,16 @@ function sendTaskTell(h, task, message) {
   // The task is open again BEFORE the message goes out, so a fast worker's new report is
   // never overwritten by this command.
   const told = now();
-  taskTransaction(h, id, current => {
+  lockedTaskTransaction(h, id, current => {
     if (!sameWorker(current, task) || current.state !== task.state || current.reported !== task.reported || current.told !== task.told) no('worker or report changed; nothing was sent');
     writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1, updated: now() });
   }, { waitMs: 10000 });
   const sent = hc(['send', task.terminal, text]);
-  taskTransaction(h, id, current => {
+  lockedTaskTransaction(h, id, current => {
     if (!sameWorker({ ...current, state: task.state }, task) || current.told !== told) return;
     if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
   }, { waitMs: 10000 });
   if (sent.code !== 0) no(`Core did not deliver the message to terminal ${task.terminal}: ${lastLine(sent.stderr || sent.stdout)}`, 4);
-  reviewLabels(h, id, 'rework');
 }
 
 // review: a second pair of eyes on a ship task's branch, as an ordinary read-only task.
@@ -3612,7 +3641,9 @@ function reviewLabels(h, id, action = 'start') {
     if (task.stage === 'plan' || /^Plan:/i.test(first)) return;
     if (completed) recordReviewVerdict(h, task, reviewer, verdict, reviewHeadOf(task));
     if (check && !task.reviewVerdict) return;
-    if (rework && task.reviewVerdict) saveTask(h, { ...loadTask(h, id), reviewVerdict: { ...task.reviewVerdict, needsReview: true, invalidated: true } });
+    if (rework && task.reviewVerdict) lockedTaskTransaction(h, id, current => {
+      if (current.reviewVerdict) writeJson(taskFile(h, id), { ...current, reviewVerdict: { ...current.reviewVerdict, needsReview: true, invalidated: true } });
+    });
     let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? task.reviewVerdict?.pr ?? (abandon ? reviewer.reviewLabelBefore?.pr : null);
     if (!url && rework && run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 }).code !== 0) return;
     if (!url) {
@@ -4024,7 +4055,13 @@ function cmdSelfmerge(args) {
   if (outside.length) no(`it changes files outside crew's own files (${outside.slice(0, 5).join(', ')}). Repository infrastructure is out of scope.`);
   // The suite runs as it would on a clean machine: nothing of this session leaks into it.
   const command = process.env.CREW_SELFTEST || 'node crew.test.mjs';
-  const testEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CREW_|HC_TERMINAL_ID$)/i.test(key)));
+  const testEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CREW_|HC_|HERDR_|CLAUDE_|PI_|A1_)/i.test(key) && key !== 'NODE_OPTIONS'));
+  // A fresh task-owned journal survives an outer timeout, even when stdout's tail
+  // no longer contains the starts of long-running parallel groups. Never inherit
+  // a session's progress destination or reuse an earlier attempt's evidence.
+  const progressFile = path.join(taskDir(h, id), 'selftest-progress.jsonl');
+  fs.writeFileSync(progressFile, '');
+  testEnv.CREW_TEST_PROGRESS_FILE = progressFile;
   const testStarted = Date.now();
   const tested = run(command, [], { shell: true, cwd: wt, env: testEnv, timeout: suiteTimeout });
   const testSeconds = ((Date.now() - testStarted) / 1000).toFixed(1);
@@ -4035,7 +4072,20 @@ function cmdSelfmerge(args) {
     const detail = !tested.error && tested.code !== null
       ? `(${command}, exit ${tested.code}); deadline ${suiteTimeout / 1000} seconds`
       : `(${command}; deadline ${suiteTimeout / 1000} seconds)`;
-    no(`the test suite ${reason} ${detail}:\n${`${tested.stdout}\n${tested.stderr}`.trim().split(/\r?\n/).slice(-12).join('\n')}`);
+    const running = new Map(), completed = [], failures = [];
+    try {
+      for (const line of fs.readFileSync(progressFile, 'utf8').split(/\r?\n/)) {
+        let entry; try { entry = JSON.parse(line); } catch { continue; } // interrupted final append
+        if (typeof entry.name !== 'string') continue;
+        if (entry.event === 'start' && Number.isFinite(entry.at)) running.set(entry.name, entry.at);
+        if (['pass', 'fail'].includes(entry.event) && Number.isFinite(entry.seconds)) {
+          running.delete(entry.name); completed.push(`${entry.name}=${entry.seconds.toFixed(3)}s${entry.event === 'fail' ? ' (failed)' : ''}`);
+          if (entry.event === 'fail') failures.push(`${entry.name}: ${String(entry.failure ?? entry.error ?? 'assertion unavailable (legacy progress record)').replace(/\s+/g, ' ')}`);
+        }
+      }
+    } catch { /* Custom/legacy suites still retain their stdout diagnostic. */ }
+    const progress = `\nRunning groups: ${[...running].map(([name, at]) => `${name} (${((Date.now() - at) / 1000).toFixed(3)}s)`).join(', ') || 'none recorded'}\nCompleted groups: ${completed.join(', ') || 'none recorded'}\nFailed groups: ${failures.join('; ') || 'none recorded'}\nProgress log: ${progressFile}`;
+    no(`the test suite ${reason} ${detail}:\n${`${tested.stdout}\n${tested.stderr}`.trim().split(/\r?\n/).slice(-12).join('\n')}${progress}`);
   }
   const subject = git('log', '--reverse', '--format=%s', 'origin/main..HEAD').stdout.split(/\r?\n/).find(Boolean) || 'Repair the reported crew defect';
   // Commit subjects are untrusted prose, not PR-body markup. Keep the outcome one bounded line.
