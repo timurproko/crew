@@ -97,7 +97,20 @@ function writeJson(file, value, { retrySharing = true, exclusive = false } = {})
     }
   } finally { if (created) fs.rmSync(tmp, { force: true }); }
 }
+// Foreground maintenance has one shared deadline, including Git/Core/tool calls.
+// A timeout leaves the durable return receipt for a later command.
+let copySweepDeadline = null;
+// The budget decides whether a return starts, never kills one half way through.
+function unbounded(action) {
+  const saved = copySweepDeadline; copySweepDeadline = null;
+  try { return action(); } finally { copySweepDeadline = saved; }
+}
 function run(command, args, options = {}) {
+  if (copySweepDeadline !== null) {
+    const left = copySweepDeadline - Date.now();
+    if (left <= 0) refuse('copy-return sweep reached its time budget; remaining copies wait', 6);
+    options = { ...options, timeout: Math.max(1, Math.min(options.timeout ?? left, left)) };
+  }
   const { stdoutFile, ...rest } = options;
   const fd = stdoutFile ? fs.openSync(stdoutFile, 'wx') : null;
   try {
@@ -546,7 +559,7 @@ function withPlacementGate(h, action, options = {}) {
 function withOwnedProcessLock(lock, action, { observation = false, waitMs = 2000, reentrant = true, busyCode = 4, busyMessage } = {}) {
   if (reentrant && placementGates.has(lock)) return action();
   const busy = () => refuse(busyMessage ?? `worker-space-busy: placement gate is held or unverifiable at ${slash(lock)}; retry.`, busyCode);
-  const owner = spawnerIdentity(), deadline = Date.now() + waitMs;
+  const owner = spawnerIdentity(), deadline = Math.min(Date.now() + waitMs, copySweepDeadline ?? Infinity);
   // Publish a populated directory atomically: there is never an empty gate owned
   // by a live process. A dead claimant's unique owner file is the reclaim token.
   const candidate = fs.mkdtempSync(path.join(path.dirname(lock), `.${path.basename(lock)}-`));
@@ -1339,6 +1352,7 @@ function cmdStart() {
   const open = allTasks(h).filter(t => t.state !== 'closed');
   console.log(`you hold ${slash(h.dir)} (terminal ${mine})`);
   console.log(open.length ? `unfinished tasks: ${open.map(t => `${t.id}[${t.state}]`).join(' ')}` : 'no unfinished tasks');
+  autoFinishShips(h, null, new Map(), console.log, { reviewers: true });
   returnWaitingCopies(h);
 }
 
@@ -1857,12 +1871,12 @@ function cmdBacklog(args) {
   process.exitCode = r.code ?? 1;
 }
 // Best effort: a task without a backlog item, or a machine without tasks-axi, is fine.
-function backlogMove(h, id, verb, more = []) {
+function backlogMove(h, id, verb, more = [], log = console.log) {
   try {
     const file = backlogFile(h);
     if (!fs.existsSync(file) || !new RegExp(`^- \\[.\\] ${id} `, 'm').test(fs.readFileSync(file, 'utf8'))) return;
     const r = runTool('tasks-axi', [verb, id, ...more, '--file', file], { timeout: 60000 });
-    if (r?.code === 0) console.log(`backlog: ${r.stdout.trim().split(/\r?\n/)[0].replace(/^ok: /, '')}`);
+    if (r?.code === 0) log(`backlog: ${r.stdout.trim().split(/\r?\n/)[0].replace(/^ok: /, '')}`);
     else if (r) console.error(`crew: the backlog item ${id} was not moved (${lastLine(r.stderr || r.stdout)})`);
   } catch { /* the backlog never stops the work */ }
 }
@@ -2575,7 +2589,8 @@ function reportedStage(report) {
   return m ? { stage: m[1].toLowerCase(), ...(link ? { pr: link } : {}) } : { stage: null };
 }
 
-const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
+  copySweepDeadline === null ? ms : Math.max(0, Math.min(ms, copySweepDeadline - Date.now())));
 
 function cmdWait(args) {
   const h = home();
@@ -2588,10 +2603,12 @@ function cmdWait(args) {
   const observations = new Map(), timing = recoveryTimings();
   let nextCheck = Date.now() + Math.min(4000, timing.check);
   ids.forEach(id => loadTask(h, id));
+  const autoNotices = new Map();
+  autoFinishShips(h, ids, autoNotices);
   const deadline = Date.now() + timeout * 1000, settled = new Map(), blocked = new Map();
   while (settled.size < ids.length && Date.now() < deadline) {
     const check = Date.now() >= nextCheck;
-    if (check) nextCheck = Date.now() + timing.check;
+    if (check) { nextCheck = Date.now() + timing.check; autoFinishShips(h, ids, autoNotices); }
     for (const id of ids) {
       if (settled.has(id)) continue;
       const task = loadTask(h, id);
@@ -2665,6 +2682,9 @@ function cmdWait(args) {
     if (blocked.has(id)) { stuck++; console.log(`== ${id}: needs a person - ${blocked.get(id)} (terminal ${task.terminal}); it is still running`); continue; }
     console.log(`== ${id}: ${state}${task.error ? ` - ${task.error}` : ''}`);
     if (fs.existsSync(task.report)) console.log(fs.readFileSync(task.report, 'utf8').trim().split(/\r?\n/).slice(0, 60).join('\n'));
+    // Deliver the verdict first. Questions/malformed reports and blocked workers stay open.
+    if (task.reviews && task.state === 'reported' && ownerState(h).mine && /^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task)))
+      autoFinishTask(h, task);
   }
   if (pending) process.exitCode = 124; else if (stuck) process.exitCode = 7;
 }
@@ -2832,17 +2852,17 @@ function returnCopy(task, project, { force = false, scratch = null, accepted = n
   if (scratch) {
     // Only the verified closed-PR path may bypass ignored KEEP/nested-repository
     // protection. Later observations never replace the accepted history baseline.
-    const seen = snapshotCopy(task.worktree, { scratch: true });
+    const seen = snapshotCopy(task.worktree, { scratch });
     if (!accepted || !seen || seen.incomplete || Object.keys(seen.files).length || seen.head !== scratch.head || seen.operations.length)
       return { ok: false, why: 'protected work changed before ignored scratch cleanup' };
     const roots = gitStatus(task.worktree, '--ignored');
     if (!roots) return { ok: false, why: 'ignored scratch could not be listed' };
-    discarded = roots.filter(e => e.code === '!!').map(e => e.file);
+    discarded = roots.filter(e => e.code === '!!' || scratch.buildOutput && e.code === '??').map(e => e.file);
     // -X is ignored-only; the second -f permits ignored probe repositories.
     // Git does not follow directory symlinks or remove tracked files.
-    const clean = run('git', ['-C', task.worktree, 'clean', '-ff', '-d', '-X'], { timeout: 60000 });
+    const clean = run('git', ['-C', task.worktree, 'clean', '-ff', '-d', ...(scratch.buildOutput ? ['-x', '--', ...BUILD_ROOTS] : ['-X'])], { timeout: 60000 });
     if (clean.code !== 0) return { ok: false, partial: true, why: `ignored scratch cleanup failed (${lastLine(clean.stderr)})` };
-    const after = snapshotCopy(task.worktree, { scratch: true });
+    const after = snapshotCopy(task.worktree, { scratch });
     if (!after || after.incomplete || Object.keys(after.files).length || after.head !== scratch.head || after.operations.length || commitsOnlyInCopy(task.worktree, accepted).length)
       return { ok: false, scratch: true, discarded, why: 'protected work changed during ignored scratch cleanup' };
   }
@@ -2855,6 +2875,7 @@ function discardSummary(back) {
   if (back?.unseen) return '; discarded unseen after explicit --force';
   return back?.discarded?.length ? `; discarded ${back.scratch ? 'ignored scratch' : 'local changes/scratch'} (${listFiles(back.discarded)})` : '; discarded none';
 }
+const slotAvailable = r => /pool slot that no task holds \(available\)/i.test(`${r?.stdout ?? ''} ${r?.stderr ?? ''}`);
 function releaseCopy(task, project, { force = false } = {}) {
   if (task.via === 'delivery') {
     // The shared delivery workflow made the copy, so it takes it back: a pool slot is returned,
@@ -2865,9 +2886,11 @@ function releaseCopy(task, project, { force = false } = {}) {
     for (let i = 0; fs.existsSync(path.join(task.worktree, '.git')) && i < 6; i++) {
       back = runTool('delivery', ['finish', task.worktree, '--force'], { cwd: project?.path, timeout: 180000 });
       if (!back) return { ok: false, why: `Task ${task.id}'s working copy was made by the shared delivery workflow, which is not installed here now; nothing was removed: ${task.worktree}` };
-      if (back.code === 0) break;
+      if (back.code === 0 || slotAvailable(back)) break;
       sleep(1000);
     }
+    // Delivery's own word that the slot is back in the pool (no lease holds it): returned.
+    if (back.code !== 0 && slotAvailable(back)) return { ok: true, said: '; its pool slot was already back in the pool', leftover: '', released: true };
     if (back.code !== 0) return { ok: false, why: `delivery did not take the working copy back (${lastLine(back.stdout || back.stderr)}); it was kept: ${task.worktree}` };
     return { ok: true, said: `; working copy ${task.pooled ? 'returned to the pool' : 'removed'}`, leftover: '', released: true };
   }
@@ -2954,6 +2977,25 @@ function closedPrScratch(h, task) {
   if (head.code !== 0 || (pr.headRefOid !== head.stdout.trim() && !contained)) return { state: pr.state, why: 'unpublished work or a local head not covered by the closed PR' };
   return { head: head.stdout.trim(), state: pr.state };
 }
+const BUILD_ROOTS = ['node_modules', 'dist', '.artifacts', 'build'];
+const isBuildOutput = file => BUILD_ROOTS.some(root => file.startsWith(`${root}/`));
+// A narrow output-only exception, not permission to discard arbitrary new scratch.
+// Remote refs prove publication even when no task PR was recorded. Merged PRs also
+// cover squash/deleted-source branches through closedPrScratch's exact-head proof.
+function buildOutputProof(h, task, proof = null) {
+  if (!BUILD_ROOTS.some(root => fs.existsSync(path.join(task.worktree, root)))) return null;
+  const entries = gitStatus(task.worktree, '--ignored');
+  if (!entries?.length || entries.some(e => !['??', '!!'].includes(e.code) || !isBuildOutput(e.file))) return null;
+  if (fs.existsSync(path.join(task.worktree, '.artifacts', 'KEEP'))) return null;
+  const history = historyOf(task.worktree);
+  if (!history.head || history.operations.length) return null;
+  const published = run('git', ['-C', task.worktree, 'for-each-ref', '--count=1', '--contains', history.head, '--format=%(refname)', 'refs/remotes/origin']);
+  if (!(published.code === 0 && published.stdout.trim())) {
+    proof ??= closedPrScratch(h, task);
+    if (!(proof?.state === 'MERGED' && !proof.why)) return null;
+  }
+  return { head: history.head, buildOutput: true };
+}
 function workInCopy(task, snapshot) {
   const dirty = task.kind === 'ship' ? snapshot ? Object.keys(snapshot.files) : null : [];
   return { dirty, keep: snapshot ? snapshot.keep !== null : fs.existsSync(path.join(task.worktree, '.artifacts', 'KEEP')) };
@@ -2979,12 +3021,12 @@ const listFiles = files => `${files.slice(0, 5).join(', ')}${files.length > 5 ? 
 // a same-size edit below the newest timestamp, or two changes whose sizes cancel out.
 // Never follow symlinks or read contents. A slow/unreadable walk is uncertainty, not clean.
 export function snapshotCopy(folder, { budgetMs = 30000, scratch = false } = {}) {
-  const deadline = performance.now() + budgetMs;
+  const deadline = performance.now() + Math.min(budgetMs, copySweepDeadline === null ? budgetMs : Math.max(0, copySweepDeadline - Date.now()));
   const stamp = p => { try { return fs.lstatSync(path.join(folder, p)).mtimeMs; } catch { return null; } };
   // An existing copy without its Git marker is uninspectable, not empty. A copy already
   // gone is handled separately by finish/return and has no contents left to compare.
   const git = (...a) => (fs.existsSync(path.join(folder, '.git')) ? gitStatus(folder, ...a) : fs.existsSync(folder) ? null : []);
-  const changed = git('--untracked-files=all'), roots = git('--ignored');
+  const changed = git(scratch?.buildOutput ? '--untracked-files=normal' : '--untracked-files=all'), roots = git('--ignored');
   if (!changed || !roots) return null;
   // Filenames are arbitrary keys, including __proto__, constructor and toString.
   const files = Object.create(null), ignored = Object.create(null);
@@ -2992,9 +3034,11 @@ export function snapshotCopy(folder, { budgetMs = 30000, scratch = false } = {})
   const checkTime = () => { if (performance.now() >= deadline) throw new Error('ignored walk exceeded its time budget'); };
   try {
     for (const { code, file } of changed) {
+      if (scratch?.buildOutput && code === '??' && isBuildOutput(file)) continue;
       files[file] = stamp(file);
       if (files[file] === null && !code.includes('D')) throw new Error(`could not read ${file}`);
     }
+    if (scratch?.buildOutput) for (const { file } of roots.filter(e => e.code === '!!' && !isBuildOutput(e.file))) files[file] = stamp(file);
     for (const { file } of roots.filter(e => !scratch && e.code === '!!')) {
       const hash = createHash('sha256'), summary = { files: 0, newestMtimeMs: 0, totalSize: 0 };
       const walk = name => {
@@ -3075,21 +3119,104 @@ function checkWaitingCopy(task, before = task.copyToReturn?.left, { discardUnsee
 // here, at `crew start` and at every `crew finish`, once nothing holds them any more: crew is
 // one short process per command and has no watcher to do it in between. Nothing in here
 // fails the command that triggered it; a copy that cannot go back now waits for next time.
+// A pool slot is leased again once its task closed: everything in it now belongs to a
+// later task. Proof is a task record for the same folder created or spawned after this
+// receipt was written. Such a receipt is void: nothing is removed and --force never applies.
+function slotReuser(tasks, task) {
+  const since = Date.parse(task.copyToReturn?.since ?? task.closed ?? '');
+  if (!task.worktree || !Number.isFinite(since)) return null;
+  const key = comparablePath(task.worktree);
+  const leased = t => Math.max(...[t.created, t.spawned].map(at => Date.parse(at ?? '')).filter(Number.isFinite), -Infinity);
+  // Name the newest lease: that is the task the folder belongs to now.
+  return tasks.filter(t => t.id !== task.id && t.worktree && comparablePath(t.worktree) === key && leased(t) > since)
+    .sort((a, b) => leased(b) - leased(a))[0]?.id ?? null;
+}
+function voidReusedSlot(h, id, reuser) {
+  return taskTransaction(h, id, current => {
+    if (current?.state !== 'closed' || !current.copyToReturn) return false;
+    const { copyToReturn, ...rest } = current;
+    writeJson(taskFile(h, id), { ...rest, copyReturned: now(), copyReturnedWhy: `slot reused by ${reuser}`, updated: now() });
+    return true;
+  });
+}
+// One pass over every receipt, one line in all: also the migration for existing homes.
+function voidReusedSlots(h, notice = console.log) {
+  const tasks = allTasks(h), voided = [];
+  for (const task of tasks.filter(t => t.state === 'closed' && t.copyToReturn)) {
+    const reuser = slotReuser(tasks, task);
+    if (reuser && voidReusedSlot(h, task.id, reuser)) voided.push(task.id);
+  }
+  if (voided.length) notice(`cleared ${voided.length} stale working-copy ${voided.length === 1 ? 'record' : 'records'} whose pool slot later tasks reuse; nothing was removed`);
+  return voided;
+}
 // `skip` is the task a finish has just closed: its own line already said its copy waits.
 function returnWaitingCopies(h, { skip = null } = {}) {
   let held = 0;
-  const waiting = allTasks(h).filter(t => t.state === 'closed' && t.copyToReturn && t.id !== skip);
-  for (const [i, task] of waiting.entries()) {
-    try {
-      const back = returnWaiting(h, task);
-      // Core is silent: nobody is seen, so nothing is removed, and the copies are still named.
-      if (back.state === 'silent') { const left = waiting.length - i + held; console.log(`${CORE_SILENT} the terminals in the working copies of finished tasks; ${left} ${left === 1 ? 'copy waits' : 'copies wait'} to be returned and ${left === 1 ? 'was' : 'were'} kept (${waiting.slice(i).map(t => t.id).join(', ')}${held ? ' and the ones still held' : ''})`); return; }
-      if (back.state === 'held') held++;
-      else console.log(back.line);
-    } catch (error) {
-      if (!(error instanceof Refusal)) throw error;
-      console.log(`the working copy of ${task.id} was not returned yet: ${error.message}`);
+  voidReusedSlots(h);
+  const tasks = allTasks(h), skippedFolder = tasks.find(t => t.id === skip)?.worktree;
+  const groups = new Map();
+  // Pool folders can appear in many historical task records. Only the latest
+  // receipt may authorize a return, and an unfinished generation always owns it.
+  for (const task of tasks.filter(t => t.state === 'closed' && t.copyToReturn)) {
+    const key = comparablePath(task.worktree);
+    if (skippedFolder && key === comparablePath(skippedFolder) || tasks.some(t => t.state !== 'closed' && comparablePath(t.worktree) === key)) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(task);
+  }
+  const waiting = [...groups.values()].map(group => group.sort((a, b) => String(b.copyToReturn.since ?? b.closed).localeCompare(String(a.copyToReturn.since ?? a.closed)))[0]);
+  if (!waiting.length) return;
+  const cacheFile = path.join(h.dir, 'state', 'copy-return-sweep.json'), saved = readJson(cacheFile) ?? {};
+  const cache = { folders: saved.folders ?? {}, after: saved.after };
+  const start = (waiting.findIndex(t => t.id === cache.after) + 1) % waiting.length;
+  const ordered = [...waiting.slice(start), ...waiting.slice(0, start)];
+  const configured = Number(process.env.CREW_RETURN_SWEEP_MS);
+  copySweepDeadline = Date.now() + (Number.isFinite(configured) && configured > 0 ? Math.min(configured, 10000) : 10000);
+  try {
+    const inventory = hcJson(['ls', '--json']);
+    if (inventory.code !== 0 || !Array.isArray(inventory.value?.terminals)) {
+      console.log(`${CORE_SILENT} the terminals in the working copies of finished tasks; ${waiting.length} ${waiting.length === 1 ? 'copy waits' : 'copies wait'} to be returned and ${waiting.length === 1 ? 'was' : 'were'} kept (${waiting.map(t => t.id).join(', ')})`);
+      return;
     }
+    for (const task of ordered) {
+      if (Date.now() >= copySweepDeadline) { console.log('copy-return sweep reached its time budget; remaining copies wait'); break; }
+      cache.after = task.id;
+      const key = comparablePath(task.worktree);
+      try {
+        // Published build roots are disposable, so fingerprint their protected
+        // source/history state without walking a huge dependency/output tree.
+        const outputProof = buildOutputProof(h, task);
+        const snapshot = snapshotCopy(task.worktree, { scratch: outputProof ?? false });
+        if (!snapshot || snapshot.incomplete) { console.log(`the working copy of ${task.id} waits: its state could not be inspected within the sweep budget`); continue; }
+        const refs = run('git', ['-C', task.worktree, 'for-each-ref', '--format=%(refname):%(objectname)']);
+        const terminals = inventory.value.terminals.filter(t => t.cwd && (comparablePath(t.cwd) === key || comparablePath(t.cwd).startsWith(`${key}/`)));
+        const pending = task.copyToReturn.stopPending ? ownedTerminals(task).map(t => probe(t.address)) : null;
+        const fingerprint = createHash('sha256').update(JSON.stringify([snapshot, refs.stdout, terminals, pending, groups.get(key).map(t => [t.id, t.copyToReturn, t.prFacts])])).digest('hex');
+        const previous = cache.folders[key];
+        if (previous?.fingerprint === fingerprint) {
+          if (previous.state === 'held') held++;
+          else if (previous.line) console.log(previous.line);
+          continue;
+        }
+        const back = returnWaiting(h, task);
+        if (['returned', 'gone'].includes(back.state)) {
+          delete cache.folders[key];
+          for (const old of groups.get(key).filter(t => t.id !== task.id)) taskTransaction(h, old.id, current => {
+            if (current?.state !== 'closed' || comparablePath(current.worktree) !== key) return;
+            const { copyToReturn, ...rest } = current; writeJson(taskFile(h, old.id), { ...rest, copyReturned: now() });
+          });
+        } else if (!['silent', 'failed'].includes(back.state)) cache.folders[key] = { fingerprint, state: back.state, line: back.line };
+        if (back.state === 'held') held++;
+        else console.log(back.line);
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error;
+        console.log(`the working copy of ${task.id} was not returned yet: ${error.message}`);
+      }
+      if (Date.now() >= copySweepDeadline) break;
+    }
+  } finally {
+    copySweepDeadline = null;
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    writeJson(cacheFile, cache);
   }
   if (held) console.log(`${held} working ${held === 1 ? 'copy' : 'copies'} of finished tasks still held by another terminal; crew returns ${held === 1 ? 'it' : 'them'} once nothing holds ${held === 1 ? 'it' : 'them'}`);
 }
@@ -3121,27 +3248,64 @@ function removeOneStoppedTerminal(task) {
 // Return serialization is per task, outside placement. Never acquire this lock
 // while holding placement: final state writes acquire placement in that order.
 function withCopyReturn(h, id, action) {
-  return withOwnedProcessLock(`${taskFile(h, id)}.return.lock`, action, { waitMs: 10000,
+  return withOwnedProcessLock(`${taskFile(h, id)}.return.lock`, action, { waitMs: copySweepDeadline === null ? 10000 : Math.max(0, copySweepDeadline - Date.now()),
     busyMessage: `task-busy: ${id} is returning its working copy; retry.` });
 }
 function returnWaiting(h, task, options = {}) {
   return withCopyReturn(h, task.id, () => {
-    const prepared = withPlacementGate(h, () => {
-      const current = readJson(taskFile(h, task.id));
-      if (current?.state !== 'closed' || !current.copyToReturn) return { state: 'gone', line: `the working copy of ${task.id} is no longer pending; nothing was removed` };
-      return tryReturnWaiting(h, current, options);
-    });
+    const current = withPlacementGate(h, () => readJson(taskFile(h, task.id)));
+    if (current?.state !== 'closed' || !current.copyToReturn) return { state: 'gone', line: `the working copy of ${task.id} is no longer pending; nothing was removed` };
+    // Inspections and returns are serialized per task, NOT by home placement.
+    const prepared = tryReturnWaiting(h, current, options);
     const back = typeof prepared === 'function' ? prepared() : prepared;
     return { ...back, line: back.line + discardSummary(back.disposal) };
   });
 }
 function tryReturnWaiting(h, task, { force = false } = {}) {
+  const reuser = slotReuser(allTasks(h), task);
+  if (reuser) {
+    voidReusedSlot(h, task.id, reuser);
+    return { state: 'gone', line: `the working copy of ${task.id} was not touched: its pool slot was reused by ${reuser}; its return record is cleared` };
+  }
   const { copyToReturn, ...rest } = task, project = projectOf(h, task);
+  // A new explicit force accepts what is here now, before the stop it may retry below:
+  // work written during that cancellation is never covered by it.
+  const forced = force ? snapshotCopy(task.worktree) : null;
+  const terminalResult = withPlacementGate(h, () => withTaskLifecycle(h, task.id, () => retryWaitingTerminal(h, task, force)));
+  if (terminalResult) return terminalResult;
   // A new explicit force accepts what is here now, not work written during the stop/removal
   // it is about to retry. Keep the original durable baseline if more work appears meanwhile.
-  const scratch = !force && fs.existsSync(task.worktree) ? closedPrScratch(h, task) : null;
-  if (scratch?.why) return { state: 'kept', line: `the working copy of ${task.id} waits: ${scratch.why}` };
-  const accepted = force ? snapshotCopy(task.worktree) : copyToReturn.left;
+  const proof = !force && fs.existsSync(task.worktree) ? closedPrScratch(h, task) : null;
+  // The build-output exception is consulted only when the ordinary rules keep the copy.
+  const outputOnly = () => (!force && fs.existsSync(task.worktree) ? buildOutputProof(h, task, proof) : null);
+  let scratch = proof?.why ? outputOnly() : proof;
+  if (proof?.why && !scratch) return { state: 'kept', line: `the working copy of ${task.id} waits: ${proof.why}` };
+  const accepted = force ? forced : copyToReturn.left;
+  if (!fs.existsSync(task.worktree)) {
+    return () => {
+      if (project?.path) run('git', ['-C', project.path, 'worktree', 'prune']);
+      saveTask(h, { ...rest, copyReturned: now() });
+      return { state: 'gone', line: `the working copy of finished task ${task.id} was already gone${dropMergedBranch(h, project, task)}` };
+    };
+  }
+  const holders = otherTerminalsIn(task.worktree, task.terminal);
+  if (holders === null) return { state: 'silent', line: `${CORE_SILENT} the terminals in ${task.worktree}; the working copy of ${task.id} was kept. Try again.` };
+  if (holders.length) return { state: 'held', line: `the working copy of ${task.id} is still held by ${describeHolders(holders, task.worktree)}; nothing was removed.` };
+  let check = checkWaitingCopy(task, accepted, { discardUnseen: force, scratch });
+  if (check.kept && !scratch?.buildOutput) {
+    const output = outputOnly();
+    if (output) { const again = checkWaitingCopy(task, accepted, { discardUnseen: force, scratch: output }); if (!again.kept) { check = again; scratch = output; } }
+  }
+  if (check.kept) return { state: 'kept', line: `the working copy of finished task ${task.id} waits: ${check.kept.text}. ${force ? 'The copy changed during this forced attempt; stop writes to it before retrying force.' : `\`crew finish ${task.id} --force\` discards its present contents and returns the copy.`}` };
+  return () => unbounded(() => {
+    const back = returnCopy(task, project, { force: check.leftovers, scratch, accepted });
+    if (!back.ok) return { state: 'failed', disposal: back, line: `the working copy of ${task.id} was not returned yet: ${back.why}` };
+    saveTask(h, { ...rest, copyReturned: now() });
+    return { state: 'returned', disposal: { ...back, unseen: Boolean(check.unseen) || back.unseen }, line: `returned the working copy of finished task ${task.id}${back.said}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}` };
+  });
+}
+function retryWaitingTerminal(h, task, force) {
+  const { copyToReturn } = task;
   const stopped = copyToReturn.stoppedTerminals ?? (copyToReturn.stopPending ? [] : [task.terminal]);
   if (copyToReturn.stopPending || ownedTerminals(task).some(t => !stopped.includes(t.address))) {
     // The stop was requested but not confirmed. Reapply idle/busy protection before any
@@ -3165,26 +3329,7 @@ function tryReturnWaiting(h, task, { force = false } = {}) {
     if (pending) return { state: pending.state, line: `${pending.text}; the working copy of ${task.id} is kept. The next crew finish or crew start retries it.` };
     saveTask(h, { ...task, copyToReturn: { ...copyToReturn, cleanupTerminal: false } });
   }
-  if (!fs.existsSync(task.worktree)) {
-    // Removed by hand: git still lists it and the merged branch is still there.
-    return () => {
-      if (project?.path) run('git', ['-C', project.path, 'worktree', 'prune']);
-      saveTask(h, { ...rest, copyReturned: now() });
-      return { state: 'gone', line: `the working copy of finished task ${task.id} was already gone${dropMergedBranch(h, project, task)}` };
-    };
-  }
-  const holders = otherTerminalsIn(task.worktree, task.terminal);
-  if (holders === null) return { state: 'silent', line: `${CORE_SILENT} the terminals in ${task.worktree}; the working copy of ${task.id} was kept. Try again.` };
-  if (holders.length) return { state: 'held', line: `the working copy of ${task.id} is still held by ${describeHolders(holders, task.worktree)}; nothing was removed.` };
-  const check = checkWaitingCopy(task, accepted, { discardUnseen: force, scratch: Boolean(scratch) });
-  if (check.kept) return { state: 'kept', line: `the working copy of finished task ${task.id} waits: ${check.kept.text}. ${force ? 'The copy changed during this forced attempt; stop writes to it before retrying force.' : `\`crew finish ${task.id} --force\` discards its present contents and returns the copy.`}` };
-  // What is left was accepted at finish (or now): discarding it is what was asked.
-  return () => {
-    const back = returnCopy(task, project, { force: check.leftovers, scratch, accepted });
-    if (!back.ok) return { state: 'failed', disposal: back, line: `the working copy of ${task.id} was not returned yet: ${back.why}` };
-    saveTask(h, { ...rest, copyReturned: now() });
-    return { state: 'returned', disposal: { ...back, unseen: Boolean(check.unseen) || back.unseen }, line: `returned the working copy of finished task ${task.id}${back.said}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}` };
-  };
+  return null;
 }
 
 const finishGeneration = task => JSON.stringify([task.state, task.terminal, task.relaunched, task.reported, task.told, task.tells,
@@ -3194,7 +3339,7 @@ function cmdFinish(args, options = {}) {
   requireOwner(h, 'finish work');
   const id = args.find(a => !a.startsWith('--')), force = args.includes('--force');
   if (!id) refuse('Usage: crew finish <id> [--force]');
-  const before = loadTask(h, id), settling = before.state === 'reported' && !force;
+  const before = loadTask(h, id), settling = before.state === 'reported' && !force && !options.automatic;
   const generation = settling ? finishGeneration(before) : null;
   // This is advisory/read-only. Never monopolize placement during the worker's
   // last reporting turn; recheck its generation and busy state under the gate.
@@ -3210,14 +3355,15 @@ function cmdFinish(args, options = {}) {
     }
     // No unlocked settling observation authorizes force/preparation cleanup;
     // finishTask always reloads and validates the current task under this gate.
+    if (options.automatic) automaticFinishGuard(loadTask(h, id));
     return finishTask(h, args, options);
   }));
   result?.complete?.();
   reviewLabels(h, id, 'abandon');
-  if (result?.backlog && loadTask(h, id).state === 'closed') backlogMove(h, id, 'done');
-  returnWaitingCopies(h, { skip: id });
+  if ((result?.backlog || options.automatic && before.kind === 'ship') && loadTask(h, id).state === 'closed') backlogMove(h, id, 'done', [], options.automatic ? console.error : console.log);
+  if (options.sweep !== false) returnWaitingCopies(h, { skip: id });
 }
-function finishTask(h, args, { scratchProof } = {}) {
+function finishTask(h, args, { scratchProof, log = console.log, automatic = false } = {}) {
   const force = args.includes('--force'), id = args.find(a => !a.startsWith('--'));
   if (!id) refuse('Usage: crew finish <id> [--force]');
   const task = reconcileTerminalLaunches(h, recoverPreparingTask(h, loadTask(h, id)));
@@ -3237,12 +3383,12 @@ function finishTask(h, args, { scratchProof } = {}) {
       if (task.copyToReturn && force) {
         const back = returnWaiting(h, task, { force: true });
         if (['held', 'silent', 'failed'].includes(back.state)) refuse(back.line, back.state === 'silent' ? 4 : 6);
-        console.log(back.line);
+        log(back.line);
       } else if (task.copyToReturn) {
         // Asked again, perhaps after the tab was closed: try this copy now and say how it stands.
         const back = returnWaiting(h, task);
-        console.log(back.state === 'returned' || back.state === 'gone' ? `${id} is already closed; ${back.line}` : `${id} is already closed; its working copy still waits to be returned: ${back.line}`);
-      } else console.log(`${id} is already closed; discarded none`);
+        log(back.state === 'returned' || back.state === 'gone' ? `${id} is already closed; ${back.line}` : `${id} is already closed; its working copy still waits to be returned: ${back.line}`);
+      } else log(`${id} is already closed; discarded none`);
     } };
   }
   // Somebody else's terminal in the copy is never ended with it, forced or not: the copy then
@@ -3252,7 +3398,8 @@ function finishTask(h, args, { scratchProof } = {}) {
   // Establish the accepted baseline first, and derive the protective refusal from it.
   // A separate earlier clean result must never authorize dirty work found by this snapshot.
   const scratch = !force ? scratchProof ?? closedPrScratch(h, task) : null;
-  const left = snapshotCopy(task.worktree, { scratch: Boolean(scratch && !scratch.why) });
+  const left = snapshotCopy(task.worktree, { scratch: scratch && !scratch.why ? scratch : false });
+  if (scratchProof && left?.head !== scratchProof.head) refuse(`Task ${id}'s head changed before finish; nothing was removed.`, 6);
   const work = force ? { dirty: [], keep: false } : workInCopy(task, left);
   if (work.dirty === null) refuse(`Could not check ${task.worktree} for uncommitted work; nothing was removed. Pass --force to discard it unseen.`, 6);
   if (work.dirty.length) refuse(`Task ${id} has uncommitted work in ${task.worktree} (${listFiles(work.dirty)}). Nothing was removed. Commit it there, or pass --force to discard it.`, 6);
@@ -3260,6 +3407,7 @@ function finishTask(h, args, { scratchProof } = {}) {
   if (scratch?.why) refuse(`Task ${id} has ${scratch.why}; nothing was removed.`, 6);
   if (work.keep) refuse(`Task ${id} is marked to keep by .artifacts/KEEP in ${task.worktree}. Nothing was removed. Delete the marker, or pass --force.`, 6);
   if (scratch && left.operations.length) refuse(`Task ${id} has a protected Git operation or lock; nothing was removed.`, 6);
+  if (automatic) automaticFinishGuard(loadTask(h, id));
   let attempted = false, result;
   try { result = stopTaskWorkers(task, { force, settle: false, onStop: () => { attempted = true; } }); }
   catch (error) {
@@ -3296,7 +3444,7 @@ function finishTask(h, args, { scratchProof } = {}) {
   // leaving, including ignored files and scout scratch. Even force accepted only the pre-stop
   // contents. Known changes postpone return with the original baseline. An uninspectable
   // copy needs explicit discard-unseen authority; never infer that authority for a retry.
-  const comparison = reason ? null : checkWaitingCopy(waiting, left, { discardUnseen: force, scratch: Boolean(scratch) });
+  const comparison = reason ? null : checkWaitingCopy(waiting, left, { discardUnseen: force, scratch });
   reason ??= comparison?.kept?.text ?? null;
   waiting.copyToReturn.heldBy = holders?.map(t => t.address) ?? [];
   saveTask(h, waiting);
@@ -3315,22 +3463,22 @@ function finishTask(h, args, { scratchProof } = {}) {
           reason = holders === null ? 'Core did not say which terminals are in it'
             : holders.length ? `terminal ${describeHolders(holders, task.worktree)} holds it` : null;
           if (!reason) {
-            const changed = checkWaitingCopy(current, left, { discardUnseen: force, scratch: Boolean(scratch) }).kept;
+            const changed = checkWaitingCopy(current, left, { discardUnseen: force, scratch }).kept;
             if (changed) reason = `protected work changed before return: ${changed.text}`;
           }
         }
         return current;
       });
-      if (!current) { console.log(`${id} is already closed; discarded none`); return; }
+      if (!current) { log(`${id} is already closed; discarded none`); return; }
       const back = reason ? null : returnCopy(task, project, { force, scratch, accepted: left });
       reason ??= back && !back.ok ? back.why : null;
       forget();
       if (reason) {
-        console.log(`finished ${id} (${result.how}); its working copy is kept for now (${reason})${holders?.length ? ' and crew returns it by itself once nothing holds it' : '; the next crew finish or crew start retries its return'}; report kept at ${task.report}${discardSummary(back)}`);
+        log(`finished ${id} (${result.how}); its working copy is kept for now (${reason})${holders?.length ? ' and crew returns it by itself once nothing holds it' : '; the next crew finish or crew start retries its return'}; report kept at ${task.report}${discardSummary(back)}`);
       } else {
         const { copyToReturn, ...returned } = current;
         saveTask(h, { ...returned, copyReturned: now() });
-        console.log(`finished ${id} (${result.how})${back.said}; report kept at ${task.report}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}${discardSummary({ ...back, unseen: Boolean(comparison?.unseen) || back.unseen })}`);
+        log(`finished ${id} (${result.how})${back.said}; report kept at ${task.report}${back.leftover}${back.released ? dropMergedBranch(h, project, task) : ''}${discardSummary({ ...back, unseen: Boolean(comparison?.unseen) || back.unseen })}`);
       }
     }) };
 }
@@ -3774,6 +3922,63 @@ function pullRequestState(h, task, url) {
   const outcomes = /^## Implementation\s*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(pr.body ?? '')?.[1] ?? '';
   const ticked = (outcomes.match(/^\s*- \[[xX]\]/gm) ?? []).length, all = ticked + (outcomes.match(/^\s*- \[ \]/gm) ?? []).length;
   return `${pr.isDraft ? 'draft' : 'ready'}${all ? `, ${ticked} of ${all} outcomes ticked` : ''}`;
+}
+function firstReportLine(task) {
+  try { return fs.readFileSync(task.report, 'utf8').trim().split(/\r?\n/)[0]; } catch { return ''; }
+}
+function automaticFinishGuard(task) {
+  if (task.keep) refuse('kept by crew keep; use crew finish to close it', 6);
+  if (!['reported', 'stopped', 'failed'].includes(task.state)) refuse(`task is still ${task.state}`, 6);
+  if (task.reviews && !/^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task))) refuse('review needs a person, not a verdict', 6);
+  for (const worker of ownedTerminals(task)) {
+    const { state, t } = probe(worker.address);
+    if (state === 'unknown') refuse('Core could not confirm the worker is idle', 6);
+    if (state === 'live' && (!['idle', 'done'].includes(t.status?.state) && t.status?.state != null))
+      refuse(`worker is ${t.status.state}${t.status.state === 'blocked' ? ' and needs a person' : ''}`, 6);
+  }
+}
+function autoFinishTask(h, task, scratchProof, notice = console.log) {
+  try {
+    automaticFinishGuard(task);
+    cmdFinish([task.id], { scratchProof, automatic: true, sweep: false,
+      log: line => notice(`auto-finish ${task.id}: ${line}`) });
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    notice(`auto-finish ${task.id}: left: ${error.message.replace(/\s+/g, ' ')}`);
+  }
+}
+const reviewVerdict = task => Boolean(task.reviews) && task.state === 'reported' && /^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task));
+// Reviewers whose verdict is on disk close here too (`reviewers`), so one delivered in an
+// earlier session, or whose terminal already ended, does not keep its space. The report stays
+// and `crew wait` still prints it for a closed task. Questions and malformed reports stay open.
+function autoFinishShips(h, ids = null, notices = new Map(), notice = console.log, { reviewers = false } = {}) {
+  if (!ownerState(h).mine) return;
+  const say = line => { const id = /^auto-finish ([^:]+):/.exec(line)?.[1]; if (notices.get(id) !== line) { notices.set(id, line); notice(line); } };
+  const records = ids ? ids.map(id => loadTask(h, id)) : allTasks(h);
+  if (reviewers) for (const task of records.filter(reviewVerdict)) autoFinishTask(h, task, undefined, say);
+  for (const task of records.filter(t => t.kind === 'ship' && t.state !== 'closed')) {
+    try {
+      automaticFinishGuard(task);
+      if (!canonicalPrUrl(task.pr)) refuse('no recorded pull request', 6);
+      const proof = closedPrScratch(h, task);
+      if (!proof || proof.state !== 'MERGED') refuse(proof?.state === 'CLOSED' ? 'pull request closed without merging' : 'pull request is not proved merged', 6);
+      if (proof.why) refuse(proof.why, 6);
+      // Allow only known generated roots, never ignored/untracked source.
+      const entries = gitStatus(task.worktree, '--ignored');
+      if (!entries || entries.some(e => !['??', '!!'].includes(e.code) || !isBuildOutput(e.file))) refuse('uncommitted source changes (not build output), or the copy could not be inspected', 6);
+      autoFinishTask(h, task, { ...proof, buildOutput: true }, say);
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      say(`auto-finish ${task.id}: left: ${error.message.replace(/\s+/g, ' ')}`);
+    }
+  }
+}
+function cmdKeep(args) {
+  const h = home(); requireOwner(h, 'keep work');
+  if (args.length !== 1 || args[0].startsWith('--')) refuse('Usage: crew keep <id>');
+  const task = loadTask(h, args[0]);
+  taskTransaction(h, task.id, current => writeJson(taskFile(h, task.id), { ...current, keep: true }));
+  console.log(`kept ${task.id}; automatic finish disabled; crew finish ${task.id} still works`);
 }
 function finishMergedTask(h, task) {
   if (task.state === 'closed' && !task.copyToReturn && task.prFacts?.state === 'MERGED') {
@@ -4359,10 +4564,20 @@ function cmdStatus(args) {
   if (view && !json) refuse('Usage: crew status --json --view fleet [--discover-prs]');
   if (discover && !json) refuse('Usage: crew status --json --discover-prs [--all]');
   const h = home();
-  if (view === 'fleet') { cmdFleetStatus(h, discover); return; }
+  if (view === 'fleet') {
+    // Preserve the lightweight historical projection; only live ship records
+    // enter lifecycle cleanup, and only for the owning coordinator.
+    if (ownerState(h).mine) autoFinishShips(h, fleetTasks(h).filter(t => t.kind === 'ship' && t.state !== 'closed').map(t => t.id), new Map(), console.error);
+    cmdFleetStatus(h, discover); return;
+  }
   const { owner, live, mine } = ownerState(h);
+  // JSON remains parseable; lifecycle notices belong on stderr for JSON callers.
+  autoFinishShips(h, null, new Map(), json ? console.error : console.log, { reviewers: true });
+  if (mine) voidReusedSlots(h, json ? console.error : console.log);
   const currentTime = Date.now();
-  const records = allTasks(h).filter(t => all || t.state !== 'closed');
+  const known = allTasks(h);
+  // A non-owner cannot clear stale receipts; it still must not advertise them.
+  const records = known.filter(t => (all || t.state !== 'closed') && !(t.copyToReturn && slotReuser(known, t)));
   const tasks = records.map(t => {
     const core = ['closed', 'failed'].includes(t.state) ? null : terminal(t.terminal);
     return { id: t.id, state: t.state, kind: t.kind, agent: t.agent, launch: t.launch ? { ...t.launch, label: pickLabel(t.launch) } : null, standby: (t.chain ?? []).map(pickLabel),
@@ -4402,7 +4617,7 @@ function copyWaiting(task) {
   return { worktree: task.worktree, since: task.copyToReturn.since ?? null, why, heldBy: holders?.length ? describeHolders(holders, task.worktree) : null, kept: kept?.text ?? null, pending, free: why === 'free' };
 }
 
-const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, status: cmdStatus,
+const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus,
   home: cmdHome, tools: cmdTools, backlog: cmdBacklog, show: cmdShow, tell: cmdTell, review: cmdReview, land: cmdLand, fix: cmdFix, agents: cmdAgents, relaunch: cmdRelaunch, selfrepair: cmdSelfmerge, selfmerge: cmdSelfmerge, update: cmdUpdate, rollback: cmdRollback };
 const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew init [folder]                       create a crew home (default ~/.crew)
@@ -4434,8 +4649,9 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       JSON: elapsedSeconds, recorded deliveryKind (gate/workflow/plain, null for non-ships), standby labels and standbyStatus with recorded skip reasons; no quota refresh
       recovery: current Core errors and continuation counts; JSON includes nudges history and the active recovery record; no messages sent
   crew stop <id> [--force]                 ask the worker to leave
+  crew keep <id>                          opt this task out of automatic finish
   crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later
-      protective refusals use the accepted baseline before stop; later uncertainty postpones return; status alone returns nothing
+      protective refusals use the accepted baseline before stop; later uncertainty postpones return; owning status can finish merged ships
       current --force can discard uninspectable contents unseen, but never override an unconfirmed stop/removal or another terminal
       sweeps follow successful handling only; forced finish of a closed task refuses held, silent or failed returns
       backlog: only reported scouts move here (not reviewers, except legacy treehouse); ships move at land

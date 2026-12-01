@@ -69,6 +69,7 @@ crew status [--all] [--json]             tasks, terminals and elapsed time; JSON
 crew status --json --discover-prs       opt-in, versioned GitHub read-only PR discovery before workers report
 crew status --json --view fleet         minimal v1 fleet and PR-lifetime history; optional --discover-prs
 crew stop <id> [--force]                 ask the worker to leave
+crew keep <id>                          opt this task out of automatic finish
 crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later
 crew done [<id>]                         (worker) my report is written
 crew tools [--json]                      companion tools on this machine and what crew does with each
@@ -104,6 +105,39 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   its integration API (`session.exit`, proven by `session-unavailable`); other agents are
   closed once idle. The terminal is removed; the copy's return can be postponed. The report
   stays, as do ship branches not proved merged.
+- **Automatic finish.** After `crew wait` prints an exact `APPROVE` or `CHANGES NEEDED`
+  reviewer report, it finishes that reviewer through the same guarded path. Questions,
+  permission requests and busy reviewers stay open. The owning coordinator's `status`
+  (including JSON/fleet), `start` and `wait` also finish idle ship tasks whose recorded
+  PR is freshly verified merged, including squash merges with deleted source branches.
+  Working tasks/turns, missing or unverified PRs, PRs closed without merging, and
+  uncommitted source changes are left with one reason line. Reports and task folders
+  stay; the backlog item moves to Done. `crew keep <id>` disables automatic finish
+  for that task; explicit `crew finish` still works. Owning `start` and `status` also
+  close reviewers whose `APPROVE`/`CHANGES NEEDED` report is already on disk (for example
+  delivered in an earlier session, or whose terminal already ended); finish removes the
+  ended terminal from Core so its space empties, and `crew wait` still prints the report.
+  Each automatic finish prints one
+  cleanup line (JSON status sends notices to stderr), and repeated finish is harmless.
+  Read-only inspectors never stop workers.
+- **Postponed returns.** Start and finish sweep each waiting folder once, not once per
+  historical task sharing a pool slot. Copy inspection/return leaves the placement gate
+  free; only terminal transitions and short task writes acquire it. A saved fingerprint
+  prevents unchanged folders being retried; changed files, history, refs or holders
+  make them eligible again. The sweep rotates its starting folder and shares a ten-second
+  budget across inspections, retries and subprocesses. `CREW_RETURN_SWEEP_MS` can lower
+  that budget (milliseconds, capped at 10000). An interrupted return retains its receipt.
+  Waiting copies containing only ignored/untracked `node_modules/`, `dist/`, `.artifacts/`
+  or `build/` can return without force when HEAD is published in origin refs or covered
+  by a freshly verified merged PR. Source edits, private commits, Git operations/locks
+  and keep markers remain protected; existing verified closed-PR scratch rules still apply.
+- **Reused pool slots.** A waiting record is void once its folder was leased again: another
+  task record for the same folder was created or spawned after the record's `since`. Its
+  contents belong to that later task, so crew clears the record (`copyReturnedWhy: slot
+  reused by <id>`), removes nothing, and says so in one summary line; `--force` on such a
+  task never touches the folder. Start and owning status run this pass, which also migrates
+  existing homes. When delivery answers that the slot is already back in the pool (`a pool
+  slot that no task holds (available)`), the copy counts as returned.
 
 ## Project registration
 
@@ -407,7 +441,8 @@ Claude profile.
   Status does not reread quota; an old task can only reconsider the chain it saved.
   `crew status` shows who works on each task, its current Core error state, and how many continuation messages that worker received.
   `crew status --json` also includes `nudges` history, the worker's `continuations` count, and its active `recovery` record.
-  Neither status form sends recovery messages. Only explicit PR discovery may publish
+  Neither status form sends recovery messages. Owning status may perform the guarded
+  merged-task automatic finish described above. Only explicit PR discovery may publish
   the verified PR URL as terminal metadata (see below).
 
 ### Coordinator-specific worker lists
@@ -614,7 +649,7 @@ state, even after a terminal ends. Ships/fixers without saved context default to
 scouts and reviewers use null/null. Fleet v1 keeps its exact minimal fields unchanged.
 Optional terminal writes have a two-second timeout, no retries, and warn in one stderr
 line on failure without failing the command or corrupting JSON stdout. They do not
-change GitHub labels or delivery authority. Ordinary status never writes labels; explicit
+change GitHub labels or delivery authority. Ordinary status never writes labels; owning status may finish merged tasks. Explicit
 PR discovery may publish verified PR metadata to the task's recorded current terminal.
 
 ### Advisory review labels
