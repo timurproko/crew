@@ -204,7 +204,8 @@ function crew(args, { terminal, cwd = homeDir, env: extra = {}, script = path.jo
   delete env.CREW_HOME;
   env.NODE_OPTIONS = fakeCoreOptions(env.NODE_OPTIONS);
   const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', cwd: fs.existsSync(cwd) ? cwd : root, env, shell: false });
-  return { code: r.status, out: r.stdout + r.stderr };
+  // Status notices use stderr; parse the actual JSON channel, never joined streams.
+  return { code: r.status, out: args[0] === 'status' && args.includes('--json') && r.status === 0 ? r.stdout : r.stdout + r.stderr, stdout: r.stdout, err: r.stderr };
 }
 const git = (...args) => { const r = spawnSync('git', args, { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
 const who = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
@@ -3437,6 +3438,171 @@ else console.log(JSON.stringify(pr.state === 'MERGED' ? [pr] : []));`);
   const pr = patch => fs.writeFileSync(control, JSON.stringify({ ...JSON.parse(fs.readFileSync(control)), ...patch }));
   return { ...f, origin, control, call, spawn, pr };
 }
+gapTests['automatic-review-finish'] = () => {
+  const f = gapFixture('automatic-review');
+  for (const verdict of ['APPROVE', 'CHANGES NEEDED', 'Question: which base?']) {
+    const id = verdict.startsWith('APPROVE') ? 'approve' : verdict.startsWith('CHANGES') ? 'changes' : 'question';
+    const t = f.spawn(id, ['--agent', 'pi']);
+    f.save({ ...t, state: 'reported', reviews: 'author' }); fs.writeFileSync(t.report, `${verdict}\nReview details.`);
+    setTerminal(t.terminal, { status: { app: 'pi', state: id === 'question' ? 'blocked' : 'idle' } });
+    const r = f.call(['wait', id, '--timeout', '1']); assert.equal(r.code, 0, r.out); assert.match(r.out, /Review details/);
+    assert.equal(f.task(id).state, id === 'question' ? 'reported' : 'closed', r.out);
+    assert.equal(Boolean(readWorld().terminals[t.terminal]), id === 'question', r.out);
+    assert.ok(fs.existsSync(t.report));
+    if (id !== 'question') {
+      assert.ok(r.out.indexOf('Review details.') < r.out.indexOf(`auto-finish ${id}: finished`), 'Report is delivered before cleanup');
+      assert.ok(!fs.existsSync(t.worktree)); assert.equal(f.call(['finish', id]).code, 0);
+    }
+  }
+  const blocked = f.spawn('blocked-verdict', ['--agent', 'pi']);
+  f.save({ ...blocked, state: 'reported', reviews: 'author' }); fs.writeFileSync(blocked.report, 'APPROVE\n');
+  setTerminal(blocked.terminal, { status: { app: 'pi', state: 'blocked', msg: 'Need permission' } });
+  assert.equal(f.call(['wait', blocked.id, '--timeout', '1']).code, 0);
+  assert.equal(f.task(blocked.id).state, 'reported', 'Even a verdict cannot close a reviewer awaiting a person');
+  const question = f.spawn('live-question', ['--agent', 'pi']); f.save({ ...question, reviews: 'author' });
+  setTerminal(question.terminal, { status: { app: 'pi', state: 'blocked', msg: 'Which base?' } });
+  const r = f.call(['wait', question.id, '--timeout', '1'], { CREW_RECOVERY_SECONDS: '0' });
+  assert.equal(r.code, 7, r.out); assert.match(r.out, /needs a person/); assert.equal(f.task(question.id).state, 'working');
+  assert.equal(readWorld().terminals[question.terminal].state, 'live');
+};
+gapTests['automatic-ship-finish'] = () => {
+  const f = leftoversFixture('automatic-ship'), backlogLog = path.join(f.dir, 'backlog-log.jsonl'), tasks = path.join(f.dir, 'tasks.mjs');
+  fs.writeFileSync(tasks, `import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(backlogLog)},JSON.stringify(process.argv.slice(2))+'\\n');console.log('ok: moved to Done');`);
+  for (const [mode, command] of [['merge', 'status'], ['squash', 'start'], ['wait', 'wait'], ['busy', 'status'], ['working', 'status'], ['no-pr', 'status'], ['dirty', 'status'], ['closed', 'status'], ['keep', 'status']]) {
+    const t = f.spawn(mode);
+    if (mode === 'merge' || mode === 'squash') {
+      git('-C', f.repo, 'merge', ...(mode === 'squash' ? ['--squash'] : ['--no-ff', '-m', 'merge']), t.branch);
+      if (mode === 'squash') git('-C', f.repo, 'commit', '-qm', 'squash');
+      f.pr({ mergeCommit: { oid: git('-C', f.repo, 'rev-parse', 'HEAD').trim() } });
+      git('-C', t.worktree, 'push', '-q', 'origin', '--delete', t.branch);
+    }
+    if (mode === 'busy') setTerminal(t.terminal, { status: { app: 'pi', state: 'working' } });
+    if (mode === 'working') f.save({ ...f.task(mode), state: 'working' });
+    if (mode === 'no-pr') f.save({ ...f.task(mode), pr: null });
+    if (mode === 'dirty') fs.writeFileSync(path.join(t.worktree, 'source.txt'), 'private');
+    if (mode === 'closed') f.pr({ state: 'CLOSED', mergedAt: null });
+    if (mode === 'keep') { const r = f.call(['keep', mode]); assert.equal(r.code, 0, r.out); }
+    fs.writeFileSync(path.join(f.home, 'backlog.md'), `- [ ] ${mode} Work\n`);
+    const r = f.call([command, ...(command === 'wait' ? [mode, '--timeout', '1'] : [])], { CREW_TOOL_TASKS_AXI: tasks }); assert.equal(r.code, 0, r.out);
+    const finished = ['merge', 'squash', 'wait'].includes(mode);
+    assert.equal(f.task(mode).state === 'closed', finished, `${mode}: ${r.out}`);
+    assert.equal(Boolean(readWorld().terminals[t.terminal]), !finished, r.out);
+    assert.match(r.out, new RegExp(`auto-finish ${mode}: ${finished ? 'finished' : 'left'}`));
+    if (finished) {
+      assert.equal(r.out.split('\n').filter(line => line.startsWith(`auto-finish ${mode}:`)).length, 1, r.out);
+      assert.ok(fs.readFileSync(backlogLog, 'utf8').includes(JSON.stringify(['done', mode, '--file', path.join(f.home, 'backlog.md')])));
+    } else { assert.ok(fs.existsSync(t.worktree)); f.save({ ...f.task(mode), keep: true }); }
+    if (mode === 'keep') { const manual = f.call(['finish', mode]); assert.equal(manual.code, 0, manual.out); assert.equal(f.task(mode).state, 'closed'); }
+  }
+  const json = f.spawn('json');
+  const r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  assert.doesNotThrow(() => JSON.parse(r.stdout));
+  assert.match(r.err, /auto-finish json: finished/);
+  assert.equal(f.task(json.id).state, 'closed');
+  const fleet = f.spawn('fleet'); const fleetResult = f.call(['status', '--json', '--view', 'fleet']);
+  assert.equal(fleetResult.code, 0, fleetResult.out); assert.doesNotThrow(() => JSON.parse(fleetResult.stdout));
+  assert.equal(f.task(fleet.id).state, 'closed');
+};
+gapTests['waiting-sweep-gate-and-cache'] = () => {
+  const f = gapFixture('waiting-sweep'), t = f.spawn('waiting', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  fs.writeFileSync(path.join(t.worktree, 'later.txt'), 'protected');
+  // Historical receipts share the exact same pool folder, not two copies.
+  const alias = { ...f.task(t.id), id: 'historical', closed: '2020-01-01', copyToReturn: { ...f.task(t.id).copyToReturn, since: '2020-01-01' } };
+  fs.mkdirSync(path.join(f.home, 'tasks', alias.id)); f.save(alias);
+  const log = path.join(f.dir, 'inspection.jsonl'), preload = path.join(f.dir, 'inspect.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),orig=cp.spawnSync;
+cp.spawnSync=(p,a,o)=>{if(p==='git'&&a[1]===${JSON.stringify(t.worktree)})fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,locked:fs.existsSync(${JSON.stringify(path.join(f.home, 'worker-spaces.lock'))})})+'\\n');return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  const run = () => {
+    fs.writeFileSync(log, ''); const r = f.call(['start'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }); assert.equal(r.code, 0, r.out);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    assert.ok(calls.length); assert.ok(calls.every(c => !c.locked), 'Sweep inspections never hold placement');
+    assert.equal(r.out.split('\n').filter(line => /working copy of finished task .* waits:/.test(line)).length, 1, 'One visit per shared folder');
+    return calls.filter(c => c.args.includes('reflog')).length;
+  };
+  const first = run(), unchanged = run();
+  assert.ok(unchanged < first, 'Unchanged folders are fingerprinted but their return is not retried');
+  fs.writeFileSync(path.join(t.worktree, 'new.txt'), 'changed'); assert.ok(run() > unchanged, 'Changed folder is retried');
+  // The own task must finish before the bounded background maintenance begins.
+  const own = f.spawn('own', ['--agent', 'pi']), delay = path.join(f.dir, 'deadline.cjs');
+  fs.writeFileSync(delay, `const cp=require('node:child_process'),fs=require('node:fs'),orig=cp.spawnSync;let delayed=false;
+cp.spawnSync=(p,a,o)=>{if(!delayed&&p==='git'&&a[1]===${JSON.stringify(t.worktree)}){delayed=true;
+if(fs.existsSync(${JSON.stringify(path.join(f.home, 'worker-spaces.lock'))}))throw Error('sweep held placement');
+if(JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.home, 'tasks', own.id, 'task.json'))})).state!=='closed')throw Error('own task not finished');
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);}return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  const r = f.call(['finish', own.id], { CREW_RETURN_SWEEP_MS: '50', NODE_OPTIONS: `--require ${JSON.stringify(delay)}` });
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /time budget|within the sweep budget/);
+  assert.equal(f.task(own.id).state, 'closed'); assert.ok(fs.existsSync(t.worktree));
+};
+
+gapTests['waiting-build-output'] = () => {
+  const f = leftoversFixture('waiting-build');
+  for (const mode of ['remote', 'merged', 'source', 'private']) {
+    const t = f.spawn(mode); fs.rmSync(path.join(t.worktree, '.artifacts'), { recursive: true });
+    // Freeze an old baseline; build output appears only after finish.
+    f.guest(t); assert.equal(f.call(['finish', mode]).code, 0); f.leave();
+    f.pr({ down: mode !== 'merged' });
+    for (const name of ['node_modules', 'dist', '.artifacts', 'build']) {
+      fs.mkdirSync(path.join(t.worktree, name)); fs.writeFileSync(path.join(t.worktree, name, 'generated'), 'output');
+    }
+    if (mode === 'source') fs.writeFileSync(path.join(t.worktree, 'source.txt'), 'mine');
+    if (mode === 'private') commit(t.worktree, { 'private.txt': 'mine' }, 'private');
+    const preload = path.join(f.dir, 'no-output-walk.cjs');
+    fs.writeFileSync(preload, `const fs=require('node:fs'),orig=fs.readdirSync;fs.readdirSync=(p,...a)=>{if(String(p).replaceAll('\\\\','/').endsWith('/node_modules'))throw Error('must not enumerate disposable dependencies');return orig(p,...a);};`);
+    const r = f.call(['finish', mode], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }); assert.equal(r.code, 0, r.out);
+    assert.equal(fs.existsSync(t.worktree), ['source', 'private'].includes(mode), r.out);
+  }
+};
+
+gapTests['reused-slot-receipts'] = () => {
+  const f = gapFixture('reused-slot'), t = f.spawn('old', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const old = f.task(t.id), since = '2020-01-01T00:00:00.000Z'; assert.ok(old.copyToReturn);
+  // The pool handed the slot to later work: several closed receipts and one live lease share it.
+  f.save({ ...old, copyToReturn: { ...old.copyToReturn, since } });
+  for (let i = 1; i <= 4; i++) { fs.mkdirSync(path.join(f.home, 'tasks', `old${i}`)); f.save({ ...old, id: `old${i}`, copyToReturn: { ...old.copyToReturn, since } }); }
+  const { copyToReturn, closed, outcome, ...base } = old;
+  fs.mkdirSync(path.join(f.home, 'tasks', 'later')); f.save({ ...base, id: 'later', state: 'reported', created: new Date().toISOString(), terminal: null, terminals: [] });
+  for (const name of ['dist', 'node_modules']) { fs.mkdirSync(path.join(t.worktree, name)); fs.writeFileSync(path.join(t.worktree, name, 'out'), 'later'); }
+  commit(t.worktree, { 'later.txt': 'later work' }, 'later work'); fs.writeFileSync(path.join(t.worktree, 'loose.txt'), 'later');
+  const head = git('-C', t.worktree, 'rev-parse', 'HEAD');
+  const at = Date.now(); let r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.ok(Date.now() - at < 30000, 'A start with only stale receipts is quick');
+  assert.equal(r.out.split('\n').filter(l => /stale working-copy records/.test(l)).length, 1, r.out);
+  assert.doesNotMatch(r.out, /--force|waits:|old\d? .*work written/, 'No per-task advice to discard a live folder');
+  for (const id of ['old', 'old1', 'old2', 'old3', 'old4']) assert.deepEqual([f.task(id).copyToReturn, f.task(id).copyReturnedWhy], [undefined, 'slot reused by later']);
+  assert.ok(fs.existsSync(path.join(t.worktree, 'loose.txt')) && fs.existsSync(path.join(t.worktree, 'dist', 'out')));
+  assert.equal(git('-C', t.worktree, 'rev-parse', 'HEAD'), head, 'Nothing was removed');
+  assert.doesNotMatch(f.call(['start']).out, /stale/, 'The migration runs once');
+  // --force on a void receipt never touches the folder now used by the later task.
+  f.save({ ...f.task('old1'), copyToReturn: { ...old.copyToReturn, since } });
+  r = f.call(['finish', 'old1', '--force']); assert.equal(r.code, 0, r.out); assert.match(r.out, /not touched: its pool slot was reused by later/);
+  assert.deepEqual([f.task('old1').copyToReturn, f.task('old1').copyReturnedWhy], [undefined, 'slot reused by later']);
+  assert.ok(fs.existsSync(path.join(t.worktree, 'loose.txt'))); assert.equal(git('-C', t.worktree, 'rev-parse', 'HEAD'), head);
+};
+gapTests['delivery-slot-available'] = () => {
+  const f = projectKindFixture('slot-available'), wrapper = path.join(f.dir, 'delivery-available.mjs');
+  fs.writeFileSync(wrapper, `import {spawnSync} from 'node:child_process';const a=process.argv.slice(2);
+if(a[0]==='finish'){console.log('kept '+a[1]+': a pool slot that no task holds (available); treehouse prune reclaims it. Nothing was removed.');process.exit(1);}
+process.exit(spawnSync(process.execPath,[${JSON.stringify(f.delivery)},...a],{stdio:'inherit'}).status);`);
+  const t = f.spawn('avail', ['--agent', 'pi']); assert.equal(t.via, 'delivery');
+  const r = f.call(['finish', t.id], { CREW_TOOL_DELIVERY: wrapper }); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /already back in the pool/); assert.equal(f.task(t.id).copyToReturn, undefined, r.out);
+};
+gapTests['reviewer-closed-at-status'] = () => {
+  const f = gapFixture('reviewer-status');
+  for (const [id, first] of [['delivered', 'CHANGES NEEDED'], ['asking', 'Question: which base?']]) {
+    const t = f.spawn(id, ['--agent', 'pi']);
+    f.save({ ...t, state: 'reported', reviews: 'author' }); fs.writeFileSync(t.report, `${first}\nDetails.`);
+    setTerminal(t.terminal, { state: 'finished' });
+  }
+  const r = f.call(['status']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /auto-finish delivered: finished/);
+  assert.equal(f.task('delivered').state, 'closed'); assert.equal(readWorld().terminals[f.task('delivered').terminal], undefined, 'The ended terminal is removed from Core');
+  assert.equal(f.task('asking').state, 'reported'); assert.ok(readWorld().terminals[f.task('asking').terminal]);
+  const w = f.call(['wait', 'delivered', '--timeout', '1']); assert.equal(w.code, 0, w.out); assert.match(w.out, /CHANGES NEEDED\nDetails\./);
+};
+
 gapTests['merged-publication-proof'] = () => {
   const f = leftoversFixture('merged-publication');
   for (const mode of ['exact', 'ancestor', 'private', 'unknown']) {
@@ -5276,8 +5442,10 @@ gapTests['terminal-review-status'] = () => {
   const legacy = f.spawn('legacy', ['--kind', 'ship', '--agent', 'pi']), scout = f.spawn('scout', ['--agent', 'pi']);
   const { reviewRound, lastFinding, ...old } = legacy; f.save(old);
   const before = readWorld().log.length;
-  const r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  // Owning status closes the reviewer whose verdict is on disk; --all still lists it.
+  const r = f.call(['status', '--json', '--all']); assert.equal(r.code, 0, r.out);
   const rows = JSON.parse(r.out).tasks, row = id => rows.find(t => t.id === id);
+  assert.equal(row(reviewer.id).state, 'closed');
   assert.equal(row(ship.id).reviewRound, 2); assert.equal(row(ship.id).lastFinding, 'BLOCKING status.js: preserve this finding.');
   assert.equal(row(legacy.id).reviewRound, 1); assert.equal(row(legacy.id).lastFinding, null);
   for (const id of [reviewer.id, scout.id]) { assert.equal(row(id).reviewRound, null); assert.equal(row(id).lastFinding, null); }
@@ -5304,7 +5472,7 @@ gapTests['terminal-pr-discovery'] = () => {
     setTerminal(address, { state: 'finished' });
     r = f.call([...args, '--discover-prs']); assert.equal(r.code, 0, r.out);
     assert.doesNotThrow(() => JSON.parse(r.out.split(/\r?\n/)[0]), 'Warning never contaminates JSON stdout');
-    assert.equal(r.out.split(/\r?\n/).filter(l => l.startsWith('crew: terminal metadata:')).length, 1);
+    assert.equal(r.err.split(/\r?\n/).filter(l => l.startsWith('crew: terminal metadata:')).length, 1);
   }
 };
 gapTests['coordinator-parallel-loop'] = () => {
@@ -6842,7 +7010,7 @@ console.log(JSON.stringify({ schemaVersion: 5, providers: who ? [row('claude', q
 if (a[0] === '--version') process.exit(0);`);
     const setQuota = q => fs.writeFileSync(quotaFile, JSON.stringify(q));
     const E = { CREW_AGENT_PATH: bin, CREW_CLAUDE_LAUNCHER: path.join(switcher, 'claude-as.sh'), CREW_TOOL_QUOTA_AXI: fakeQuota, CREW_HOME: home2 };
-    const crew2 = (args, terminal = 'k1', more = {}) => { const r = spawnSync(process.execPath, [path.join(here, 'crew.mjs'), ...args], { encoding: 'utf8', cwd: root, env: { ...process.env, CREW_CLAUDE_CONFIG: claudeConfig, HOME: fakeUser, USERPROFILE: fakeUser, CREW_HC: fake, CREW_WORKTREES: path.join(root, 'copies2'), HC_TERMINAL_ID: '', CREW_TERMINAL: terminal, CLAUDE_CONFIG_DIR: '', CREW_CLAUDE_ACCOUNT: '', CREW_CLAUDE_ACCOUNTS: undefined, CREW_TOOL_PATH: path.join(root, 'no-tools'), ...Object.fromEntries(TOOLS.map(t => [`CREW_TOOL_${t.id.toUpperCase().replace(/-/g, '_')}`, ''])), ...E, ...more } }); return { code: r.status, out: r.stdout + r.stderr }; };
+    const crew2 = (args, terminal = 'k1', more = {}) => { const r = spawnSync(process.execPath, [path.join(here, 'crew.mjs'), ...args], { encoding: 'utf8', cwd: root, env: { ...process.env, CREW_CLAUDE_CONFIG: claudeConfig, HOME: fakeUser, USERPROFILE: fakeUser, CREW_HC: fake, CREW_WORKTREES: path.join(root, 'copies2'), HC_TERMINAL_ID: '', CREW_TERMINAL: terminal, CLAUDE_CONFIG_DIR: '', CREW_CLAUDE_ACCOUNT: '', CREW_CLAUDE_ACCOUNTS: undefined, CREW_TOOL_PATH: path.join(root, 'no-tools'), ...Object.fromEntries(TOOLS.map(t => [`CREW_TOOL_${t.id.toUpperCase().replace(/-/g, '_')}`, ''])), ...E, ...more } }); return { code: r.status, out: args[0] === 'status' && args.includes('--json') && r.status === 0 ? r.stdout : r.stdout + r.stderr, err: r.stderr }; };
     const task2 = id => JSON.parse(fs.readFileSync(path.join(home2, 'tasks', id, 'task.json'), 'utf8'));
     const lastRun = () => readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
     assert.equal(crew2(['init', home2]).code, 0); assert.equal(crew2(['project', 'add', 'demo', project]).code, 0); assert.equal(crew2(['start']).code, 0);
