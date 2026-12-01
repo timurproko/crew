@@ -230,8 +230,9 @@ independent per-project admissions skip it rather than moving anyone. Switching 
 into combined even if their project already has its own space. During a spawn, placement
 is frozen when its task is reserved: an already-admitted launch can start after a switch
 using its saved placement. A shared per-home placement gate covers task reads, Core observation,
-the decision and reservation. Task writers and terminal transitions use that same gate, including
-the whole replacement gap, so admission cannot see a transient empty space. Copy allocation stays
+the decision and reservation. Placement-affecting task writers and terminal transitions use
+that same gate, including the whole replacement gap, so admission cannot see a transient empty
+space. Copy allocation stays
 outside the gate; unpublished reservations cause bounded wait/retry rather than a duplicate space
 request. Registry-only settings/registration remain independent and Core/copy operations never hold
 the registry lock. Foreground placement acquisition waits up to ten seconds; admitted publication and the
@@ -244,13 +245,19 @@ with a relaunch command. Reports and live or unverifiable workers are retained; 
 not silently rerun completed work or discard copies. Slow terminal transitions can still
 require another command to retry. Preparation
 records the spawner's PID and OS start identity: live/unknown allocators stay protected, while a
-proven-dead reservation can be cancelled with `crew finish <id> --force` using normal cleanup
-guards. A new spawn identifies abandoned preparation with the exact home-qualified recovery
-command. Gate and task-lock recovery require OS-instance death proof, never an age/PID guess.
+proven-dead reservation with no launch intent is automatically cancelled at admission, with
+one warning; partial copy/allocator evidence remains for guarded `crew finish <id> --force`.
+A possibly issued launch still refuses with the exact home-qualified recovery command.
+Allocation failures with no copy or launch remove their empty task reservation, so exhausted
+pools do not accumulate failed reviews or consume review IDs. Gate and task-lock recovery require OS-instance death proof, never an age/PID guess.
 Every Core call first records a unique launch intent and sends its nonce with the terminal;
 reconciliation can recover created-but-unacknowledged launches only by that recorded authority
 and the exact identity tuple, never generic labels/cwd. The shell checks the generation before
-starting its agent, so cancelled late requests cannot work in a returned/reused copy. Repeated
+starting its agent, so cancelled late requests cannot work in a returned/reused copy.
+Follow-up delivery (`tell`) and wait recovery bookkeeping use only per-task locks, not
+placement; wait also sleeps without the gate. Same-task terminal transitions still exclude
+follow-ups, and a tell holds its task's lifecycle lock through message delivery, while
+unrelated messages can proceed during a slow transition. Repeated
 finish can clean a late owned terminal without deleting that copy again. See the detailed
 recovery/receipt contract in docs/worker-spaces.md.
 
@@ -825,7 +832,17 @@ finite **60-minute** default allowance (the Windows CI suite can exceed 15 minut
 `CREW_SELFTEST_TIMEOUT_SECONDS` overrides it with an integer from **1 to 7200**; invalid
 explicit values refuse before running the suite. Timeouts, launch/output errors and failing
 exits each prevent publication with distinct diagnostics; successful delivery prints the
-suite's elapsed seconds. No tests are skipped to meet the deadline.
+suite's elapsed seconds. The suite runs isolated groups with up to two workers by default,
+not callbacks sharing one fake Core. `CREW_TEST_JOBS=1` runs those same groups serially;
+integers through 8 select a different bound for a direct test run. Selfrepair uses the clean
+default, not the coordinator's test settings. No tests are skipped to meet the deadline.
+
+Each group prints its start and elapsed duration. Selfrepair keeps a fresh
+`tasks/<id>/selftest-progress.jsonl` journal; a timeout reports every running group and its
+elapsed time, plus completed group durations so far, even when stdout's tail has moved on.
+Every failed group and its first error/assertion text appear in the final suite summary and
+selfrepair refusal, independently of later passing output. Custom `CREW_SELFTEST` commands
+without that journal retain their output diagnostics.
 
 Only the tool's own `crew.mjs`, `crew.test.mjs`, `README.md`, and files inside its `bin/`
 and `docs/` may change, with the allowlist relative to the repository root. Repository
@@ -910,10 +927,12 @@ untracked contents as disposable scratch only after checking repository, branch 
 identity and publication. Tracked changes, non-ignored untracked files, unpushed commits,
 Git operations/locks and foreign terminals still protect the copy. A deleted remote branch
 is not proof by itself: its verified closed PR must hold the exact local head, or a merged
-PR's head or merge commit must contain it. This containment proof also permits a retained
-published source branch when there are zero unpushed commits. Closed but unmerged branches
-stay. This exception discards ignored KEEP markers, screenshots, sockets
-and nested probe repositories without reading their contents or following symlinks. It
+PR's head or merge commit must contain it. That fresh, identity-checked PR proof is sufficient
+publication evidence even after squash merge and source-branch deletion; cleanup does not
+require a second Git transport check against origin. A local head outside the verified PR
+history remains protected. Closed but unmerged branches stay. This exception discards ignored
+KEEP markers, screenshots, sockets and nested probe repositories without reading their contents
+or following symlinks. It
 also applies on deferred return after rechecking safety; ignored-only changes do not hold
 an eligible copy indefinitely. After ignored cleanup, reflog history is checked again against
 the original accepted finish/retry snapshot, never a newer pre-clean observation. A new
@@ -956,4 +975,22 @@ task with its copy waiting. The next finish or start retries safely, as the outp
 `node crew.test.mjs` runs everything against a fake Core. Self-repair delivery,
 updates, and rollback use isolated repositories, fake GitHub responses, and local remotes;
 no real terminals or GitHub are touched.
-The suite needs only Node.js and git.
+The suite needs only Node.js and git. Independent gaps and the legacy integration group run
+in separate Node processes, each with a private temporary home, fake Core and repositories.
+Caller Crew/Core/Claude/agent settings are cleared before importing Crew, including account,
+tool and dispatch overrides; fixture homes replace HOME/USERPROFILE. Selfrepair also removes
+session preloads. Test-runner controls below are the only inherited `CREW_*` settings.
+The normal fake Core source runs in-process behind the subprocess boundary in fixture CLIs,
+with native-process parity checks: slow Node startup cannot consume a protocol probe's deadline.
+Custom tools, CLI processes, Git and OS lock ownership remain real. Only groups run concurrently:
+tests inside a gap keep their original ordering and barriers. Barriers await lifecycle phases,
+not whole-CLI speed; timeout checks inspect actual subprocess bounds and forced timeout results.
+Windows fixture cleanup retries transient sharing failures without masking an earlier assertion.
+The conservative default bounds native-process fan-out when two suites and live Crew work overlap;
+a protocol's real two-second deadline must not become a test of host process-startup contention.
+The final summary lists every failure, the slowest groups and total wall time. Use `--gaps=<name>` for one
+gap, `--gaps` for all gaps, or `--main` for the legacy integration group; an unknown gap
+refuses rather than silently testing nothing. `CREW_TEST_JOBS` accepts 1–8 (default up to 2,
+bounded by available CPUs). `CREW_TEST_PROGRESS_FILE=<absolute-file>` optionally records the
+same start/completion timings and first failure diagnostics as JSONL for an external deadline monitor.
+`CREW_TEST_IGNORED_FILES` can increase the ignored-file stress fixture above its 12001-file minimum.
