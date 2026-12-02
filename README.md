@@ -110,6 +110,11 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   permission requests and busy reviewers stay open. The owning coordinator's `status`
   (including JSON/fleet), `start` and `wait` also finish idle ship tasks whose recorded
   PR is freshly verified merged, including squash merges with deleted source branches.
+  GitHub must match the recorded PR, task branch and project repository (HTTPS, SSH and
+  resolved SSH aliases identify the same repository). Reads allow 15 seconds and one retry;
+  unreadable GitHub and an open PR produce distinct reasons. Merge proof does not depend
+  on the copy: missing copies and slots leased to later tasks can finish without touching
+  the folder; detached copies still require published-head proof and safe-return checks.
   Working tasks/turns, missing or unverified PRs, PRs closed without merging, and
   uncommitted source changes are left with one reason line. Reports and task folders
   stay; the backlog item moves to Done. `crew keep <id>` disables automatic finish

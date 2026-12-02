@@ -2932,36 +2932,49 @@ const projectOf = (h, task) => (task.projectPath ? { path: task.projectPath } : 
 // read-only by its brief; what it leaves behind is scratch. Derive protection from the exact
 // snapshot that will become the accepted baseline, never an earlier clean inspection.
 // { dirty: files or null when git could not tell, keep }.
-// Closure proof is scoped to this repository, branch and current head.
-// Unknown/open PRs get no exception. A deleted remote branch still needs fresh
-// PR-head equality or merged-history containment proof, never a cached fact.
-function closedPrScratch(h, task) {
+// PR identity/merge proof comes only from GitHub and the project's origin, never
+// from a copy's HEAD, origin spelling, existence or current pool lease.
+function recordedTaskPr(h, task) {
   const url = canonicalPrUrl(task.pr ?? task.prFacts?.url), project = projectOf(h, task);
-  if (task.kind !== 'ship' || !url || !project?.path || !fs.existsSync(path.join(task.worktree, '.git'))) return null;
-  const git = (...a) => run('git', ['-C', task.worktree, ...a], { timeout: 2000 });
-  const parent = (...a) => run('git', ['-C', project.path, ...a], { timeout: 2000 });
-  const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
-  const original = parent('rev-parse', '--path-format=absolute', '--git-common-dir');
-  if (common.code !== 0 || original.code !== 0 || comparablePath(common.stdout.trim()) !== comparablePath(original.stdout.trim())
-    || git('symbolic-ref', '-q', 'HEAD').stdout.trim() !== `refs/heads/${branchOf(task)}`) return null;
-  const origin = git('config', '--get', 'remote.origin.url').stdout.trim();
-  if (origin !== parent('config', '--get', 'remote.origin.url').stdout.trim()) return null;
-  const remote = /^(https:\/\/|ssh:\/\/git@|git@)([a-z0-9][a-z0-9.-]*)(?:\/|:)([^\s]+)$/i.exec(origin);
-  if (!remote) return null;
+  if (task.kind !== 'ship' || !url || !project?.path) return { why: 'no recorded pull request or project' };
+  const origin = run('git', ['-C', project.path, 'config', '--get', 'remote.origin.url'], { timeout: 10000 });
+  if (origin.code !== 0) return { why: 'project repository could not be read' };
+  const remote = /^(https:\/\/|ssh:\/\/git@|git@)([a-z0-9][a-z0-9.-]*)(?:\/|:)([^\s]+)$/i.exec(origin.stdout.trim());
+  if (!remote) return { why: 'project origin is not a GitHub repository' };
   let host = remote[2].toLowerCase();
   if (host !== 'github.com' && remote[1] !== 'https://') {
-    const config = run('ssh', ['-G', host], { timeout: 2000 });
-    if (config.code !== 0) return null;
+    const config = run('ssh', ['-G', host], { timeout: 10000 });
+    if (config.code !== 0) return { why: 'project SSH repository alias could not be resolved' };
     host = /^hostname\s+(\S+)\s*$/mi.exec(config.stdout)?.[1]?.toLowerCase();
   }
   const repository = remote[3].replace(/\.git\/?$/i, '').replace(/\/$/, '');
   if (host !== 'github.com' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository)
-    || !url.toLowerCase().startsWith(`https://github.com/${repository.toLowerCase()}/pull/`)) return null;
-  const found = readPrAtUrl(url, 'headRefOid headRefName headRepository { nameWithOwner } mergeCommit { oid }', { cwd: project.path, timeout: 2000 });
-  const pr = found?.pr;
-  if (!pr || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state) || pr.headRefName !== branchOf(task)
-    || pr.headRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) return null;
+    || !url.toLowerCase().startsWith(`https://github.com/${repository.toLowerCase()}/pull/`)) return { why: 'pull request repository does not match the project' };
+  const read = () => readPrAtUrl(url, 'headRefOid headRefName headRepository { nameWithOwner } mergeCommit { oid }', { cwd: project.path, timeout: 15000 });
+  const found = read() ?? read(); // One retry for startup, transport or authentication failures.
+  if (!found) return { why: 'GitHub could not be read (timeout/auth); retry or check GitHub login' };
+  const pr = found.pr;
+  if (!pr) return { why: 'recorded pull request was not found on GitHub' };
+  if (pr.headRefName !== branchOf(task) || pr.headRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase())
+    return { why: 'pull request branch or repository does not match the task' };
   rememberTaskPr(h, task, found.facts);
+  return { state: pr.state, pr };
+}
+// Copy-disposal proof remains separately scoped to this repository and current
+// head. Detached merged copies are fine; unrelated branches and private heads are not.
+function closedPrScratch(h, task, recorded = null) {
+  const project = projectOf(h, task);
+  if (task.kind !== 'ship' || !project?.path || !fs.existsSync(path.join(task.worktree, '.git'))) return null;
+  const git = (...a) => run('git', ['-C', task.worktree, ...a], { timeout: 10000 });
+  const parent = (...a) => run('git', ['-C', project.path, ...a], { timeout: 10000 });
+  const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
+  const original = parent('rev-parse', '--path-format=absolute', '--git-common-dir');
+  if (common.code !== 0 || original.code !== 0 || comparablePath(common.stdout.trim()) !== comparablePath(original.stdout.trim())) return null;
+  const { pr } = recorded ?? recordedTaskPr(h, task);
+  if (!pr) return null;
+  const branch = git('symbolic-ref', '-q', 'HEAD');
+  if (branch.code !== 0 && !(branch.code === 1 && pr.state === 'MERGED')
+    || branch.code === 0 && branch.stdout.trim() !== `refs/heads/${branchOf(task)}`) return null;
   if (pr.state === 'OPEN') {
     const ahead = unpushedCommits(git, branchOf(task));
     if (ahead === undefined || ahead === null) return { state: pr.state, why: 'publication that could not be proved against origin' };
@@ -2971,9 +2984,10 @@ function closedPrScratch(h, task) {
   // The fresh, repository/branch-verified closed PR itself proves publication.
   // Requiring another origin round trip can strand squash-merged copies forever
   // when the source branch is deleted or Git transport is slow/unavailable.
-  // Only exact head equality or merged-history containment authorizes cleanup.
-  const contained = head.code === 0 && pr.headRefOid !== head.stdout.trim() && pr.state === 'MERGED' && [pr.headRefOid, pr.mergeCommit?.oid].some(sha =>
-    /^[a-f0-9]{40,64}$/i.test(sha ?? '') && git('merge-base', '--is-ancestor', head.stdout.trim(), sha).code === 0);
+  // Only exact head equality, merged-history or origin-ref containment authorizes cleanup.
+  const contained = head.code === 0 && pr.headRefOid !== head.stdout.trim() && pr.state === 'MERGED' && (
+    [pr.headRefOid, pr.mergeCommit?.oid].some(sha => /^[a-f0-9]{40,64}$/i.test(sha ?? '') && git('merge-base', '--is-ancestor', head.stdout.trim(), sha).code === 0)
+    || branch.code === 1 && Boolean(git('for-each-ref', '--count=1', '--contains', head.stdout.trim(), '--format=%(refname)', 'refs/remotes/origin').stdout.trim()));
   if (head.code !== 0 || (pr.headRefOid !== head.stdout.trim() && !contained)) return { state: pr.state, why: 'unpublished work or a local head not covered by the closed PR' };
   return { head: head.stdout.trim(), state: pr.state };
 }
@@ -3123,7 +3137,7 @@ function checkWaitingCopy(task, before = task.copyToReturn?.left, { discardUnsee
 // later task. Proof is a task record for the same folder created or spawned after this
 // receipt was written. Such a receipt is void: nothing is removed and --force never applies.
 function slotReuser(tasks, task) {
-  const since = Date.parse(task.copyToReturn?.since ?? task.closed ?? '');
+  const since = Date.parse(task.copyToReturn?.since ?? task.closed ?? task.spawned ?? task.created ?? '');
   if (!task.worktree || !Number.isFinite(since)) return null;
   const key = comparablePath(task.worktree);
   const leased = t => Math.max(...[t.created, t.spawned].map(at => Date.parse(at ?? '')).filter(Number.isFinite), -Infinity);
@@ -3394,11 +3408,13 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   // Somebody else's terminal in the copy is never ended with it, forced or not: the copy then
   // stays until it is free, and everything else is finished. Core is asked before anything is
   // stopped, so a Core that cannot list its terminals still leaves everything as it was.
-  if (fs.existsSync(task.worktree) && otherTerminalsIn(task.worktree, task.terminal) === null) refuse(`${CORE_SILENT} the terminals in ${task.worktree}; nothing was removed. Try again.`, 4);
+  const reuser = slotReuser(allTasks(h), task);
+  if (!reuser && fs.existsSync(task.worktree) && otherTerminalsIn(task.worktree, task.terminal) === null) refuse(`${CORE_SILENT} the terminals in ${task.worktree}; nothing was removed. Try again.`, 4);
   // Establish the accepted baseline first, and derive the protective refusal from it.
   // A separate earlier clean result must never authorize dirty work found by this snapshot.
-  const scratch = !force ? scratchProof ?? closedPrScratch(h, task) : null;
-  const left = snapshotCopy(task.worktree, { scratch: scratch && !scratch.why ? scratch : false });
+  const scratch = !force && !reuser ? scratchProof ?? closedPrScratch(h, task) : null;
+  const left = reuser ? { files: {}, ignored: {}, ignoredVersion: 1, keep: null, head: null, operations: [], reflog: 0 }
+    : snapshotCopy(task.worktree, { scratch: scratch && !scratch.why ? scratch : false });
   if (scratchProof && left?.head !== scratchProof.head) refuse(`Task ${id}'s head changed before finish; nothing was removed.`, 6);
   const work = force ? { dirty: [], keep: false } : workInCopy(task, left);
   if (work.dirty === null) refuse(`Could not check ${task.worktree} for uncommitted work; nothing was removed. Pass --force to discard it unseen.`, 6);
@@ -3420,7 +3436,9 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   const closed = { ...task, state: 'closed', closed: now(), outcome: task.state === 'reported' ? 'reported' : task.state,
     terminalLaunches: (task.terminalLaunches ?? []).map(item => ({ ...item, cancelled: item.cancelled ?? now() })) };
   // Record the remaining work before asking Core again, so an interrupted removal is retried.
-  const waiting = { ...closed, copyToReturn: { since: now(), heldBy: [], left, stopPending: !result.stopped, pendingTerminals: result.pending ?? ownedTerminals(task).map(t => t.address), stoppedTerminals: ownedTerminals(task).filter(t => result.stopped || result.pending && !result.pending.includes(t.address)).map(t => t.address), cleanupTerminal: true } };
+  // Preserve the old lease boundary durably, even if this late finish is interrupted
+  // before completion. A retry must never treat the newer slot's contents as ours.
+  const waiting = { ...closed, copyToReturn: { since: reuser ? task.spawned ?? task.created : now(), heldBy: [], left, stopPending: !result.stopped, pendingTerminals: result.pending ?? ownedTerminals(task).map(t => t.address), stoppedTerminals: ownedTerminals(task).filter(t => result.stopped || result.pending && !result.pending.includes(t.address)).map(t => t.address), cleanupTerminal: true } };
   saveTask(h, waiting);
   // A replacement already in flight can publish while the old worker leaves.
   // saveTask retains that ownership: close it too, never misclassify it as foreign.
@@ -3438,13 +3456,13 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   }
   const cleanup = result.stopped ? removeStoppedTerminal(published) : { text: `its worker stop is not confirmed (${result.how})` };
   waiting.copyToReturn.cleanupTerminal = Boolean(cleanup);
-  const holders = cleanup ? null : fs.existsSync(task.worktree) ? otherTerminalsIn(task.worktree, task.terminal) : [];
+  const holders = reuser ? [] : cleanup ? null : fs.existsSync(task.worktree) ? otherTerminalsIn(task.worktree, task.terminal) : [];
   let reason = cleanup?.text ?? (holders === null ? 'Core did not say which terminals are in it' : holders.length ? `${holders.length === 1 ? 'terminal' : 'terminals'} ${describeHolders(holders, task.worktree)} ${holders.length === 1 ? 'holds' : 'hold'} it` : null);
   // Only after stopping and removing the terminal can we compare everything written while
   // leaving, including ignored files and scout scratch. Even force accepted only the pre-stop
   // contents. Known changes postpone return with the original baseline. An uninspectable
   // copy needs explicit discard-unseen authority; never infer that authority for a retry.
-  const comparison = reason ? null : checkWaitingCopy(waiting, left, { discardUnseen: force, scratch });
+  const comparison = reason || reuser ? null : checkWaitingCopy(waiting, left, { discardUnseen: force, scratch });
   reason ??= comparison?.kept?.text ?? null;
   waiting.copyToReturn.heldBy = holders?.map(t => t.address) ?? [];
   saveTask(h, waiting);
@@ -3456,6 +3474,7 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
         const current = readJson(taskFile(h, id));
         if (current?.state !== 'closed' || !current.copyToReturn) return null;
         if (current.copyToReturn.since !== waiting.copyToReturn.since) refuse(`Task ${id} cleanup changed; retry.`, 6);
+        if (reuser || slotReuser(allTasks(h), current)) return current;
         if (!reason) {
           // Another return may have raced for the per-task lock. Revalidate the
           // accepted snapshot and terminal inventory after acquiring it.
@@ -3470,6 +3489,16 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
         return current;
       });
       if (!current) { log(`${id} is already closed; discarded none`); return; }
+      const reusedBy = reuser ?? slotReuser(allTasks(h), current);
+      if (reusedBy) {
+        // This unfinished historical task predates the new lease. Its receipt
+        // must use that boundary, not the timestamp of today's late finish.
+        const { copyToReturn, ...returned } = current;
+        saveTask(h, { ...returned, copyReturned: now(), copyReturnedWhy: `slot reused by ${reusedBy}`,
+          ...(cleanup ? { copyToReturn: { ...copyToReturn, since: task.spawned ?? task.created } } : {}) });
+        log(`finished ${id} (${result.how}); working copy not touched: slot reused by ${reusedBy}${cleanup ? '; worker terminal cleanup waits' : ''}; report kept at ${task.report}; discarded none`);
+        return;
+      }
       const back = reason ? null : returnCopy(task, project, { force, scratch, accepted: left });
       reason ??= back && !back.ok ? back.why : null;
       forget();
@@ -3960,12 +3989,19 @@ function autoFinishShips(h, ids = null, notices = new Map(), notice = console.lo
     try {
       automaticFinishGuard(task);
       if (!canonicalPrUrl(task.pr)) refuse('no recorded pull request', 6);
-      const proof = closedPrScratch(h, task);
-      if (!proof || proof.state !== 'MERGED') refuse(proof?.state === 'CLOSED' ? 'pull request closed without merging' : 'pull request is not proved merged', 6);
+      const recorded = recordedTaskPr(h, task);
+      if (recorded.why) refuse(recorded.why, 6);
+      if (recorded.state !== 'MERGED') refuse(recorded.state === 'OPEN' ? 'pull request is open' : 'pull request closed without merging', 6);
+      const noCopy = slotReuser(allTasks(h), task) || !fs.existsSync(task.worktree);
+      const proof = noCopy ? { state: 'MERGED', head: null } : closedPrScratch(h, task, recorded);
+      if (!proof) refuse('copy repository, branch or history could not be verified', 6);
       if (proof.why) refuse(proof.why, 6);
-      // Allow only known generated roots, never ignored/untracked source.
-      const entries = gitStatus(task.worktree, '--ignored');
-      if (!entries || entries.some(e => !['??', '!!'].includes(e.code) || !isBuildOutput(e.file))) refuse('uncommitted source changes (not build output), or the copy could not be inspected', 6);
+      // Allow only known generated roots, never ignored/untracked source. A later
+      // lease owns its folder completely; a missing folder has nothing to inspect.
+      if (!noCopy) {
+        const entries = gitStatus(task.worktree, '--ignored');
+        if (!entries || entries.some(e => !['??', '!!'].includes(e.code) || !isBuildOutput(e.file))) refuse('uncommitted source changes (not build output), or the copy could not be inspected', 6);
+      }
       autoFinishTask(h, task, { ...proof, buildOutput: true }, say);
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;

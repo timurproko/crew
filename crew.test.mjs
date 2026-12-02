@@ -3503,6 +3503,62 @@ gapTests['automatic-ship-finish'] = () => {
   assert.equal(fleetResult.code, 0, fleetResult.out); assert.doesNotThrow(() => JSON.parse(fleetResult.stdout));
   assert.equal(f.task(fleet.id).state, 'closed');
 };
+gapTests['automatic-ship-independent-proof'] = () => {
+  for (const mode of ['detached', 'remote-detached', 'https-ssh', 'ssh-alias', 'reused', 'gone', 'unreadable', 'open', 'private', 'dirty', 'foreign', 'wrong-branch', 'retry']) {
+    const f = leftoversFixture(`independent-${mode}`), t = f.spawn(mode);
+    const preload = path.join(f.dir, 'proof.cjs'), reads = path.join(f.dir, 'reads.jsonl');
+    // Fake only transport/SSH resolution, not Git history or worktree operations.
+    fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),orig=cp.spawnSync;
+const rename=fs.renameSync;fs.renameSync=(from,to,...a)=>{
+if(${JSON.stringify(mode)}==='reused'&&String(to).replaceAll('\\\\','/')===${JSON.stringify(slash(path.join(f.home, 'tasks', t.id, 'task.json')))}){
+const saved=JSON.parse(fs.readFileSync(from));if(saved.state==='closed'&&saved.copyToReturn&&saved.copyToReturn.since!=='2020-01-01T00:00:00Z')throw Error('reused lease boundary must survive interruption');}
+return rename(from,to,...a)};
+cp.spawnSync=(p,a,o)=>{
+if(${JSON.stringify(mode)}==='reused'&&p==='git'&&a[1]===${JSON.stringify(t.worktree)})throw Error('later lease must not be inspected');
+if(p==='ssh'&&a[0]==='-G')return {status:0,stdout:'hostname github.com\\n',stderr:''};
+if(p==='git'&&a.includes('config')&&a.includes('remote.origin.url'))return {status:0,stdout:a[1]===${JSON.stringify(f.repo)}?${JSON.stringify(mode === 'ssh-alias' ? 'git@github-timurproko:acme/demo.git' : 'git@github.com:acme/demo.git')}:'https://github.com/acme/demo.git',stderr:''};
+if(a.includes('graphql')){fs.appendFileSync(${JSON.stringify(reads)},JSON.stringify({timeout:o.timeout})+'\\n');
+if(${JSON.stringify(mode)}==='retry'&&fs.readFileSync(${JSON.stringify(reads)},'utf8').trim().split('\\n').length===1)return {status:null,stdout:'',stderr:'timed out',error:Object.assign(Error('timeout'),{code:'ETIMEDOUT'})};}
+return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+    if (['detached', 'remote-detached', 'private', 'dirty'].includes(mode)) git('-C', t.worktree, 'checkout', '--detach', '-q');
+    if (mode === 'remote-detached') {
+      const head = commit(t.worktree, { 'remote.txt': 'published elsewhere' }, 'remote history');
+      git('-C', t.worktree, 'update-ref', 'refs/remotes/origin/main', head);
+    }
+    if (mode === 'private') commit(t.worktree, { 'private.txt': 'never published' }, 'private detached work');
+    if (mode === 'dirty') fs.writeFileSync(path.join(t.worktree, 'source.txt'), 'private');
+    if (mode === 'gone') fs.rmSync(t.worktree, { recursive: true, force: true });
+    if (mode === 'unreadable') f.pr({ down: true });
+    if (mode === 'open') f.pr({ state: 'OPEN' });
+    if (mode === 'foreign') f.pr({ headRepository: { nameWithOwner: 'other/repo' } });
+    if (mode === 'wrong-branch') f.pr({ headRefName: 'feature/other' });
+    let later, head;
+    if (mode === 'reused') {
+      f.save({ ...f.task(t.id), created: '2020-01-01T00:00:00Z', spawned: '2020-01-01T00:00:00Z' });
+      later = { ...t, id: 'later', state: 'working', created: new Date().toISOString(), spawned: new Date().toISOString(), terminal: 'later-terminal', terminals: [], pr: null };
+      fs.mkdirSync(path.join(f.home, 'tasks', later.id)); f.save(later);
+      git('-C', t.worktree, 'checkout', '-qb', 'feature/later');
+      head = commit(t.worktree, { 'later.txt': 'later work' }, 'later');
+      fs.writeFileSync(path.join(t.worktree, 'loose.txt'), 'later source');
+    }
+    const r = f.call(['status'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }); assert.equal(r.code, 0, r.out);
+    const finished = ['detached', 'remote-detached', 'https-ssh', 'ssh-alias', 'reused', 'gone', 'retry'].includes(mode);
+    assert.equal(f.task(t.id).state === 'closed', finished, `${mode}: ${r.out}`);
+    assert.equal(Boolean(readWorld().terminals[t.terminal]), !finished, r.out);
+    assert.equal(r.out.split('\n').filter(line => line.startsWith(`auto-finish ${mode}:`)).length, 1, r.out);
+    if (mode === 'unreadable') assert.match(r.out, /left: GitHub could not be read \(timeout\/auth\)/);
+    if (mode === 'open') assert.match(r.out, /left: pull request is open/);
+    if (later) {
+      assert.equal(f.task(t.id).copyToReturn, undefined); assert.equal(f.task(t.id).copyReturnedWhy, 'slot reused by later');
+      assert.equal(f.task(later.id).state, 'working'); assert.equal(git('-C', t.worktree, 'rev-parse', 'HEAD').trim(), head);
+      assert.equal(fs.readFileSync(path.join(t.worktree, 'loose.txt'), 'utf8'), 'later source');
+      assert.ok(fs.existsSync(path.join(t.worktree, '.artifacts', 'KEEP')), 'Later slot contents stay intact');
+    } else assert.equal(fs.existsSync(t.worktree), !finished, r.out);
+    const calls = fs.existsSync(reads) ? fs.readFileSync(reads, 'utf8').trim().split('\n').map(JSON.parse) : [];
+    if (['retry', 'unreadable'].includes(mode)) assert.equal(calls.length, 2, 'One retry of an unreadable PR');
+    assert.ok(calls.every(c => c.timeout >= 10000), 'PR reads allow Windows startup/network latency');
+  }
+};
 gapTests['waiting-sweep-gate-and-cache'] = () => {
   const f = gapFixture('waiting-sweep'), t = f.spawn('waiting', ['--agent', 'pi']);
   f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
