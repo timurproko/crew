@@ -48,7 +48,28 @@ test('workflow ignores metadata edits and labels but preserves code-change super
 
 test('review labels use a separate advisory-only caller and policy declaration', () => {
   const workflow = readFileSync(new URL('../.github/workflows/review-labels.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  assert.match(workflow, /on:\s*\n  pull_request_target:\s*\n    types: \[labeled\]\s*\n\npermissions:/);
+  const triggers = workflow.match(/^on:\n([\s\S]*?)\npermissions:/m)?.[1];
+  assert.equal(triggers, `  pull_request_target:
+    types: [labeled, unlabeled, synchronize, edited, converted_to_draft, ready_for_review, reopened, closed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  workflow_run:
+    # Use this repository's actual CI/delivery workflow names; NEVER include Review labels.
+    workflows: [CI, Delivery]
+    types: [requested, in_progress, completed]
+  check_run:
+    types: [created, completed, rerequested]
+  check_suite:
+    types: [completed, rerequested, requested]
+  status:
+`);
+  assert.match(workflow, /permissions:\n  contents: read\n  pull-requests: read\n  actions: read\n  checks: read\n  statuses: read\n\njobs:/);
+  for (const [file, name] of [['tests.yml', 'CI'], ['delivery.yml', 'Delivery']]) {
+    const producer = readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8');
+    assert.match(producer, new RegExp(`^name: ${name}$`, 'm'));
+    assert.doesNotMatch(producer, /^  (?:pull_request_review|workflow_run|check_run|check_suite|status):/m);
+    assert.doesNotMatch(producer, /\b(?:labeled|unlabeled)\b/);
+  }
   assert.match(workflow, /uses: timurproko\/MyWorkflows\/\.github\/workflows\/review-labels\.yml@main/);
   assert.equal((workflow.match(/    uses:/g) || []).length, 1);
   assert.doesNotMatch(workflow, /delivery\.yml|tests\.yml|CI required|Delivery check/);
@@ -60,7 +81,7 @@ test('review labels use a separate advisory-only caller and policy declaration',
     {
       kind: 'workflow-events',
       workflows: ['.github/workflows/delivery.yml', '.github/workflows/review-labels.yml'],
-      events: ['pull_request_target', 'workflow_dispatch'],
+      events: ['pull_request_target', 'workflow_dispatch', 'pull_request_review', 'workflow_run', 'check_run', 'check_suite', 'status'],
     },
   ]);
 });
