@@ -2269,7 +2269,7 @@ gapTests['tell-wait-without-placement'] = () => {
   fs.mkdirSync(gate); fs.writeFileSync(path.join(gate, 'owner-11111111-1111-4111-8111-111111111111.json'), JSON.stringify(spawnerIdentity()));
   try {
     const env = { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CREW_RECOVERY_SECONDS: '0.1' };
-    let r = f.call(['tell', told.id, 'Continue while unrelated placement is busy.'], env);
+    let r = f.call(['tell', told.id, '--rework', 'Continue while unrelated placement is busy.'], env);
     assert.equal(r.code, 0, r.out); assert.equal(f.task(told.id).state, 'working'); assert.equal(f.task(told.id).tells, 1);
     assert.equal(f.task(told.id).reviewVerdict.needsReview, true);
     assert.ok(readWorld().log.some(a => a[0] === 'send' && a[1] === told.terminal));
@@ -2318,7 +2318,7 @@ gapTests['tell-send-transition-safety'] = async () => {
   const lifecycle = path.join(f.home, 'tasks', old.id, 'task.json.lifecycle.lock');
   fs.writeFileSync(gh, `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(seen)},JSON.stringify({locked:fs.existsSync(${JSON.stringify(lifecycle)})}));console.log(JSON.stringify({state:'closed'}));`);
   f.save({ ...f.task(old.id), pr: 'https://github.com/acme/demo/pull/42' });
-  const r = f.call(['tell', old.id, 'Allow immediate reporting.'], { CREW_GH: gh });
+  const r = f.call(['tell', old.id, '--rework', 'Allow immediate reporting.'], { CREW_GH: gh });
   assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(fs.readFileSync(seen)).locked, false);
 };
 
@@ -5445,6 +5445,14 @@ else if(method==='GET' && endpoint.includes('/check-runs?')) {
 }
 else if(method==='GET' && endpoint.includes('/statuses?')) console.log(JSON.stringify(s.statuses ?? []));
 else if(method==='GET' && endpoint.includes('/commits/')) console.log(JSON.stringify(s.commits?.[endpoint.split('/').at(-1)] ?? {}));
+else if(endpoint.endsWith('/pulls/42/reviews')) {
+  if(s.reviewsDenied) fail('native review unavailable (GitHub disallows self-approval)');
+  if(method==='GET') console.log(JSON.stringify([s.reviews ?? []]));
+  else if(method==='POST') {
+    const review={id:(s.reviews?.length ?? 0)+1,state:'APPROVED',commit_id:input.commit_id,body:input.body,user:{login:'reviewer'},submitted_at:new Date().toISOString()};
+    s.reviews=[...(s.reviews ?? []),review];fs.writeFileSync(file,JSON.stringify(s));console.log(JSON.stringify(review));
+  } else fail('unexpected native review method');
+}
 else if(method==='GET' && endpoint.includes('/pulls/')) {
   if(s.remote) { const head=spawnSync('git',['--git-dir',s.remote,'rev-parse',s.branch ?? 'feature/ship'],{encoding:'utf8'}); if(head.status===0)s.head=head.stdout.trim(); }
   if(s.prDenied) fail('PR state unavailable');
@@ -5465,7 +5473,7 @@ else fail('unexpected fake request');`);
   const parent = (id = 'ship', fields = {}, report = 'Implementation: https://github.com/acme/demo/pull/42') => { const t = f.spawn(id, ['--kind', 'ship', '--agent', 'pi']); control({ head: git('-C', t.worktree, 'rev-parse', 'HEAD').trim(), branch: t.branch }); fs.writeFileSync(t.report, report); f.save({ ...t, ...fields, state: 'reported' }); return f.task(id); };
   const start = (id = 'ship', suffix = '', script) => { const review = `${id}-review${suffix}`; control({ watch: review }); const from = allCalls().length, r = f.call(['review', id, '--agent', 'pi'], {}, script); starts.push([from, allCalls().length]); assert.equal(r.code, 0, r.out); return { task: f.task(review), result: r }; };
   const done = (task, report) => { control({ watch: task.id }); if (report !== undefined) fs.writeFileSync(task.report, report); return crew(['done', task.id], { cwd: f.home, terminal: task.terminal, env }); };
-  const writes = () => calls().filter(c => ['POST', 'DELETE'].includes(c.method));
+  const writes = () => calls().filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
   const warnings = r => r.out.split(/\r?\n/).filter(line => line.startsWith('crew: review labels:'));
   return { ...f, under, approved, changes, oldUnder, oldChanges, manifest, control, calls, headReads, parent, start, done, writes, warnings, quotaReads, finishResult, cancelStart };
 }
@@ -5826,7 +5834,7 @@ gapTests['review-label-cancel-start'] = async () => {
 gapTests['review-label-exclusive-actions'] = () => {
   const f = reviewLabelsFixture('exclusive-actions');
   f.parent(); f.control({ labels: ['unrelated', f.approved, f.changes] }); const { task } = f.start();
-  let r = f.call(['tell', 'ship', 'Fix the implementation while review runs.']); assert.equal(r.code, 0, r.out);
+  let r = f.call(['tell', 'ship', '--rework', 'Fix the implementation while review runs.']); assert.equal(r.code, 0, r.out);
   assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Tell invalidates activity, not just approval');
   assert.equal(f.call(['finish', task.id]).code, 0);
   assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Late reviewer cleanup must not undo a follow-up');
@@ -6010,6 +6018,73 @@ gapTests['review-label-pr-state'] = () => {
     assert.equal(stateReads(at).length, 2, 'Open PRs also get one state read per hook');
   }
 };
+gapTests['review-github-approval'] = () => {
+  const f = reviewLabelsFixture('github-approval'); f.parent();
+  const reviewer = f.start().task, head = reviewer.reviewHead;
+  let r = f.done(reviewer, 'APPROVE\n\n## What I checked\nThe fixed implementation.');
+  assert.equal(r.code, 0, r.out);
+  const approvals = () => f.calls().filter(c => c.method === 'POST' && c.endpoint.endsWith('/reviews'));
+  assert.equal(approvals().length, 1, 'Approval must leave durable GitHub-native head-bound evidence');
+  assert.equal(approvals()[0].input.event, 'APPROVE');
+  assert.equal(approvals()[0].input.commit_id, head);
+  assert.match(approvals()[0].input.body, /What I checked/);
+  r = f.done(reviewer); assert.equal(r.code, 0, r.out);
+  assert.equal(approvals().length, 1, 'Repeated done must not post duplicate approvals');
+  for (const [id, patch, verdict] of [
+    ['stale', {}, 'APPROVE'], ['opt-out', { enabled: 'false' }, 'APPROVE'],
+    ['closed', { prState: 'closed' }, 'APPROVE'], ['blocking', {}, 'CHANGES NEEDED'],
+  ]) {
+    const ship = f.parent(id); f.control({ enabled: '', prState: 'open' });
+    const next = f.start(id).task;
+    if (id === 'stale') patch.head = commit(ship.worktree, { 'later.js': 'changed' }, 'later change');
+    f.control(patch); const before = approvals().length;
+    r = f.done(next, verdict); assert.equal(r.code, 0, r.out);
+    assert.equal(approvals().length, before, `${id} must not post native approval`);
+  }
+  f.parent('denied'); f.control({ enabled: '', prState: 'open' });
+  const denied = f.start('denied').task; f.control({ reviewsDenied: true });
+  r = f.done(denied, 'APPROVE'); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /native review unavailable/);
+  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'Evidence failure is visible but does not prevent advisory approval');
+};
+gapTests['tell-preserves-approval'] = () => {
+  const f = reviewLabelsFixture('tell-preserves'), ship = f.parent(), reviewer = f.start().task;
+  assert.equal(f.done(reviewer, 'APPROVE\n\n## What I checked\nThe fixed implementation.').code, 0);
+  const before = f.task(ship.id).reviewVerdict, writes = f.writes().length;
+  let r = f.call(['tell', ship.id, 'Please keep housekeeping notes in your report.']);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(ship.id).reviewVerdict.needsReview, false, 'An informational tell must not revoke approval of an unchanged head');
+  assert.notEqual(f.task(ship.id).reviewVerdict.invalidated, true);
+  assert.equal(f.task(ship.id).reviewVerdict.head, before.head);
+  assert.deepEqual(f.control().labels, ['unrelated', f.approved]);
+  assert.equal(f.writes().length, writes, 'Informational follow-ups do not churn stage assignments');
+  assert.equal(f.done(f.task(ship.id), 'Implementation: https://github.com/acme/demo/pull/42').code, 0);
+  r = f.call(['tell', ship.id, '--rework', 'Correct the implementation.']);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(ship.id).reviewVerdict.invalidated, true);
+  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
+
+  const moved = f.parent('moved'), next = f.start('moved').task;
+  assert.equal(f.done(next, 'APPROVE').code, 0);
+  const head = commit(moved.worktree, { 'later.js': 'changed' }, 'change after approval');
+  f.control({ head });
+  r = f.call(['tell', moved.id, 'Housekeeping note.']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(moved.id).reviewVerdict.needsReview, true, 'An informational tell cannot bless a changed head');
+  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
+
+  const blocked = f.parent('blocked'), blocking = f.start('blocked').task;
+  assert.equal(f.done(blocking, 'CHANGES NEEDED\nBLOCKING later.js: wrong behavior.').code, 0);
+  r = f.call(['tell', blocked.id, 'Fix the blocker.']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(blocked.id).reviewVerdict.invalidated, true, 'CHANGES NEEDED implies rework without a flag');
+  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
+
+  const active = f.parent('active'); f.control({ labels: ['unrelated', f.approved] });
+  const pending = f.start('active').task;
+  r = f.call(['tell', active.id, 'Keep notes in the report.']); assert.equal(r.code, 0, r.out);
+  assert.deepEqual(f.control().labels, ['unrelated', f.under], 'Information does not cancel an active review');
+  r = f.call(['finish', pending.id]); assert.equal(r.code, 0, r.out);
+  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'Abandonment does not mistake an informational tell for rework');
+};
 gapTests['review-label-current-head'] = () => {
   const f = reviewLabelsFixture('current-head');
   f.parent(); const { task } = f.start(), head = f.control().head;
@@ -6020,7 +6095,7 @@ gapTests['review-label-current-head'] = () => {
   assert.doesNotMatch(r.out, /approval is for an older head/);
   assert.equal(f.task('ship').reviewVerdict.needsReview, false);
   let at = f.calls().length;
-  r = f.call(['tell', 'ship', 'Correct the implementation.']); assert.equal(r.code, 0, r.out);
+  r = f.call(['tell', 'ship', '--rework', 'Correct the implementation.']); assert.equal(r.code, 0, r.out);
   assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Resuming a ship invalidates its approval');
   assert.equal(f.task('ship').reviewVerdict.needsReview, true);
   assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
@@ -6042,7 +6117,7 @@ gapTests['review-label-current-head'] = () => {
   assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 2);
 
   f.parent('discovered', {}, 'Done.'); f.control({ labels: ['unrelated', f.approved] });
-  r = f.call(['tell', 'discovered', 'Continue.']); assert.equal(r.code, 0, r.out);
+  r = f.call(['tell', 'discovered', '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
   assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'A plain PR can be discovered before land records its URL');
   for (const [id, patch] of [['no-label', { labels: ['unrelated'] }], ['no-pr', { noPr: true }], ['closed', { prState: 'closed', labels: ['unrelated', f.approved] }]]) {
     f.parent(id, id === 'no-pr' ? {} : { pr: 'https://github.com/acme/demo/pull/42' }, 'Done.');
@@ -6065,7 +6140,7 @@ gapTests['review-label-current-head'] = () => {
   assert.equal(f.task('failed-send').state, 'reported');
   for (const [id, patch] of [['rework-network', { network: true }], ['rework-opt-out', { enabled: 'false' }], ['rework-write', { addDenied: true }]]) {
     f.parent(id); f.control({ labels: ['unrelated', f.approved], network: false, enabled: '', addDenied: false, ...patch }); at = f.calls().length;
-    r = f.call(['tell', id, 'Continue.']); assert.equal(r.code, 0, r.out);
+    r = f.call(['tell', id, '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
     assert.equal(f.task(id).state, 'working'); assert.equal(f.warnings(r).length, 1, r.out);
     assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
   }
@@ -6075,7 +6150,7 @@ gapTests['review-label-current-head'] = () => {
   renamed.labels['review-approved'] = { name: 'Approval v2', previousNames: [f.approved] };
   renamed.labels['review-changes-needed'] = { name: 'Rework v2', previousNames: [f.changes] };
   f.control({ manifest: renamed, defined: [f.under, 'Approval v2', 'Rework v2'], labels: ['unrelated', f.approved] });
-  r = f.call(['tell', 'renamed-approval', 'Continue.']); assert.equal(r.code, 0, r.out);
+  r = f.call(['tell', 'renamed-approval', '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
   assert.deepEqual(f.control().labels, ['unrelated', 'Rework v2'], 'Follow-ups use stable manifest roles and approval aliases');
   f.control({ manifest: f.manifest, defined: [f.under, f.approved, f.changes], labels: ['unrelated'] });
   f.parent('missing-head'); const missing = f.start('missing-head').task;
@@ -6200,7 +6275,7 @@ gapTests['review-label-start-done'] = () => {
     const { task, result } = f.start(id, '', f.cancelStart); assert.equal(f.warnings(result).length, 0, result.out);
     assert.equal(task.state, 'reported'); assert.equal(f.control().duringVerdict, null);
     assert.deepEqual(f.control().labels, ['unrelated', label], 'The delayed start must preserve its completed verdict');
-    const calls = f.calls().slice(before), writes = calls.filter(c => ['POST', 'DELETE'].includes(c.method));
+    const calls = f.calls().slice(before), writes = calls.filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
     const completedAt = calls.findIndex(c => c.saved === 'reported');
     assert.ok(completedAt > 0 && calls.slice(0, completedAt).every(c => c.saved === 'working'), 'Start lookup begins before completion');
     assert.ok(calls.slice(completedAt).every(c => c.saved === 'reported'));
@@ -6217,7 +6292,7 @@ gapTests['review-label-failures'] = () => {
     assert.ok(f.calls().slice(n).every(c => c.saved === 'working'));
     const r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(r).length, 1, r.out);
     if (id === 'opt-out' || id === 'variables') assert.ok(!f.calls().slice(n).some(c => ['POST', 'DELETE'].includes(c.method) || c.endpoint?.includes('/contents/')), 'Opt-out or unreadable variables skip manifest reads and writes');
-    if (id === 'definition') assert.ok(!f.calls().slice(n).some(c => c.method === 'POST'), 'Missing definitions are never created');
+    if (id === 'definition') assert.ok(!f.calls().slice(n).some(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')), 'Missing definitions are never created');
   }
   f.control({ enabled: '', variablesDenied: false, defined: [f.under, f.approved, f.changes] }); f.parent('late-opt-out'); const opted = f.start('late-opt-out').task;
   f.control({ enabled: 'false' }); const at = f.writes().length; const optedResult = f.done(opted, 'APPROVE'); assert.equal(optedResult.code, 0); assert.equal(f.warnings(optedResult).length, 1); assert.equal(f.writes().length, at); assert.ok(f.control().labels.includes(f.under));
@@ -6228,7 +6303,7 @@ gapTests['review-label-failures'] = () => {
   f.control({ defined: [f.under, f.approved, f.changes] }); f.parent('remove'); const review = f.start('remove').task;
   f.control({ removeDenied: true, addDenied: true }); n = f.calls().length; r = f.done(review, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.warnings(r).length, 1, 'Multiple errors produce one warning line');
   assert.equal(f.task(review.id).state, 'reported'); assert.ok(f.control().labels.includes(f.under));
-  assert.equal(f.calls().slice(n).filter(c => c.method === 'DELETE').length, 1); assert.equal(f.calls().slice(n).filter(c => c.method === 'POST').length, 0, 'Failed removal must not add a conflicting verdict');
+  assert.equal(f.calls().slice(n).filter(c => c.method === 'DELETE').length, 1); assert.equal(f.calls().slice(n).filter(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')).length, 0, 'Failed removal must not add a conflicting verdict');
   f.control({ addDenied: false, enabled: 'true', labels: ['unrelated', f.approved, f.changes] }); f.parent('old-verdict'); const failedSwap = f.start('old-verdict'); assert.equal(f.warnings(failedSwap.result).length, 1); assert.equal(failedSwap.task.state, 'working');
   f.control({ removeDenied: false }); n = f.calls().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.calls().length, n, 'No retry after failure');
 };
