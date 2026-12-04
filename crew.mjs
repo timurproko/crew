@@ -931,7 +931,7 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
   1. As soon as the worker reports, \`crew land <id>\` publishes its PR; start \`crew review <id>\`
      at once, then \`crew wait <printed-review-id>\`. CI and review run together: wait for neither
      CI nor the delivery bot before starting review. Workers run targeted tests, not a full local suite.
-  2. Gather CI failures and review findings, then send them together with \`crew tell <id> "..."\`
+  2. Gather CI failures and review findings, then send them together with \`crew tell <id> --rework "..."\`
      so one fix push covers both. Only BLOCKING findings cause another round; queue FOLLOW-UP
      findings with \`crew backlog add <id> "<finding>"\` without holding the merge. The next review
      covers only the fix. After two rounds that still fail, tell the person.
@@ -942,7 +942,8 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
   Finish the reviewer and the task only once \`crew land\` has recorded the pull request (a
   workflow task's draft is open from its plan on; finishing it then loses the worker).
 - \`crew tell <id> "<message>"\` is also how you answer a worker's question or correct its
-  course; the worker reports again when it has dealt with it.
+  course; the worker reports again when it has dealt with it. Informational messages retain
+  head-bound approval; use \`--rework\` for requested code changes (automatic after CHANGES NEEDED).
 - A repository that delivers by pull request but is not recognised (or the other way round):
   ask the person, then \`crew project add <name> <folder> --workflow delivery|plain\`.
 
@@ -3521,17 +3522,19 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
 function cmdTell(args) {
   const h = home();
   requireOwner(h);
-  const [id, ...words] = args, message = words.join(' ').trim();
-  if (!id || !message) refuse('Usage: crew tell <id> "<message for the worker>"');
+  const { flags, rest } = takeFlags(args, [], ['rework']);
+  const [id, ...words] = rest, message = words.join(' ').trim();
+  if (!id || !message) refuse('Usage: crew tell <id> [--rework] "<message for the worker>"');
   const task = loadTask(h, id);
   // Hold lifecycle through the actual send, not just its bookkeeping: otherwise a
   // stop/relaunch could remove the checked terminal between the write and send.
-  try { withTaskLifecycle(h, id, () => sendTaskTell(h, task, message), 4); } catch (error) { refuse(error.message, error.exitCode ?? error.code ?? 4); }
+  const rework = flags.rework || task.reviewVerdict?.verdict === 'CHANGES NEEDED';
+  try { withTaskLifecycle(h, id, () => sendTaskTell(h, task, message, rework), 4); } catch (error) { refuse(error.message, error.exitCode ?? error.code ?? 4); }
   // Slow advisory lookups must not exclude the worker's immediate done command.
-  reviewLabels(h, id, 'rework');
+  reviewLabels(h, id, rework ? 'rework' : 'followup');
   console.log(`told ${id}; next: crew wait ${id}`);
 }
-function sendTaskTell(h, task, message) {
+function sendTaskTell(h, task, message, rework = false) {
   const id = task.id;
   const no = (reason, code = 4) => { throw Object.assign(Error(reason), { code }); };
   if (!['working', 'reported'].includes(task.state)) no(`Task ${id} is ${task.state}; there is no worker to tell. Spawn a new task instead.`, 2);
@@ -3551,6 +3554,7 @@ function sendTaskTell(h, task, message) {
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker({ ...current, state: task.state }, task) || current.told !== told) return;
     if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
+    if (sent.code === 0 && rework) writeJson(taskFile(h, id), { ...current, reworks: (current.reworks ?? 0) + 1, updated: now() });
   }, { waitMs: 10000 });
   if (sent.code !== 0) no(`Core did not deliver the message to terminal ${task.terminal}: ${lastLine(sent.stderr || sent.stdout)}`, 4);
 }
@@ -3600,7 +3604,7 @@ function cmdReview(args) {
   launchWorker(h, { id: reviewId, opts, chosen: chooseWorker(h, 'review', flags, legacy, task.project), project, task: text, extra: { reviews: id, pr: known.pr ?? null, reviewHead, workerSpace, reviewMode: delta ? 'delta' : 'full', reviewBase: delta ? reviewBase : null, reviewCommits: delta ? coverage.commits : null, reviewExcluded: delta ? coverage.excluded : [] } });
   publishTaskTerminal(loadTask(h, id), known.pr);
   reviewLabels(h, reviewId);
-  console.log(`next: crew wait ${reviewId}; on CHANGES NEEDED: crew tell ${id} "<the defects>", wait, and review again`);
+  console.log(`next: crew wait ${reviewId}; on CHANGES NEEDED: crew tell ${id} --rework "<the defects>", wait, and review again`);
 }
 
 // land: hand a finished ship task to the person as a pull request. Merging stays with them.
@@ -3804,7 +3808,7 @@ const REVIEW_ROLES = [
 // Advisory hooks only: saved launch/report, successful follow-up/handover, or plain land.
 // Each PR state/head read is bounded and attempted once, with no label retries or leases.
 function reviewLabels(h, id, action = 'start') {
-  const errors = [], completed = action === 'verdict', rework = action === 'rework', check = action === 'check', abandon = action === 'abandon', starting = action === 'start';
+  const errors = [], completed = action === 'verdict', rework = action === 'rework', followup = action === 'followup', check = action === 'check' || followup, abandon = action === 'abandon', starting = action === 'start';
   try {
     const reviewer = loadTask(h, id), verdict = completed ? fs.readFileSync(reviewer.report, 'utf8').split(/\r?\n/)[0].trim() : null;
     if (!(rework || check) && !reviewer.reviews) return;
@@ -3856,6 +3860,9 @@ function reviewLabels(h, id, action = 'start') {
       recorded = { ...previous, currentHead, stale, coverage, needsReview: previous.verdict !== 'APPROVE' || previous.invalidated === true || !coverage.covered };
       saveTask(h, { ...loadTask(h, id), reviewVerdict: recorded });
       if (open && stale) staleApproval(id);
+      // A message is not a request for changes. Preserve activity/approval labels
+      // unless fresh head evidence actually shows that another review is needed.
+      if (followup && !recorded.needsReview) return;
     }
     if (!open) {
       if (starting) console.log(`crew: implementation PR ${url} is already ${pr.merged_at ? 'merged' : 'closed'}; review labels skipped`);
@@ -3864,6 +3871,19 @@ function reviewLabels(h, id, action = 'start') {
     const pages = JSON.parse(api('GET', `${repo}/actions/variables`, ['--paginate', '--slurp']));
     if (!Array.isArray(pages) || !pages.length || pages.some(p => !Array.isArray(p?.variables) || p.variables.some(v => typeof v.name !== 'string' || typeof v.value !== 'string'))) throw new Error('repository variables unreadable');
     if (pages.flatMap(p => p.variables).some(v => v.name === 'DELIVERY_LABELS_ENABLED' && v.value.toLowerCase() === 'false')) throw new Error('repository opted out with DELIVERY_LABELS_ENABLED=false');
+    if (completed && verdict === 'APPROVE' && !recorded.stale && reviewSha(recorded.head)) {
+      // Delivery trusts native head-bound approvals, but only its own App may
+      // author delivery-review-v1 comments. Never imitate that App with user gh.
+      // Native GitHub self-approval/permission failures remain visible/advisory.
+      try {
+        const body = `Crew review ${reviewer.id} at ${recorded.head}.\n\n${fs.readFileSync(reviewer.report, 'utf8').slice(0, 20000)}`;
+        const reviews = JSON.parse(api('GET', `${repo}/pulls/${m[4]}/reviews`, ['--paginate', '--slurp'])).flat();
+        if (!Array.isArray(reviews)) throw Error('native reviews unreadable');
+        if (!reviews.some(r => r.state === 'APPROVED' && r.commit_id === recorded.head && r.body === body)) {
+          api('POST', `${repo}/pulls/${m[4]}/reviews`, ['--input', '-'], { event: 'APPROVE', commit_id: recorded.head, body });
+        }
+      } catch (error) { errors.push(`durable GitHub approval: ${error.message}`); }
+    }
     const keys = REVIEW_ROLES.map(role => role.key);
     let palette = REVIEW_ROLES;
     try {
@@ -3889,7 +3909,7 @@ function reviewLabels(h, id, action = 'start') {
       // Save stable roles before removing anything, including labels added by hand.
       const prior = [1, 2].filter(assigned);
       const inherited = assigned(0) ? allTasks(h).find(t => t.id !== id && t.reviews === task.id && ['preparing', 'working'].includes(t.state) && t.reviewLabelBefore?.pr === url && !t.reviewVerdict && !t.reviewLabelEnded)?.reviewLabelBefore : null;
-      const reviewLabelBefore = inherited ?? { pr: url, key: prior.length === 1 ? keys[prior[0]] : null, tells: task.tells ?? 0, relaunched: task.relaunched ?? null };
+      const reviewLabelBefore = inherited ?? { pr: url, key: prior.length === 1 ? keys[prior[0]] : null, tells: task.tells ?? 0, reworks: task.reworks ?? 0, relaunched: task.relaunched ?? null };
       if (loadTask(h, id).state !== 'working') return;
       const saved = taskTransaction(h, id, latest => {
         if (latest.state !== 'working') return false;
@@ -3902,7 +3922,7 @@ function reviewLabels(h, id, action = 'start') {
       // Preserve newer verdicts/follow-ups; an interrupted start may have removed
       // the old verdict without adding activity yet, so restore that empty state too.
       if (!assigned(0) && (assigned(1) || assigned(2) || !reviewer.reviewLabelBefore)) return;
-      const before = reviewer.reviewLabelBefore, changed = before && (before.tells !== (task.tells ?? 0) || before.relaunched !== (task.relaunched ?? null));
+      const before = reviewer.reviewLabelBefore, changed = before && ((before.reworks === undefined ? before.tells !== (task.tells ?? 0) : before.reworks !== (task.reworks ?? 0)) || before.relaunched !== (task.relaunched ?? null));
       const index = changed ? 2 : keys.indexOf(before?.key);
       desired = index > 0 ? palette[index].name : null;
     }
@@ -4696,7 +4716,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       sweeps follow successful handling only; forced finish of a closed task refuses held, silent or failed returns
       backlog: only reported scouts move here (not reviewers, except legacy treehouse); ships move at land
   crew done [<id>]                         (worker) my report is written
-  crew tell <id> "<message>"               send the worker a follow-up; it reports again
+  crew tell <id> [--rework] "<message>"    send a follow-up; --rework explicitly requests fixes
   crew review <id> [who]                   review a reported ship in parallel with CI
   crew land <id> [--title "<title>"]       push/open a plain PR, or record the workflow/gate PR
       first land requires a reported worker, existing copy and clean tracked/untracked files; an already-landed PR can return early

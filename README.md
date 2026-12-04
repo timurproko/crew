@@ -74,7 +74,7 @@ crew finish <id> [--force]               close the task; return its copy and pro
 crew done [<id>]                         (worker) my report is written
 crew tools [--json]                      companion tools on this machine and what crew does with each
 crew backlog [tasks-axi command...]      the durable list of work in this home (tasks-axi)
-crew tell <id> "<message>"               send the worker a follow-up; it reports again
+crew tell <id> [--rework] "<message>"    send a follow-up; --rework explicitly requests fixes
 crew review <id> [who]                   review a reported ship in parallel with CI
 crew land <id> [--title "<title>"]       push a ship task's branch and open a pull request, or record the one its workflow or gate opened
 crew fix [who] "<problem>"               start a worker that repairs crew itself
@@ -583,7 +583,8 @@ the following precedence describes legacy registrations without that selection:
   defaults above need not choose a different agent from the author.
 - `crew tell <id> "<message>"` pastes a follow-up into the worker's terminal and reopens the
   task; the worker rewrites its report and runs `crew done` again. Refused when the worker is
-  gone or is waiting for a person.
+  gone or is waiting for a person. Informational messages preserve unchanged head-bound
+  approval. Use `--rework` for requested code changes; CHANGES NEEDED implies rework.
 - `crew land <id>` pushes the branch to the project's `origin` and opens a pull request with
   `gh`, against the branch the project folder is on (or the default branch), with the first
   200 report lines followed by task, agent and commit-count attribution. If the machine is
@@ -619,7 +620,7 @@ the safe PR-head fast-forward and refuses ahead/diverged copies rather than over
 `crew wait` returns at the report as before; it does not read checks, send failed-check tells
 or hold a reported ship for CI. Existing provider/quota/idle recovery is unchanged.
 
-The coordinator gathers CI failures and review findings, then sends both in one `crew tell`
+The coordinator gathers CI failures and review findings, then sends both in one `crew tell --rework`
 so one fix push covers them. Every finding is **BLOCKING** (the change does not do what it
 claims, can lose data, or can get stuck) or **FOLLOW-UP** (wording, edge cases, polish).
 Only BLOCKING findings cause CHANGES NEEDED and another round; queue FOLLOW-UP items with
@@ -663,7 +664,14 @@ After saving a launched reviewer, `crew review` best-effort adds the current act
 (initially `🤖 Review`) to its implementation PR and removes previous verdict labels
 (initially `🤖 Approved` / `🤖 Rework`). After saving `crew done`, an exact first-line
 `APPROVE` or `CHANGES NEEDED` clears activity and opposite verdict labels and adds the
-matching current verdict label. Both hooks also remove assigned historical names, including
+matching current verdict label. A fresh APPROVE also best-effort submits an idempotent native
+GitHub APPROVE review bound to the reviewed SHA, carrying the report. Shared delivery accepts
+these authorized native reviews as durable approval evidence. Its `delivery-review-v1` comments
+are App-authored: Crew never impersonates that App. GitHub rejects self-approval and may deny
+review access; Crew warns without undoing the local verdict or advisory label. In that case,
+durable approval still depends on delivery's Approved-webhook capture or a distinct authorized
+review credential; Crew cannot guarantee an App record using the PR author's credential.
+Both hooks also remove assigned historical names, including
 `🤖 Under review` and `🤖 Changes needed`, preserving unrelated labels. Malformed or missing
 reports cause no label change. Before changing labels, each hook reads the PR state once
 with a two-second timeout and no retries; a failed or invalid read warns and skips all writes.
@@ -706,9 +714,14 @@ CHANGES NEEDED verdict. GitHub's checks show CI and its required check blocks me
 There is no fourth stage or approval-waiting-for-CI chip. Status JSON exposes the saved
 verdict; plain status says `needs another review` when recorded, without new GitHub reads.
 
-After a successful `crew tell` or `crew relaunch` of a ship task, existing managed
-assignments (including an active Review) are best-effort replaced by the current Build-role
-name on an open PR. Recorded verdicts are marked as needing another review. No PR, no
+A successful informational `crew tell` checks saved approval against the current PR head
+without revoking it or changing stage assignments when coverage remains valid. An uncovered
+new head needs another review and selects Build; unreadable head evidence warns without
+inventing a verdict. Tell still reopens the worker and requests an updated report.
+After a successful `crew tell --rework`, a tell following CHANGES NEEDED, or `crew relaunch`
+of a ship task, existing managed assignments (including an active Review) are best-effort
+replaced by the current Build-role name on an open PR. Recorded verdicts are explicitly
+invalidated and marked as needing another review. No PR, no
 managed assignment, or a merged/closed PR causes no label writes. Every label-setting hook
 removes the other managed roles and historical aliases, even when added by hand; if a
 removal fails, it does not knowingly add a conflicting label. Unrelated labels stay.
