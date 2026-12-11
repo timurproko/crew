@@ -1276,6 +1276,31 @@ gapTests['project-kind-stale-origin-head'] = () => {
   }
 };
 
+gapTests['project-kind-signal-timeout'] = () => {
+  for (const phase of ['tree', 'blob']) for (const failure of ['once', 'always', 'denied', 'overflow']) {
+    const f = projectKindFixture(`signal-timeout-${phase}-${failure}`);
+    commit(f.repo, { 'AGENTS.md': '# Agent instructions\nThis file is `templates/AGENTS.md` of `example/workflow`.\n' }, 'Delivery signal');
+    const preload = path.join(f.dir, 'signal-timeout.cjs'), log = path.join(f.dir, 'attempts.jsonl');
+    fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),orig=cp.spawnSync;let attempts=0;
+cp.spawnSync=(p,a,o)=>{if(p==='git'&&a.includes(${JSON.stringify(phase === 'tree' ? 'ls-tree' : 'show')})){
+fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({timeout:o.timeout})+'\\n');
+if(${JSON.stringify(failure)}!=='once'||++attempts===1){const code=${JSON.stringify(failure === 'overflow' ? 'ENOBUFS' : 'ETIMEDOUT')};return {status:${failure === 'denied' ? '128' : 'null'},stdout:'',stderr:'injected signal read failure',error:${failure === 'denied' ? 'null' : "Object.assign(Error(code),{code})"}};}}
+return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+    const registry = path.join(f.home, 'crew.json'), before = fs.readFileSync(registry, 'utf8');
+    const r = f.call(['project', 'list', '--json'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    const attempts = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(r.code, failure === 'once' ? 0 : 2, `${phase}/${failure}: ${r.out}`);
+    if (failure === 'once') assert.equal(JSON.parse(r.out).projects[0].kind, 'workflow', 'A transient signal timeout must not hide a valid workflow');
+    else {
+      assert.equal(JSON.parse(r.out).error.code, 'kind-unavailable', 'Unknown signal evidence must never become Plain');
+      if (failure === 'always') assert.match(r.out, /timed out after one retry/);
+    }
+    assert.equal(attempts.length, ['once', 'always'].includes(failure) ? 2 : 1, 'Only timeout gets exactly one retry');
+    assert.ok(attempts.every(a => a.timeout === 2000), 'Each signal attempt retains its two-second bound');
+    assert.equal(fs.readFileSync(registry, 'utf8'), before, 'Inspection does not change registration');
+  }
+};
+
 gapTests['project-kind-ordering'] = async () => {
   for (const phase of ['before', 'allocation']) {
     const f = projectKindFixture(`ordering-${phase}`), gate = projectBarrier(f, 'before', 'kind-reserve');

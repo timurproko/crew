@@ -1164,14 +1164,21 @@ function allocationSnapshot(folder, tools = projectTools()) {
   return { head, checkoutStale: local === head ? false : ancestor.code === 0 ? true : ancestor.code === 1 ? false : null };
 }
 function snapshotFollowsWorkflow(folder, head) {
-  const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 2000, maxBuffer: 131072 });
+  const git = (...args) => {
+    const read = () => run('git', ['-C', folder, ...args], { timeout: 2000, maxBuffer: 131072 });
+    const first = read();
+    // Windows startup/AV contention can exhaust a tiny read's entire deadline.
+    // Retry only that transient timeout, never a Git refusal or oversized result.
+    return first.error?.code === 'ETIMEDOUT' ? read() : first;
+  };
+  const timeoutReason = result => result.error?.code === 'ETIMEDOUT' ? ' Git read timed out after one retry.' : '';
   const listed = git('ls-tree', '-r', '--name-only', head, '--', 'AGENTS.md', 'skills/change-delivery/SKILL.md', '.github/workflows');
-  if (listed.code !== 0) throw Error('The allocation source tree could not be read.');
+  if (listed.code !== 0) throw Error(`The allocation source tree could not be read.${timeoutReason(listed)}`);
   const files = new Set(listed.stdout.trim().split(/\r?\n/));
   const text = file => {
     if (!files.has(file)) return '';
     const read = git('show', `${head}:${file}`);
-    if (read.code !== 0) throw Error('The allocation source delivery signals could not be read.');
+    if (read.code !== 0) throw Error(`The allocation source delivery signals could not be read.${timeoutReason(read)}`);
     return read.stdout;
   };
   if (text('AGENTS.md').includes(WORKFLOW_HEADER)) return true;
