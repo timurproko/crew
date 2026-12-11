@@ -97,13 +97,33 @@ function writeJson(file, value, { retrySharing = true, exclusive = false } = {})
     }
   } finally { if (created) fs.rmSync(tmp, { force: true }); }
 }
-// Foreground maintenance has one shared deadline, including Git/Core/tool calls.
-// A timeout leaves the durable return receipt for a later command.
+// Foreground maintenance has one admission deadline. Once a folder is admitted,
+// finish its bounded inspections and cleanup rather than restarting them forever.
+// A failed probe leaves the durable return receipt for a later command.
 let copySweepDeadline = null;
 // The budget decides whether a return starts, never kills one half way through.
 function unbounded(action) {
   const saved = copySweepDeadline; copySweepDeadline = null;
   try { return action(); } finally { copySweepDeadline = saved; }
+}
+// spawnSync kills its immediate child on timeout, not Git's shim/helper tree.
+// POSIX keeps the invocation in one process group. Windows retains parent PIDs
+// after exit; revalidate each surviving direct child's OS creation identity before
+// taskkill removes that child's tree. Never search by cwd/name or steal old locks.
+function killGitChildren(pid, started, ended) {
+  if (!pid) return;
+  if (!WINDOWS) { try { process.kill(-pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } return; }
+  const script = `$ErrorActionPreference='Stop'; $since=[DateTimeOffset]::FromUnixTimeMilliseconds(${started}).LocalDateTime; $until=[DateTimeOffset]::FromUnixTimeMilliseconds(${ended}).LocalDateTime;
+$children=@(Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${pid}' | Where-Object { $_.CreationDate -ge $since -and $_.CreationDate -le $until });
+foreach($child in $children) {
+  $live=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$child.ProcessId);
+  if($live -and $live.ParentProcessId -eq ${pid} -and $live.CreationDate -eq $child.CreationDate) {
+    & taskkill.exe /PID $child.ProcessId /T /F 2>$null | Out-Null;
+    if($LASTEXITCODE -ne 0 -and (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue)) { throw 'Git child termination failed' }
+  }
+}`;
+  const killed = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  if (killed.status !== 0) console.error('crew: timed-out Git child cleanup could not be confirmed; inspect running Git processes before recovering any lock');
 }
 function run(command, args, options = {}) {
   if (copySweepDeadline !== null) {
@@ -111,10 +131,15 @@ function run(command, args, options = {}) {
     if (left <= 0) refuse('copy-return sweep reached its time budget; remaining copies wait', 6);
     options = { ...options, timeout: Math.max(1, Math.min(options.timeout ?? left, left)) };
   }
+  // Also cover Git launched by delivery/treehouse and callers with a custom env.
+  // Mandatory writes still lock normally; optional read-side index refreshes do not.
+  options = { ...options, env: { ...(options.env ?? process.env), GIT_OPTIONAL_LOCKS: '0' } };
   const { stdoutFile, ...rest } = options;
   const fd = stdoutFile ? fs.openSync(stdoutFile, 'wx') : null;
   try {
-    const r = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...rest, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) });
+    const git = command === 'git', started = Date.now();
+    const r = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...(git ? { detached: !WINDOWS, killSignal: 'SIGKILL' } : {}), ...rest, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) });
+    if (git && ['ETIMEDOUT', 'ENOBUFS'].includes(r.error?.code)) killGitChildren(r.pid, started, Date.now());
     return { code: r.status, stdout: fd === null ? r.stdout ?? '' : fs.readFileSync(stdoutFile, 'utf8'), stderr: r.stderr ?? '', error: r.error ?? null };
   } finally { if (fd !== null) fs.closeSync(fd); }
 }
@@ -1139,14 +1164,21 @@ function allocationSnapshot(folder, tools = projectTools()) {
   return { head, checkoutStale: local === head ? false : ancestor.code === 0 ? true : ancestor.code === 1 ? false : null };
 }
 function snapshotFollowsWorkflow(folder, head) {
-  const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 2000, maxBuffer: 131072 });
+  const git = (...args) => {
+    const read = () => run('git', ['-C', folder, ...args], { timeout: 2000, maxBuffer: 131072 });
+    const first = read();
+    // Windows startup/AV contention can exhaust a tiny read's entire deadline.
+    // Retry only that transient timeout, never a Git refusal or oversized result.
+    return first.error?.code === 'ETIMEDOUT' ? read() : first;
+  };
+  const timeoutReason = result => result.error?.code === 'ETIMEDOUT' ? ' Git read timed out after one retry.' : '';
   const listed = git('ls-tree', '-r', '--name-only', head, '--', 'AGENTS.md', 'skills/change-delivery/SKILL.md', '.github/workflows');
-  if (listed.code !== 0) throw Error('The allocation source tree could not be read.');
+  if (listed.code !== 0) throw Error(`The allocation source tree could not be read.${timeoutReason(listed)}`);
   const files = new Set(listed.stdout.trim().split(/\r?\n/));
   const text = file => {
     if (!files.has(file)) return '';
     const read = git('show', `${head}:${file}`);
-    if (read.code !== 0) throw Error('The allocation source delivery signals could not be read.');
+    if (read.code !== 0) throw Error(`The allocation source delivery signals could not be read.${timeoutReason(read)}`);
     return read.stdout;
   };
   if (text('AGENTS.md').includes(WORKFLOW_HEADER)) return true;
@@ -3010,7 +3042,7 @@ function buildOutputProof(h, task, proof = null) {
   if (fs.existsSync(path.join(task.worktree, '.artifacts', 'KEEP'))) return null;
   const history = historyOf(task.worktree);
   if (!history.head || history.operations.length) return null;
-  const published = run('git', ['-C', task.worktree, 'for-each-ref', '--count=1', '--contains', history.head, '--format=%(refname)', 'refs/remotes/origin']);
+  const published = run('git', ['-C', task.worktree, 'for-each-ref', '--count=1', '--contains', history.head, '--format=%(refname)', 'refs/remotes/origin'], { timeout: 10000 });
   if (!(published.code === 0 && published.stdout.trim())) {
     proof ??= closedPrScratch(h, task);
     if (!(proof?.state === 'MERGED' && !proof.why)) return null;
@@ -3038,7 +3070,11 @@ function indexLockReason(folder) {
 function gitStatus(folder, ...more) {
   // Status otherwise refreshes the index opportunistically. A sweep timeout can
   // kill that refresh before Git removes index.lock, poisoning the shared pool.
-  const r = run('git', ['-C', folder, 'status', '--porcelain', '-z', ...more], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  // Traditional status --ignored descends into untracked trees just to find
+  // ignored entries. List collapsed ignored roots separately, without refreshing
+  // the index or flooding status's output buffer with generated files.
+  const ignored = more.includes('--ignored');
+  const r = run('git', ['-C', folder, 'status', '--porcelain', '-z', ...more.filter(arg => arg !== '--ignored')], { timeout: 30000 });
   if (r.code !== 0) return null;
   const fields = r.stdout.split('\0'), entries = [];
   for (let i = 0; i < fields.length; i++) {
@@ -3046,6 +3082,22 @@ function gitStatus(folder, ...more) {
     const code = fields[i].slice(0, 2);
     entries.push({ code, file: fields[i].slice(3) });
     if (/[RC]/.test(code)) i++;
+  }
+  if (ignored) {
+    // A clean dry-run collapses wholly disposable directories, but still lists
+    // ignored files inside mixed source/output directories (ls-files --directory
+    // silently omits those). It uses the same eligibility as actual cleanup.
+    const roots = run('git', ['-C', folder, '-c', 'core.quotePath=false', 'clean', '-n', '-ff', '-d', '-X'], { timeout: 30000, env: { ...process.env, LC_ALL: 'C', LANG: 'C' } });
+    if (roots.code !== 0) return null;
+    for (const line of roots.stdout.split(/\r?\n/).filter(Boolean)) {
+      if (!line.startsWith('Would remove ')) return null;
+      const quoted = line.slice('Would remove '.length);
+      // Git C-quotes controls, quotes and backslashes even with quotePath=false.
+      const escapes = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' };
+      const file = quoted.startsWith('"') ? quoted.slice(1, -1).replace(/\\([0-7]{1,3}|.)/g,
+        (_, escape) => /^[0-7]/.test(escape) ? String.fromCharCode(parseInt(escape, 8)) : escapes[escape] ?? escape) : quoted;
+      entries.push({ code: '!!', file });
+    }
   }
   return entries;
 }
@@ -3060,7 +3112,9 @@ export function snapshotCopy(folder, { budgetMs = 30000, scratch = false } = {})
   // An existing copy without its Git marker is uninspectable, not empty. A copy already
   // gone is handled separately by finish/return and has no contents left to compare.
   const git = (...a) => (fs.existsSync(path.join(folder, '.git')) ? gitStatus(folder, ...a) : fs.existsSync(folder) ? null : []);
-  const changed = git(scratch?.buildOutput ? '--untracked-files=normal' : '--untracked-files=all'), roots = git('--ignored');
+  const changed = git(scratch?.buildOutput ? '--untracked-files=normal' : '--untracked-files=all');
+  // Closed-PR scratch is already disposable: only source/history can block it.
+  const roots = scratch && !scratch.buildOutput ? [] : git('--ignored');
   if (!changed || !roots) return null;
   // Filenames are arbitrary keys, including __proto__, constructor and toString.
   const files = Object.create(null), ignored = Object.create(null);
@@ -3107,18 +3161,21 @@ const OPERATIONS = { 'rebase-merge': 'a rebase in progress', 'rebase-apply': 'a 
   REVERT_HEAD: 'a revert in progress', BISECT_LOG: 'a bisect in progress', locked: 'a lock (git worktree lock)' };
 function historyOf(folder) {
   if (!fs.existsSync(path.join(folder, '.git'))) return { head: null, branch: null, reflog: 0, operations: [] };
-  const git = (...a) => run('git', ['-C', folder, ...a]);
-  const reflog = git('reflog', 'show', '--format=%H', 'HEAD'), dir = git('rev-parse', '--absolute-git-dir').stdout.trim();
-  return { head: git('rev-parse', '-q', '--verify', 'HEAD').stdout.trim() || null, branch: git('symbolic-ref', '--short', '-q', 'HEAD').stdout.trim() || null,
+  const git = (...a) => run('git', ['-C', folder, ...a], { timeout: 10000 });
+  const reflog = git('reflog', 'show', '--format=%H', 'HEAD'), metadata = git('rev-parse', '--absolute-git-dir');
+  const head = git('rev-parse', '-q', '--verify', 'HEAD'), branch = git('symbolic-ref', '--short', '-q', 'HEAD'), dir = metadata.stdout.trim();
+  return { head: head.stdout.trim() || null, branch: branch.stdout.trim() || null,
     reflog: reflog.code === 0 ? reflog.stdout.split(/\r?\n/).filter(Boolean).length : 0,
-    operations: dir ? Object.keys(OPERATIONS).filter(name => fs.existsSync(path.join(dir, name))) : [] };
+    operations: dir ? Object.keys(OPERATIONS).filter(name => fs.existsSync(path.join(dir, name))) : [],
+    ...(reflog.code !== 0 || metadata.code !== 0 || head.code !== 0 || ![0, 1].includes(branch.code) ? { incomplete: 'Git history could not be inspected' } : {}) };
 }
 // Commits the copy's HEAD reached since finish that no branch or tag holds: they would be
 // lost with the copy (a scout's copy is detached, and its reflog goes with it).
 function commitsOnlyInCopy(folder, before) {
-  const git = (...a) => run('git', ['-C', folder, ...a]);
+  const git = (...a) => run('git', ['-C', folder, ...a], { timeout: 10000 });
   const log = git('reflog', 'show', '--format=%H', 'HEAD'), entries = log.code === 0 ? log.stdout.split(/\r?\n/).filter(Boolean) : [];
-  const now = git('rev-parse', '-q', '--verify', 'HEAD').stdout.trim();
+  const head = git('rev-parse', '-q', '--verify', 'HEAD'), now = head.stdout.trim();
+  if (log.code !== 0 || head.code !== 0) return ['unreadable Git history'];
   const reached = new Set(entries.slice(0, Math.max(0, entries.length - (before.reflog ?? 0))));
   if (now && now !== before.head) reached.add(now);
   return [...reached].filter(sha => !git('for-each-ref', '--count=1', '--contains', sha, '--format=%(refname)', 'refs/heads', 'refs/tags').stdout.trim());
@@ -3215,15 +3272,15 @@ function returnWaitingCopies(h, { skip = null } = {}) {
       if (Date.now() >= copySweepDeadline) { console.log('copy-return sweep reached its time budget; remaining copies wait'); break; }
       cache.after = task.id;
       const key = comparablePath(task.worktree);
-      try {
+      try { unbounded(() => {
         const lock = indexLockReason(task.worktree);
-        if (lock) { console.log(`the working copy of ${task.id} waits: ${lock}`); continue; }
+        if (lock) { console.log(`the working copy of ${task.id} waits: ${lock}`); return; }
         // Published build roots are disposable, so fingerprint their protected
         // source/history state without walking a huge dependency/output tree.
         const outputProof = buildOutputProof(h, task);
         const snapshot = snapshotCopy(task.worktree, { scratch: outputProof ?? false });
-        if (!snapshot || snapshot.incomplete) { console.log(`the working copy of ${task.id} waits: its state could not be inspected within the sweep budget`); continue; }
-        const refs = run('git', ['-C', task.worktree, 'for-each-ref', '--format=%(refname):%(objectname)']);
+        if (!snapshot || snapshot.incomplete) { console.log(`the working copy of ${task.id} waits: its state could not be inspected within the snapshot budget`); return; }
+        const refs = run('git', ['-C', task.worktree, 'for-each-ref', '--format=%(refname):%(objectname)'], { timeout: 10000 });
         const terminals = inventory.value.terminals.filter(t => t.cwd && (comparablePath(t.cwd) === key || comparablePath(t.cwd).startsWith(`${key}/`)));
         const pending = task.copyToReturn.stopPending ? ownedTerminals(task).map(t => probe(t.address)) : null;
         const fingerprint = createHash('sha256').update(JSON.stringify([snapshot, refs.stdout, terminals, pending, groups.get(key).map(t => [t.id, t.copyToReturn, t.prFacts])])).digest('hex');
@@ -3231,11 +3288,11 @@ function returnWaitingCopies(h, { skip = null } = {}) {
         if (previous?.fingerprint === fingerprint) {
           if (previous.state === 'held') held++;
           else if (previous.line) console.log(previous.line);
-          continue;
+          return;
         }
-        // Once admitted, finish this copy's safety checks as well as its cleanup.
-        // Restarting those checks at every deadline can strand a clean pool slot forever.
-        const back = unbounded(() => returnWaiting(h, task));
+        // Admission covers fingerprinting too: a large but inspectable copy must
+        // not lose every turn before it even reaches the return safety checks.
+        const back = returnWaiting(h, task);
         if (['returned', 'gone'].includes(back.state)) {
           delete cache.folders[key];
           for (const old of groups.get(key).filter(t => t.id !== task.id)) taskTransaction(h, old.id, current => {
@@ -3245,11 +3302,11 @@ function returnWaitingCopies(h, { skip = null } = {}) {
         } else if (!['silent', 'failed'].includes(back.state)) cache.folders[key] = { fingerprint, state: back.state, line: back.line };
         if (back.state === 'held') held++;
         else console.log(back.line);
-      } catch (error) {
+      }); } catch (error) {
         if (!(error instanceof Refusal)) throw error;
         console.log(`the working copy of ${task.id} was not returned yet: ${error.message}`);
       }
-      if (Date.now() >= copySweepDeadline) break;
+      if (Date.now() >= copySweepDeadline) { console.log('copy-return sweep reached its time budget; remaining copies wait'); break; }
     }
   } finally {
     copySweepDeadline = null;
@@ -3443,7 +3500,7 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   const scratch = !force && !reuser ? scratchProof ?? closedPrScratch(h, task) : null;
   const left = reuser ? { files: {}, ignored: {}, ignoredVersion: 1, keep: null, head: null, operations: [], reflog: 0 }
     : snapshotCopy(task.worktree, { scratch: scratch && !scratch.why ? scratch : false });
-  if (scratchProof && left?.head !== scratchProof.head) refuse(`Task ${id}'s head changed before finish; nothing was removed.`, 6);
+  if (scratchProof && left && left.head !== scratchProof.head) refuse(`Task ${id}'s head changed before finish; nothing was removed.`, 6);
   const work = force ? { dirty: [], keep: false } : workInCopy(task, left);
   if (work.dirty === null) refuse(`Could not check ${task.worktree} for uncommitted work; nothing was removed. Pass --force to discard it unseen.`, 6);
   if (work.dirty.length) refuse(`Task ${id} has uncommitted work in ${task.worktree} (${listFiles(work.dirty)}). Nothing was removed. Commit it there, or pass --force to discard it.`, 6);

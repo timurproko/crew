@@ -77,8 +77,11 @@ registry order, and all workers exit before the command completes. There is no p
 cache: every spawn still reads the live published default and current tool availability.
 
 Each snapshot resolution has a ten-second Git-operation budget, with subprocesses at most
-five seconds; signal reads are bounded to two seconds and 128 KiB each, with at most 100 caller
-files. A remote head lookup may fetch missing objects with no tags or FETCH_HEAD writes; it
+five seconds; signal reads are bounded to two seconds and 128 KiB per attempt, with at most
+100 caller files. A signal tree/blob read retries once only on timeout, to tolerate transient
+process-startup contention; persistent timeouts, Git refusals and oversized results still
+refuse rather than infer Plain. Persistent timeouts are identified in the refusal message.
+A remote head lookup may fetch missing objects with no tags or FETCH_HEAD writes; it
 never updates checkout files, HEAD, index or tracking refs. These are Git reads/object retrieval,
 not Core queries, ownership operations or worker allocation. If a published automatic selection
 cannot be resolved, listing and spawn refuse `kind-unavailable` rather than inventing Plain.

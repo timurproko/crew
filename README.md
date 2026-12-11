@@ -129,14 +129,22 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   historical task sharing a pool slot. Copy inspection/return leaves the placement gate
   free; only terminal transitions and short task writes acquire it. A saved fingerprint
   prevents unchanged folders being retried; changed files, history, refs or holders
-  make them eligible again. The sweep rotates its starting folder and shares a ten-second
-  budget across fingerprint inspections. Once a return is admitted, its safety checks and
-  cleanup finish even past that deadline, so slow checks cannot repeatedly strand a clean slot;
-  the next folder waits for another call. `CREW_RETURN_SWEEP_MS` can lower
-  that budget (milliseconds, capped at 10000). An interrupted return retains its receipt.
-  Status inspections disable optional Git index writes, so a timed-out inspection cannot
-  leave an index-refresh lock behind. An existing `index.lock` is reported with its path
-  and blocks return, even under force; Crew never deletes it based on age. Verify that
+  make them eligible again. The sweep rotates its starting folder and uses a ten-second
+  admission budget. Once a folder is admitted, its fingerprint, safety checks and cleanup
+  finish even past that deadline, so slow fingerprinting cannot repeatedly strand a clean slot;
+  the next folder waits for another call. Source and ignored-inventory Git probes allow up to
+  30 seconds each; history probes allow ten seconds and failed history reads keep the copy.
+  `CREW_RETURN_SWEEP_MS` can lower the admission budget (milliseconds, capped at 10000).
+  An interrupted return retains its receipt. Git and companion subprocesses inherit
+  `GIT_OPTIONAL_LOCKS=0`, including delivery/treehouse's
+  own Git probes, so read-only inspections cannot leave optional index-refresh locks behind.
+  Dirtiness checks never use recursive `git status --ignored`: ignored roots come from an
+  ignored-only clean dry-run, which preserves mixed source/output directories. Verified
+  closed-PR source snapshots skip ignored inventory entirely until cleanup. Timed-out Git
+  invocations also terminate surviving helper descendants: a process group on POSIX, or
+  parent/creation-identity-checked child trees on Windows. Cleanup failures warn rather than
+  claim success. An existing `index.lock` is reported with its path and blocks return,
+  even under force; Crew never deletes it based on age. Verify that
   no Git process owns the lock before recovering it. Such a lock can also make delivery
   refuse an otherwise clean, available pool slot.
   Waiting copies containing only ignored/untracked `node_modules/`, `dist/`, `.artifacts/`
