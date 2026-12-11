@@ -3697,6 +3697,25 @@ if(count===2)offset+=20000;
   }
 };
 
+gapTests['waiting-sweep-inspection-progress'] = () => {
+  const f = gapFixture('sweep-inspection'), tasks = ['first', 'second'].map(id => f.spawn(id, ['--agent', 'pi']));
+  const w = readWorld();
+  for (const t of tasks) w.terminals[`holder-${t.id}`] = { address: `holder-${t.id}`, state: 'live', cwd: t.worktree };
+  fs.writeFileSync(world, JSON.stringify(w));
+  for (const t of tasks) assert.equal(f.call(['finish', t.id]).code, 0);
+  const free = readWorld(); for (const t of tasks) delete free.terminals[`holder-${t.id}`];
+  fs.writeFileSync(world, JSON.stringify(free));
+  const preload = path.join(f.dir, 'slow-fingerprint.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync,now=Date.now;let offset=0,delayed=false;
+Date.now=()=>now()+offset;
+cp.spawnSync=(p,a,o)=>{const r=orig(p,a,o);if(!delayed&&p==='git'&&a.includes('--untracked-files=all')){delayed=true;offset+=20000;}return r};require('node:module').syncBuiltinESMExports();`);
+  for (let remaining = tasks.length - 1; remaining >= 0; remaining--) {
+    const r = f.call(['start'], { CREW_RETURN_SWEEP_MS: '10000', NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(tasks.filter(t => f.task(t.id).copyToReturn).length, remaining, `An admitted fingerprint must not restart forever at the shared deadline: ${r.out}`);
+  }
+};
+
 gapTests['waiting-sweep-index-lock'] = () => {
   const f = gapFixture('sweep-index-lock'), t = f.spawn('waiting', ['--agent', 'pi']);
   f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
@@ -3719,6 +3738,111 @@ injected=true;return orig(process.execPath,['-e',${JSON.stringify(`const fs=requ
   assert.ok(f.task(t.id).copyToReturn);
   fs.rmSync(lock); r = f.call(['start']); assert.equal(r.code, 0, r.out);
   assert.ok(!f.task(t.id).copyToReturn, r.out); assert.ok(!fs.existsSync(t.worktree));
+};
+
+gapTests['git-timeout-process-tree'] = () => {
+  const f = gapFixture('git-timeout-tree'), t = f.spawn('waiting', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const child = path.join(f.dir, 'child.cjs'), leaf = path.join(f.dir, 'leaf.cjs');
+  const childPid = path.join(f.dir, 'child.pid'), leafPid = path.join(f.dir, 'leaf.pid');
+  fs.writeFileSync(leaf, `require('node:fs').writeFileSync(${JSON.stringify(leafPid)},String(process.pid));setInterval(()=>{},1000);`);
+  fs.writeFileSync(child, `require('node:fs').writeFileSync(${JSON.stringify(childPid)},String(process.pid));require('node:child_process').spawn(process.execPath,[${JSON.stringify(leaf)}],{stdio:'ignore'});setInterval(()=>{},1000);`);
+  const preload = path.join(f.dir, 'timeout-tree.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;let injected=false;
+cp.spawnSync=(p,a,o)=>{if(!injected&&p==='git'&&a.includes('status')){injected=true;return orig(process.execPath,['-e',${JSON.stringify(`require('node:child_process').spawn(process.execPath,[${JSON.stringify(child)}],{stdio:'ignore',detached:${WINDOWS}});setInterval(()=>{},1000);`)}],{...o,timeout:2000});}return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  const pids = () => [childPid, leafPid].filter(file => fs.existsSync(file)).map(file => Number(fs.readFileSync(file, 'utf8')));
+  const alive = pid => { try { process.kill(pid, 0); } catch { return false; }
+    if (!WINDOWS && fs.existsSync(`/proc/${pid}/stat`) && /\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'))) return false;
+    return true;
+  };
+  try {
+    const r = f.call(['start'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    assert.equal(r.code, 0, r.out); assert.equal(pids().length, 2, 'The actual child and grandchild both started');
+    const deadline = Date.now() + 2000; while (pids().some(alive) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    assert.deepEqual(pids().filter(alive), [], `Timeout left Git descendants alive: ${r.out}`);
+    assert.ok(f.task(t.id).copyToReturn, 'Timed-out reads retain the copy');
+  } finally {
+    // Even a failing regression must leave no disposable helper behind.
+    for (const pid of pids().filter(alive)) {
+      if (WINDOWS) spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      else try { process.kill(pid, 'SIGKILL'); } catch { /* Already ended. */ }
+    }
+  }
+};
+
+gapTests['read-only-git-environment'] = () => {
+  const f = gapFixture('git-environment'), t = f.spawn('waiting', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const preload = path.join(f.dir, 'optional-locks.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;
+cp.spawnSync=(p,a,o)=>{if(p==='git'&&o.env?.GIT_OPTIONAL_LOCKS!=='0')throw Error('Git inspection can refresh the index: '+a.join(' '));return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  const r = f.call(['start'], { GIT_OPTIONAL_LOCKS: '1', NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+  assert.equal(r.code, 0, r.out); assert.equal(f.task(t.id).copyToReturn, undefined, r.out);
+  // Delivery scans available slots too: its nested Git reads need the same policy.
+  const delivery = path.join(f.dir, 'delivery-env.mjs');
+  fs.writeFileSync(delivery, `if(process.env.GIT_OPTIONAL_LOCKS!=='0')throw Error('delivery inherited optional index locks');console.log('1.0.0');`);
+  const tools = f.call(['tools', '--json'], { GIT_OPTIONAL_LOCKS: '1', CREW_TOOL_DELIVERY: delivery });
+  assert.equal(tools.code, 0, tools.out);
+  assert.equal(JSON.parse(tools.stdout).tools.find(t => t.id === 'delivery').version, '1.0.0', tools.out);
+};
+
+gapTests['return-history-timeout'] = () => {
+  for (const phase of ['snapshot', 'comparison']) {
+    const f = gapFixture(`history-timeout-${phase}`), t = f.spawn('waiting', ['--agent', 'pi']);
+    f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+    const preload = path.join(f.dir, 'history-timeout.cjs');
+    fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;let logs=0;
+cp.spawnSync=(p,a,o)=>{if(p==='git'&&a.includes('reflog')&&++logs===${phase === 'snapshot' ? 1 : 2})return {status:null,stdout:'',stderr:'timed out',error:Object.assign(Error('timeout'),{code:'ETIMEDOUT'})};return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+    const r = f.call(['finish', t.id], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    assert.equal(r.code, 0, r.out); assert.match(r.out, /Git history|unreadab/);
+    assert.ok(f.task(t.id).copyToReturn); assert.ok(fs.existsSync(t.worktree), r.out);
+  }
+};
+
+gapTests['ignored-inventory'] = () => {
+  const f = gapFixture('ignored-inventory');
+  commit(f.repo, { '.gitignore': '*.bin\nscratch/\n.artifacts/\n' }, 'ignore generated files');
+  const t = f.spawn('mixed', ['--agent', 'pi']);
+  fs.mkdirSync(path.join(t.worktree, 'mixed'));
+  fs.writeFileSync(path.join(t.worktree, 'mixed', 'source.txt'), 'protected source');
+  const names = ['output.bin', 'кирилица.bin', ...(WINDOWS ? [] : ['line\nbreak.bin', 'quote".bin', 'slash\\.bin'])];
+  for (const name of names) fs.writeFileSync(path.join(t.worktree, 'mixed', name), 'ignored');
+  const before = snapshotCopy(t.worktree);
+  assert.equal(before.incomplete, null); assert.ok(Object.hasOwn(before.files, 'mixed/source.txt'));
+  for (const name of names) assert.equal(before.ignored[`mixed/${name}`]?.files, 1, `Ignored mixed-directory path must not be omitted or misquoted: ${name}`);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  fs.writeFileSync(path.join(t.worktree, 'mixed', names[0]), 'changed ignored work');
+  const r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /work written since finish/); assert.ok(fs.existsSync(t.worktree));
+};
+
+gapTests['large-ignored-return'] = () => {
+  const f = leftoversFixture('large-ignored');
+  const preload = path.join(f.dir, 'large-status.cjs'), log = path.join(f.dir, 'status.jsonl');
+  // Traditional --ignored walks into untracked directories to find ignored files.
+  // Model that expensive/oversized result without depending on machine speed.
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),fs=require('node:fs'),orig=cp.spawnSync;
+cp.spawnSync=(p,a,o)=>{if(p==='git'&&a.includes('status')){
+fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n');
+if(a.includes('--ignored'))return {status:null,stdout:'',stderr:'oversized ignored status',error:Object.assign(Error('output exceeded buffer'),{code:'ENOBUFS'})};
+}return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  const env = { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` };
+  for (const command of ['finish', 'land', 'sweep']) {
+    const t = f.spawn(command);
+    // A wholly ignored, but not explicitly ignored, directory is the important case.
+    fs.mkdirSync(path.join(t.worktree, 'generated'));
+    fs.writeFileSync(path.join(t.worktree, 'generated', 'output.bin'), 'build output');
+    const exclude = path.join(git('-C', t.worktree, 'rev-parse', '--git-common-dir').trim(), 'info', 'exclude');
+    fs.appendFileSync(exclude, '\n*.bin\n');
+    if (command === 'sweep') {
+      f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+    }
+    const r = f.call([command === 'sweep' ? 'start' : command, ...(command === 'sweep' ? [] : [t.id])], env);
+    assert.equal(r.code, 0, r.out); assert.equal(f.task(t.id).copyToReturn, undefined, r.out);
+    assert.ok(!fs.existsSync(t.worktree), r.out);
+  }
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(calls.length); assert.ok(calls.every(a => !a.includes('--ignored')), 'No traditional recursive ignored status');
 };
 
 gapTests['waiting-build-output'] = () => {
@@ -4062,7 +4186,7 @@ const r=spawnSync('git',['worktree','remove','--force',copy],{encoding:'utf8'});
 
 gapTests['closed-clean-race'] = () => {
   const f = leftoversFixture('clean-race'), t = f.spawn('late'), preload = path.join(f.dir, 'clean.cjs'), late = path.join(t.worktree, 'mine.txt');
-  fs.writeFileSync(preload, `const fs=require('node:fs'),cp=require('node:child_process'),orig=cp.spawnSync;cp.spawnSync=(p,a,o)=>{const r=orig(p,a,o);if(p==='git'&&a.includes('clean'))fs.writeFileSync(${JSON.stringify(late)},'mine');return r};require('node:module').syncBuiltinESMExports();`);
+  fs.writeFileSync(preload, `const fs=require('node:fs'),cp=require('node:child_process'),orig=cp.spawnSync;cp.spawnSync=(p,a,o)=>{const r=orig(p,a,o);if(p==='git'&&a.includes('clean')&&!a.includes('-n'))fs.writeFileSync(${JSON.stringify(late)},'mine');return r};require('node:module').syncBuiltinESMExports();`);
   const r = f.call(['finish', t.id], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
   assert.equal(r.code, 0, r.out); assert.match(r.out, /kept for now.*protected work changed.*discarded ignored scratch/);
   assert.equal(fs.readFileSync(late, 'utf8'), 'mine'); assert.ok(f.task(t.id).copyToReturn);
@@ -4076,10 +4200,12 @@ gapTests['closed-clean-reflog'] = () => {
     assert.ok(f.task(t.id).copyToReturn); f.leave();
   }
   const original = f.task(t.id).copyToReturn?.left;
-  const inventoryAt = phase === 'pre-clean-inventory' ? 3 : 2;
+  // Scratch snapshots inspect source only. The first ignored-root inventory is
+  // returnCopy's pre-clean summary, after the accepted history baseline.
+  const inventoryAt = 1;
   fs.writeFileSync(preload, `const fs=require('node:fs'),cp=require('node:child_process'),orig=cp.spawnSync;let injected=false,ignored=0;
-cp.spawnSync=(p,a,o)=>{const r=orig(p,a,o);const status=p==='git'&&a.includes('status')&&a.includes('--ignored');if(status)ignored++;
-const at=${JSON.stringify(phase)}==='post-clean'?p==='git'&&a.includes('clean'):status&&ignored===${inventoryAt};
+cp.spawnSync=(p,a,o)=>{const r=orig(p,a,o);const status=p==='git'&&a.includes('clean')&&a.includes('-n');if(status)ignored++;
+const at=${JSON.stringify(phase)}==='post-clean'?p==='git'&&a.includes('clean')&&!a.includes('-n'):status&&ignored===${inventoryAt};
 if(!injected&&at&&r.status===0){injected=true;fs.writeFileSync(${JSON.stringify(`${orphan}.at`)},String(ignored));
 const git=(...args)=>{const out=orig('git',['-C',${JSON.stringify(t.worktree)},...args],{encoding:'utf8'});if(out.status!==0)throw Error(out.stderr);return out.stdout.trim()};
 git('checkout','-q','--detach');git('-c','user.name=t','-c','user.email=t@example.invalid','commit','--allow-empty','-q','-m','orphan during ignored cleanup');
