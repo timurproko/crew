@@ -130,8 +130,15 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   free; only terminal transitions and short task writes acquire it. A saved fingerprint
   prevents unchanged folders being retried; changed files, history, refs or holders
   make them eligible again. The sweep rotates its starting folder and shares a ten-second
-  budget across inspections, retries and subprocesses. `CREW_RETURN_SWEEP_MS` can lower
+  budget across fingerprint inspections. Once a return is admitted, its safety checks and
+  cleanup finish even past that deadline, so slow checks cannot repeatedly strand a clean slot;
+  the next folder waits for another call. `CREW_RETURN_SWEEP_MS` can lower
   that budget (milliseconds, capped at 10000). An interrupted return retains its receipt.
+  Status inspections disable optional Git index writes, so a timed-out inspection cannot
+  leave an index-refresh lock behind. An existing `index.lock` is reported with its path
+  and blocks return, even under force; Crew never deletes it based on age. Verify that
+  no Git process owns the lock before recovering it. Such a lock can also make delivery
+  refuse an otherwise clean, available pool slot.
   Waiting copies containing only ignored/untracked `node_modules/`, `dist/`, `.artifacts/`
   or `build/` can return without force when HEAD is published in origin refs or covered
   by a freshly verified merged PR. Source edits, private commits, Git operations/locks

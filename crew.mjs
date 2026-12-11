@@ -2852,6 +2852,8 @@ function describeHolders(holders, folder) {
 // legacy treehouse pool, or git. Never refuses: { ok, said, leftover } or { ok: false, why },
 // so finish can refuse with `why` and the later sweep can report it and go on.
 function returnCopy(task, project, { force = false, scratch = null, accepted = null } = {}) {
+  const lock = indexLockReason(task.worktree);
+  if (lock) return { ok: false, why: lock };
   const contents = fs.existsSync(task.worktree) ? gitStatus(task.worktree, '--ignored') : [];
   let discarded = [];
   if (scratch) {
@@ -3022,8 +3024,21 @@ function workInCopy(task, snapshot) {
 // `git status` of a folder as [{ code, file }], or null when git could not tell. Read with -z:
 // the text form quotes names with non-ASCII or special characters, and such a quoted name is
 // not a path that can be looked at. A rename or copy names its source in one more field.
+// Read the Git marker directly: even an exhausted sweep can name a blocking lock
+// without starting another Git child. A lock's age is never proof it is abandoned.
+function indexLockReason(folder) {
+  try {
+    const marker = path.join(folder, '.git');
+    const dir = fs.statSync(marker).isDirectory() ? marker
+      : path.resolve(folder, /^gitdir: (.+)\r?$/m.exec(fs.readFileSync(marker, 'utf8'))[1].trim());
+    const lock = path.join(dir, 'index.lock');
+    return fs.existsSync(lock) ? `Git index.lock exists at ${slash(lock)}; possibly left by interrupted Git. Verify no Git process owns it before recovering the lock; nothing was removed` : null;
+  } catch { return null; } // Missing/unreadable Git metadata still fails normal inspection.
+}
 function gitStatus(folder, ...more) {
-  const r = run('git', ['-C', folder, 'status', '--porcelain', '-z', ...more]);
+  // Status otherwise refreshes the index opportunistically. A sweep timeout can
+  // kill that refresh before Git removes index.lock, poisoning the shared pool.
+  const r = run('git', ['-C', folder, 'status', '--porcelain', '-z', ...more], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
   if (r.code !== 0) return null;
   const fields = r.stdout.split('\0'), entries = [];
   for (let i = 0; i < fields.length; i++) {
@@ -3201,6 +3216,8 @@ function returnWaitingCopies(h, { skip = null } = {}) {
       cache.after = task.id;
       const key = comparablePath(task.worktree);
       try {
+        const lock = indexLockReason(task.worktree);
+        if (lock) { console.log(`the working copy of ${task.id} waits: ${lock}`); continue; }
         // Published build roots are disposable, so fingerprint their protected
         // source/history state without walking a huge dependency/output tree.
         const outputProof = buildOutputProof(h, task);
@@ -3216,7 +3233,9 @@ function returnWaitingCopies(h, { skip = null } = {}) {
           else if (previous.line) console.log(previous.line);
           continue;
         }
-        const back = returnWaiting(h, task);
+        // Once admitted, finish this copy's safety checks as well as its cleanup.
+        // Restarting those checks at every deadline can strand a clean pool slot forever.
+        const back = unbounded(() => returnWaiting(h, task));
         if (['returned', 'gone'].includes(back.state)) {
           delete cache.folders[key];
           for (const old of groups.get(key).filter(t => t.id !== task.id)) taskTransaction(h, old.id, current => {
@@ -3286,6 +3305,8 @@ function tryReturnWaiting(h, task, { force = false } = {}) {
     voidReusedSlot(h, task.id, reuser);
     return { state: 'gone', line: `the working copy of ${task.id} was not touched: its pool slot was reused by ${reuser}; its return record is cleared` };
   }
+  const lock = indexLockReason(task.worktree);
+  if (lock) return { state: 'kept', line: `the working copy of ${task.id} waits: ${lock}` };
   const { copyToReturn, ...rest } = task, project = projectOf(h, task);
   // A new explicit force accepts what is here now, before the stop it may retry below:
   // work written during that cancellation is never covered by it.
@@ -3414,6 +3435,8 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   // stays until it is free, and everything else is finished. Core is asked before anything is
   // stopped, so a Core that cannot list its terminals still leaves everything as it was.
   const reuser = slotReuser(allTasks(h), task);
+  const lock = !reuser && indexLockReason(task.worktree);
+  if (lock) refuse(`Task ${id}: ${lock}`, 6);
   if (!reuser && fs.existsSync(task.worktree) && otherTerminalsIn(task.worktree, task.terminal) === null) refuse(`${CORE_SILENT} the terminals in ${task.worktree}; nothing was removed. Try again.`, 4);
   // Establish the accepted baseline first, and derive the protective refusal from it.
   // A separate earlier clean result must never authorize dirty work found by this snapshot.

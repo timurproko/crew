@@ -3671,6 +3671,56 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,100);}return orig(p,a,
   assert.equal(f.task(own.id).state, 'closed'); assert.ok(fs.existsSync(t.worktree));
 };
 
+gapTests['waiting-sweep-progress'] = () => {
+  const f = gapFixture('sweep-progress'), tasks = ['first', 'second'].map(id => f.spawn(id, ['--agent', 'pi']));
+  // Hold both copies while finish records durable return receipts.
+  const w = readWorld();
+  for (const t of tasks) w.terminals[`holder-${t.id}`] = { address: `holder-${t.id}`, state: 'live', cwd: t.worktree };
+  fs.writeFileSync(world, JSON.stringify(w));
+  for (const t of tasks) { const r = f.call(['finish', t.id]); assert.equal(r.code, 0, r.out); assert.ok(f.task(t.id).copyToReturn); }
+  const free = readWorld(); for (const t of tasks) delete free.terminals[`holder-${t.id}`];
+  fs.writeFileSync(world, JSON.stringify(free));
+  const preload = path.join(f.dir, 'slow-validation.cjs');
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync,now=Date.now;
+let offset=0;const visits=new Map();Date.now=()=>now()+offset;
+cp.spawnSync=(p,a,o)=>{
+if(p==='git'&&${JSON.stringify(tasks.map(t => t.worktree))}.includes(a[1])&&a.includes('--untracked-files=all')){
+const count=(visits.get(a[1])??0)+1;visits.set(a[1],count);
+// Fingerprinting completed. Final safety validation crosses the sweep deadline.
+if(count===2)offset+=20000;
+}return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  for (let remaining = tasks.length - 1; remaining >= 0; remaining--) {
+    const r = f.call(['start'], { CREW_RETURN_SWEEP_MS: '10000', NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(tasks.filter(t => f.task(t.id).copyToReturn).length, remaining, `A started return completes safely even past the sweep deadline: ${r.out}`);
+    assert.equal(tasks.filter(t => fs.existsSync(t.worktree)).length, remaining);
+  }
+};
+
+gapTests['waiting-sweep-index-lock'] = () => {
+  const f = gapFixture('sweep-index-lock'), t = f.spawn('waiting', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const lock = path.join(git('-C', t.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  const preload = path.join(f.dir, 'timeout-status.cjs'), started = path.join(f.dir, 'status-started');
+  // Model status's optional index refresh in a real child killed by spawnSync's timeout.
+  fs.writeFileSync(preload, `const cp=require('node:child_process'),orig=cp.spawnSync;let injected=false;
+cp.spawnSync=(p,a,o)=>{if(!injected&&p==='git'&&a[1]===${JSON.stringify(t.worktree)}&&a.includes('status')){
+injected=true;return orig(process.execPath,['-e',${JSON.stringify(`const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(started)},'started');if(process.env.GIT_OPTIONAL_LOCKS!=='0')fs.writeFileSync(${JSON.stringify(lock)},'interrupted refresh');setTimeout(()=>{},60000);`)}],{...o,timeout:1000});
+}return orig(p,a,o)};require('node:module').syncBuiltinESMExports();`);
+  let r = f.call(['start'], { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+  assert.equal(r.code, 0, r.out); assert.ok(fs.existsSync(started), 'The timed child actually started');
+  assert.ok(!fs.existsSync(lock), 'Timed-out inspection must never refresh/lock the index');
+  assert.ok(f.task(t.id).copyToReturn, 'Timeout retains the return receipt');
+  // An old, ownerless lock left by an earlier invocation is reported, never guessed safe to delete.
+  fs.writeFileSync(lock, 'old lock'); fs.utimesSync(lock, new Date('2020-01-01'), new Date('2020-01-01'));
+  r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /index\.lock/); assert.ok(r.out.includes(slash(lock)), r.out);
+  assert.ok(fs.existsSync(lock), 'Age alone must not authorize deleting a Git lock');
+  assert.ok(f.task(t.id).copyToReturn);
+  fs.rmSync(lock); r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.ok(!f.task(t.id).copyToReturn, r.out); assert.ok(!fs.existsSync(t.worktree));
+};
+
 gapTests['waiting-build-output'] = () => {
   const f = leftoversFixture('waiting-build');
   for (const mode of ['remote', 'merged', 'source', 'private']) {
