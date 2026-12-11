@@ -54,7 +54,8 @@ coordinator.
 
 ```
 crew init [folder]                       create a crew home (default ~/.crew)
-crew project add <name> <git folder> [--gate-skip <steps>|none] [--workflow delivery|plain]   register a project   (crew project list)
+crew project add <name> <git folder> [--gate-skip <steps>|none] [--workflow delivery|plain] [--github-account <login>]   register a project   (crew project list)
+crew project set <name> --github-account <login>   pin GitHub credentials without changing other settings
 crew project remove <name>               forget a project with no unfinished tasks
 crew start | crew end                    take or release the home for this session
 crew config worker-space [combined|per-project]   show/change new-task space grouping (default combined)
@@ -246,6 +247,29 @@ crew spawn inspect --project demo --agent pi --task-file C:/work/task.txt
 or mixed file/positional input refuse before admission. Relative paths use the caller's current
 directory. Internal line breaks are preserved in the task and brief; surrounding whitespace is
 trimmed as with positional input. No task text is interpreted as shell syntax by the native launcher.
+
+### GitHub account per project
+
+Pin a logged-in GitHub.com account independently of the machine's active `gh` account:
+
+```text
+crew project add demo D:/Git/demo --github-account writer
+crew project set demo --github-account writer
+```
+
+The setter changes only `githubAccount`, preserving the path and other project settings;
+it does not take home ownership or restart existing workers. Crew's next operations and
+new/replacement workers use the pin. Without a pin, Crew uses the logged-in account whose
+login matches `origin`'s repository owner when available, otherwise normal `gh` authentication.
+Re-registering with `project add` without the flag restores this default.
+
+This applies to Crew's PR reads/discovery, review labels/approvals, land and Git network
+operations. Workers resolve the same account locally and export `GH_TOKEN` and
+`GH_HOST=github.com`, including for HTTPS pushes using the `gh` credential helper.
+SSH pushes still use SSH keys. Crew never switches the active account or stores tokens
+in task records, Core commands or reports. Only the login is saved. An unavailable
+explicit pin refuses rather than falling back; run `gh auth login --hostname github.com`
+and sign in as the named login. GitHub Enterprise account pins are not supported.
 
 ## Worker spaces
 
@@ -762,8 +786,11 @@ There is no disk cache; the next hook reads the source again.
 All three definitions belong to the shared workflow; crew never creates or redefines them.
 It uses signed-in `gh`, repository-variable read access and sufficient label-write access.
 `DELIVERY_LABELS_ENABLED=false` opts out (case-insensitive, no whitespace trimming), before
-any manifest read or label write. Any failure prints one warning line without changing task
-state or exit status. A missing current definition skips that addition but still permits
+any manifest read or label write. Failed label writes print
+`review labels are not being written: <reason>` without changing task state or exit status.
+The same reason is reported once per project/home, with a token-free deduplication marker
+under `state/review-label-warnings/`, rather than repeated by every command. Successful label
+writes with a manifest fallback or native-approval problem instead print a review-label warning. A missing current definition skips that addition but still permits
 removals; crew never adds a historical name instead. Each write is attempted once; a start
 hook stops writing once the reviewer is no longer working. There are no label retries,
 network-spanning locks, pending label-state files or background sweeps. Prior-role and local abandonment evidence live on the task record.

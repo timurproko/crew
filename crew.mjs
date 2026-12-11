@@ -133,14 +133,19 @@ function run(command, args, options = {}) {
   }
   // Also cover Git launched by delivery/treehouse and callers with a custom env.
   // Mandatory writes still lock normally; optional read-side index refreshes do not.
+  if (command === 'git' && ['fetch', 'push', 'pull', 'ls-remote', 'clone'].includes(args[args[0] === '-C' ? 2 : 0])) {
+    const at = args.indexOf('-C'), folder = at >= 0 ? args[at + 1] : options.cwd ?? process.cwd();
+    const project = options.githubProject ?? githubProjectAt(folder);
+    if (project) options = { ...options, env: { ...(options.env ?? process.env), ...projectGithubEnvironment(project) } };
+  }
   options = { ...options, env: { ...(options.env ?? process.env), GIT_OPTIONAL_LOCKS: '0' } };
-  const { stdoutFile, ...rest } = options;
+  const { stdoutFile, githubProject, ...rest } = options;
   const fd = stdoutFile ? fs.openSync(stdoutFile, 'wx') : null;
   try {
     const git = command === 'git', started = Date.now();
     const r = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...(git ? { detached: !WINDOWS, killSignal: 'SIGKILL' } : {}), ...rest, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) });
     if (git && ['ETIMEDOUT', 'ENOBUFS'].includes(r.error?.code)) killGitChildren(r.pid, started, Date.now());
-    return { code: r.status, stdout: fd === null ? r.stdout ?? '' : fs.readFileSync(stdoutFile, 'utf8'), stderr: r.stderr ?? '', error: r.error ?? null };
+    return { code: r.status, stdout: fd === null ? (r.status === 0 ? r.stdout ?? '' : redactGithub(r.stdout ?? '')) : fs.readFileSync(stdoutFile, 'utf8'), stderr: redactGithub(r.stderr ?? ''), error: r.error ?? null };
   } finally { if (fd !== null) fs.closeSync(fd); }
 }
 
@@ -1010,6 +1015,7 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   why; do not finish it. Wait again once they have answered.
 - A worker that failed or went quiet: read \`crew status\`, look at its terminal with
   \`hc read <terminal> --lines 80\`, then either spawn a fresh worker or tell the person.
+- If Crew says \`review labels are not being written\`, pass that warning and its reason to the person once; do not silently treat missing labels as approval.
 - \`crew project list\` shows the projects you may use. Ask before adding one.
 - When you are done for the session, run \`crew end\`.
 
@@ -1088,7 +1094,19 @@ function cmdProject(args) {
     for (const [key, p] of Object.entries(h.config.projects)) console.log(`${key}\t${p.path}${p.workflow ? `\tworkflow ${p.workflow}` : ''}`);
     return;
   }
-  if (verb === 'add' || verb === 'remove') requireProjectName(name);
+  if (['add', 'remove', 'set'].includes(verb)) requireProjectName(name);
+  const accountAt = args.indexOf('--github-account'), githubAccount = accountAt < 0 ? null : args[accountAt + 1];
+  if (accountAt >= 0 && !/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(githubAccount ?? '')) refuse('--github-account takes a GitHub login.');
+  if (verb === 'set') {
+    if (accountAt !== 2 || args.length !== 4) refuse('Usage: crew project set <name> --github-account <login>');
+    withRegistry(h, () => {
+      const project = registeredProject(h, name) ?? refuse(`Unknown project: ${name}. See \`crew project list\`.`);
+      h.config.projects[name] = { ...project, githubAccount };
+      writeJson(path.join(h.dir, 'crew.json'), h.config);
+    });
+    console.log(`project ${name}: GitHub account ${githubAccount}`);
+    return;
+  }
   const replace = args.includes('--replace');
   if (verb === 'remove' && !source) {
     withRegistry(h, () => {
@@ -1122,7 +1140,7 @@ function cmdProject(args) {
       if (!replace) refuse(`Project ${name} already points at ${existing.path}. Pass --replace to point it at ${slash(folder)} instead.`);
       requireUnusedProject(h, name);
     }
-    h.config.projects[name] = { path: slash(folder), ...(gateSkip ? { gateSkip } : {}), ...(workflow ? { workflow } : {}) };
+    h.config.projects[name] = { path: slash(folder), ...(gateSkip ? { gateSkip } : {}), ...(workflow ? { workflow } : {}), ...(githubAccount ? { githubAccount } : {}) };
     writeJson(path.join(h.dir, 'crew.json'), h.config);
   });
   console.log(`project ${name}: ${slash(folder)}${gateSkip ? ` (gate skips: ${gateSkip.join(', ') || 'nothing'})` : ''}${workflow ? ` (workflow: ${workflow})` : ''}`);
@@ -1141,10 +1159,10 @@ function gateAvailable(folder, tools = projectTools()) {
 }
 // List and admission resolve the same source that a fresh allocation starts from.
 // Fetch objects only: never move a checkout, tracking ref, index or FETCH_HEAD.
-function allocationSnapshot(folder, tools = projectTools()) {
+function allocationSnapshot(folder, tools = projectTools(), project = { path: folder }) {
   const deadline = Date.now() + 10000;
   const git = (...args) => run('git', ['-C', folder, ...args], {
-    timeout: Math.max(1, Math.min(5000, deadline - Date.now())),
+    timeout: Math.max(1, Math.min(5000, deadline - Date.now())), githubProject: project,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, maxBuffer: 1024 * 1024,
   });
   const local = git('rev-parse', '--verify', 'HEAD').stdout.trim();
@@ -1194,7 +1212,7 @@ function projectDelivery(project, tools = projectTools()) {
   if (!kind) {
     if (!tools.delivery) kind = 'plain';
     else {
-      const snapshot = allocationSnapshot(project.path, tools);
+      const snapshot = allocationSnapshot(project.path, tools, project);
       if (snapshot.error) return { error: snapshot.error };
       checkoutStale = snapshot.checkoutStale;
       try { kind = snapshotFollowsWorkflow(project.path, snapshot.head) ? 'workflow' : 'plain'; }
@@ -1993,9 +2011,14 @@ function startTerminal(h, { id, worktree, label, pick, instruction, workerSpace,
   const agent = AGENTS[pick.harness];
   if (agent.trust === 'claude' && !trustClaudeFolder(worktree)) console.error('crew: could not record the working copy as trusted for Claude Code; it may stop at its trust question.');
   const { command, note } = workerLaunch(agent, instruction, pick);
+  const project = githubProjectForTask(loadTask(h, id)), credentials = project ? projectGithubEnvironment(project) : {};
+  const account = credentials.GH_TOKEN ? githubAccountFor(project) : null;
+  // Resolve inside the terminal: Core's saved command/receipts never contain a token.
+  const auth = GH.endsWith('.mjs') ? `${shq(bashPath(process.execPath))} ${shq(bashPath(GH))}` : shq(bashPath(GH));
+  const githubExport = account ? `set +x; export GH_HOST='github.com'; GH_TOKEN="$(env -u GH_TOKEN -u GITHUB_TOKEN ${auth} auth token --hostname github.com --user ${shq(account)} 2>/dev/null)" && test -n "$GH_TOKEN" || { printf '%s\\n' ${shq(githubLoginError(account))} >&2; exit 4; }; export GH_TOKEN; ` : '';
   const line = [
     `export CREW_HOME=${shq(bashPath(h.dir))} CREW_TASK=${shq(id)} PATH=${shq(`${bashPath(path.join(HERE, 'bin'))}`)}:"$PATH"`,
-    `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(HERE, 'crew.mjs')))} _launch-check ${shq(id)} ${shq(nonce)} || exit $?; { ${command}; }`,
+    `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(HERE, 'crew.mjs')))} _launch-check ${shq(id)} ${shq(nonce)} || exit $?; ${githubExport}{ ${command}; }`,
     'exec bash --login -i',
   ].join('; ');
   const tag = h.config.tag;
@@ -2251,6 +2274,11 @@ function makeWorkerSpace(h, mode, project, name = project === SELF_PROJECT ? 'cr
 // `chosen` is who does it (`pick`), who stands behind them (`rest`) and where that came from.
 function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
   const { pick } = chosen;
+  // Repairs may use the account pinned to their registered source repository too.
+  const sourceAccount = extra.selfFix ? githubProjectAt(project.path)?.githubAccount : null;
+  if (sourceAccount) project = { ...project, githubAccount: sourceAccount };
+  // Refuse an unavailable explicit pin before reserving a copy or terminal.
+  projectGithubEnvironment(project);
   opts = { ...opts, agent: pick.harness };
   const dir = taskDir(h, id), report = slash(path.join(dir, 'report.md')), brief = slash(path.join(dir, 'brief.md'));
   let worktree = slash(path.join(h.worktrees, id));
@@ -2362,7 +2390,7 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
     refuse(`Could not create the working copy: ${why}`, 5);
   };
   if (delivered) {
-    const got = runTool('delivery', ['start', ...(branch ? [branch] : ['--detach', id]), '--json'], { cwd: project.path, timeout: 600000, stdoutFile: path.join(dir, `copy-${record.preparation.token}.json`) });
+    const got = runTool('delivery', ['start', ...(branch ? [branch] : ['--detach', id]), '--json'], { cwd: project.path, env: { ...process.env, ...projectGithubEnvironment(project) }, timeout: 600000, stdoutFile: path.join(dir, `copy-${record.preparation.token}.json`) });
     let started = null;
     try { started = JSON.parse(lastLine(got.stdout)); } catch { /* reported below */ }
     if (got.code !== 0 || typeof started?.path !== 'string') failed(`delivery gave no working copy (${lastLine(got.stderr || got.stdout)})`, Boolean(got.error));
@@ -2414,6 +2442,7 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
 // the next candidate of its chain, which is told to go on from what is already there.
 // Returns the new pick, or null with `why` when nobody else can take the task.
 function relaunch(h, task, reason, flags = null) {
+  projectGithubEnvironment(githubProjectForTask(task));
   // Keep kill/start/publication in one task transaction. A wait yields to a manual
   // relaunch and must never apply its old observation to the replacement worker.
   let moved;
@@ -2828,7 +2857,7 @@ function dropMergedBranch(h, project, task) {
   const deadline = Date.now() + 5000;
   const budget = () => ({ timeout: Math.max(1, Math.min(2000, deadline - Date.now())) });
   const branch = branchOf(task), git = (...a) => Date.now() >= deadline ? { code: 124, stdout: '', stderr: '' }
-    : run('git', ['-C', project.path, ...a], budget());
+    : run('git', ['-C', project.path, ...a], { ...budget(), githubProject: project });
   const tip = git('rev-parse', '--verify', '-q', `refs/heads/${branch}`).stdout.trim();
   if (!tip) return '';
   let merged = ['HEAD', 'refs/remotes/origin/HEAD'].some(ref => git('merge-base', '--is-ancestor', tip, ref).code === 0);
@@ -2841,11 +2870,11 @@ function dropMergedBranch(h, project, task) {
     if (recorded && repository && recorded.toLowerCase().startsWith(`https://github.com/${repository.toLowerCase()}/pull/`)) {
       // Replace the existing branch read, not add another request. Exact URL reads
       // can also prove absence; a missing PR never proves the branch was merged.
-      const found = Date.now() < deadline ? readPrAtUrl(task.pr, 'headRefOid', { cwd: project.path, ...budget() }) : null;
+      const found = Date.now() < deadline ? readPrAtUrl(task.pr, 'headRefOid', { project, cwd: project.path, ...budget() }) : null;
       if (found) rememberTaskPr(h, task, found.facts);
       merged = found?.pr?.headRefOid === tip && found.pr.state === 'MERGED';
     } else {
-      const asked = Date.now() < deadline ? gh(['pr', 'list', '--head', branch, '--state', 'merged', '--limit', '1', '--json', 'headRefOid,url,state,mergedAt,closedAt'], { cwd: project.path, ...budget() }) : { code: 124, stdout: '' };
+      const asked = Date.now() < deadline ? gh(['pr', 'list', '--head', branch, '--state', 'merged', '--limit', '1', '--json', 'headRefOid,url,state,mergedAt,closedAt'], { project, cwd: project.path, ...budget() }) : { code: 124, stdout: '' };
       let pr; try { pr = JSON.parse(asked.stdout)?.[0]; } catch { /* No proof. */ }
       merged = asked.code === 0 && pr?.headRefOid === tip && pr.state === 'MERGED';
       if (merged) rememberTaskPr(h, task, prObservation(pr));
@@ -2989,7 +3018,7 @@ function recordedTaskPr(h, task) {
   const repository = remote[3].replace(/\.git\/?$/i, '').replace(/\/$/, '');
   if (host !== 'github.com' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository)
     || !url.toLowerCase().startsWith(`https://github.com/${repository.toLowerCase()}/pull/`)) return { why: 'pull request repository does not match the project' };
-  const read = () => readPrAtUrl(url, 'headRefOid headRefName headRepository { nameWithOwner } mergeCommit { oid }', { cwd: project.path, timeout: 15000 });
+  const read = () => readPrAtUrl(url, 'headRefOid headRefName headRepository { nameWithOwner } mergeCommit { oid }', { project, cwd: project.path, timeout: 15000 });
   const found = read() ?? read(); // One retry for startup, transport or authentication failures.
   if (!found) return { why: 'GitHub could not be read (timeout/auth); retry or check GitHub login' };
   const pr = found.pr;
@@ -3004,7 +3033,7 @@ function recordedTaskPr(h, task) {
 function closedPrScratch(h, task, recorded = null) {
   const project = projectOf(h, task);
   if (task.kind !== 'ship' || !project?.path || !fs.existsSync(path.join(task.worktree, '.git'))) return null;
-  const git = (...a) => run('git', ['-C', task.worktree, ...a], { timeout: 10000 });
+  const git = (...a) => run('git', ['-C', task.worktree, ...a], { githubProject: project, timeout: 10000 });
   const parent = (...a) => run('git', ['-C', project.path, ...a], { timeout: 10000 });
   const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
   const original = parent('rev-parse', '--path-format=absolute', '--git-common-dir');
@@ -3690,7 +3719,62 @@ function cmdReview(args) {
 // land: hand a finished ship task to the person as a pull request. Merging stays with them.
 export const githubOwner = url => /github\.com[:/]+([^/]+)\/[^/]+?(?:\.git)?\/?$/.exec(String(url).trim())?.[1] ?? null;
 const GH = process.env.CREW_GH || 'gh';
-const gh = (args, options) => (GH.endsWith('.mjs') ? run(process.execPath, [GH, ...args], options) : run(GH, args, options));
+const ghRaw = (args, options) => (GH.endsWith('.mjs') ? run(process.execPath, [GH, ...args], options) : run(GH, args, options));
+const githubTokens = new Map(), githubSecrets = new Set();
+const redactGithub = text => { for (const token of githubSecrets) text = String(text).split(token).join('[redacted]'); return text; };
+function githubLoginError(account) {
+  return `GitHub account ${account} is not logged in on github.com; run \`gh auth login --hostname github.com\` and sign in as ${account}.`;
+}
+function githubProjectForTask(task) {
+  const dir = findHome(), config = dir ? readJson(path.join(dir, 'crew.json')) : null;
+  return ownEntry(config?.projects ?? {}, task.project) ?? githubProjectAt(task.projectPath ?? task.worktree) ?? { path: task.projectPath ?? task.worktree };
+}
+function githubProjectAt(folder) {
+  if (typeof folder !== 'string' || !folder) return null;
+  const dir = findHome(), config = dir ? readJson(path.join(dir, 'crew.json')) : null;
+  const projects = Object.values(config?.projects ?? {});
+  const exact = projects.find(p => p.path && comparablePath(p.path) === comparablePath(folder));
+  if (exact) return exact;
+  // Worktrees share Git metadata, not necessarily their parent's directory.
+  const common = p => run('git', ['-C', p, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 2000 }).stdout.trim();
+  const store = common(folder);
+  return store ? projects.find(p => p.path && common(p.path) === store) ?? { path: folder } : null;
+}
+function githubAccountFor(project) {
+  if (project.githubAccount) return project.githubAccount;
+  const remote = run('git', ['-C', project.path, 'config', '--get', 'remote.origin.url'], { timeout: 2000 });
+  return githubOwner(remote.stdout);
+}
+function projectGithubEnvironment(project) {
+  if (!project?.path) return {};
+  const account = githubAccountFor(project);
+  if (!account) return {};
+  if (!githubTokens.has(account)) {
+    const env = { ...process.env, GH_HOST: 'github.com' };
+    delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
+    const token = ghRaw(['auth', 'token', '--hostname', 'github.com', '--user', account], { env, timeout: 2000 });
+    const value = token.code === 0 && token.stdout.trim() ? token.stdout.trim() : null;
+    githubTokens.set(account, value);
+    if (value) githubSecrets.add(value);
+  }
+  const token = githubTokens.get(account);
+  if (!token) {
+    if (project.githubAccount) refuse(githubLoginError(account), 4);
+    return {}; // No owner login: preserve the caller's normal gh authentication.
+  }
+  return { GH_HOST: 'github.com', GH_TOKEN: token };
+}
+function gh(args, options = {}) {
+  const { task, project: selected, ...rest } = options;
+  const project = selected ?? (task ? githubProjectForTask(task) : options.cwd ? githubProjectAt(options.cwd) : null);
+  if (project) {
+    const hostAt = args.indexOf('--hostname');
+    const credentials = projectGithubEnvironment(project);
+    if (credentials.GH_TOKEN && hostAt >= 0 && args[hostAt + 1] !== 'github.com') refuse('Project GitHub credentials are only supported on github.com.', 4);
+    rest.env = { ...(rest.env ?? process.env), ...credentials };
+  }
+  return ghRaw(args, rest);
+}
 // Review evidence is a snapshot, never a merge gate or a request to GitHub from status.
 function reviewHeadOf(task) {
   const r = run('git', ['-C', task.worktree, 'rev-parse', branchOf(task)], { timeout: 2000 });
@@ -3704,19 +3788,19 @@ function pullRequestReviewHead(task, known) {
   const local = reviewHeadOf(task);
   let url = reviewPrUrl(task);
   if (!url) {
-    const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { cwd: task.worktree, timeout: 2000 });
+    const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
     if (found.code !== 0) return local;
     url = found.stdout.trim();
   }
   const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pulls?\/(\d+)\/?$/.exec(url);
   if (!m) return local;
   known.pr = canonicalPrUrl(url);
-  const read = gh(['api', '--hostname', m[1], '--method', 'GET', `repos/${m[2]}/${m[3]}/pulls/${m[4]}`], { timeout: 2000 });
+  const read = gh(['api', '--hostname', m[1], '--method', 'GET', `repos/${m[2]}/${m[3]}/pulls/${m[4]}`], { task, timeout: 2000 });
   let pr = null;
   try { if (read.code === 0) pr = JSON.parse(read.stdout); } catch { /* local review fallback */ }
   const head = pr?.head?.sha;
   if (pr?.state !== 'open' || pr.merged_at || typeof head !== 'string' || !/^[a-f0-9]{40,64}$/.test(head) || head === local) return local;
-  const git = (...a) => run('git', ['-C', task.worktree, ...a], { timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  const git = (...a) => run('git', ['-C', task.worktree, ...a], { githubProject: githubProjectForTask(task), timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
   const where = `The pull request ${url} is at ${head.slice(0, 12)} but the ship copy ${task.worktree} (branch ${branchOf(task)}) is at ${local?.slice(0, 12) ?? 'an unreadable head'}`;
   if (!local) refuse(`${where}; nothing was reviewed.`);
   if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
@@ -3737,12 +3821,12 @@ function pullRequestReviewHead(task, known) {
 function taskPullRequest(task) {
   let url = reviewPrUrl(task);
   if (!url && task.workflow) {
-    const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { cwd: task.worktree, timeout: 2000 });
+    const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
     if (found.code !== 0) throw Error('implementation PR could not be read');
     url = found.stdout.trim();
   }
   if (!url) return null;
-  const api = reviewApi(url), pr = api.get(`pulls/${api.number}`);
+  const api = reviewApi(url, task), pr = api.get(`pulls/${api.number}`);
   const origin = run('git', ['-C', task.worktree, 'config', '--get', 'remote.origin.url'], { timeout: 2000 });
   const repository = /[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/.exec(origin.stdout.trim())?.[1];
   const current = run('git', ['-C', task.worktree, 'symbolic-ref', '--short', 'HEAD'], { timeout: 2000 });
@@ -3761,14 +3845,14 @@ function reviewPrUrl(task) {
   const report = task.gate ? text : text.trim().split(/\r?\n/)[0];
   return PR_LINK.exec(report)?.[0] ?? task.pr ?? task.prFacts?.url ?? task.reviewVerdict?.pr;
 }
-function reviewApi(url) {
+function reviewApi(url, task) {
   const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(url ?? '');
   if (!m) throw Error('implementation PR URL unavailable');
   const repo = `repos/${m[2]}/${m[3]}`, deadline = Date.now() + 10000;
   const get = endpoint => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('GitHub evidence read budget exhausted');
-    const r = gh(['api', '--hostname', m[1], '--method', 'GET', `${repo}/${endpoint}`], { timeout: Math.min(2000, remaining) });
+    const r = gh(['api', '--hostname', m[1], '--method', 'GET', `${repo}/${endpoint}`], { task, timeout: Math.min(2000, remaining) });
     if (r.code !== 0) throw Error((r.stderr || r.stdout).trim().replace(/\s+/g, ' ') || 'GitHub unavailable');
     try { return JSON.parse(r.stdout); } catch { throw Error('GitHub evidence unreadable'); }
   };
@@ -3782,7 +3866,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
   if (!reviewSha(approvedHead) || !reviewSha(head)) return result;
   if (approvedHead === head) return { ...result, covered: true, verified: true, mode: 'delta', reason: 'approved head' };
   if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task)); run('git', ['-C', task.worktree, 'fetch', '--quiet', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
+    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task), task); run('git', ['-C', task.worktree, 'fetch', '--quiet', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
   }
   const ancestor = git('merge-base', '--is-ancestor', approvedHead, head);
   if (ancestor.code !== 0) return { ...result, verified: ancestor.code === 1, reason: ancestor.code === 1 ? 'approved head is not an ancestor; full review required' : result.reason };
@@ -3796,7 +3880,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
   let api, pr, change, prefixes = [], slug = process.env.CREW_DELIVERY_APP_SLUG;
   try {
     if (!/^[a-zA-Z0-9-]+$/.test(slug ?? '')) throw Error('trusted delivery App slug is not configured');
-    api = evidence.api ?? reviewApi(reviewPrUrl(task)); pr = evidence.pr ?? api.get(`pulls/${api.number}`);
+    api = evidence.api ?? reviewApi(reviewPrUrl(task), task); pr = evidence.pr ?? api.get(`pulls/${api.number}`);
     const block = /```openspec-implementation\s*\n([\s\S]*?)\n```/.exec(pr.body ?? '');
     const association = block ? JSON.parse(block[1]) : null;
     change = association?.change;
@@ -3888,6 +3972,7 @@ const REVIEW_ROLES = [
 // Advisory hooks only: saved launch/report, successful follow-up/handover, or plain land.
 // Each PR state/head read is bounded and attempted once, with no label retries or leases.
 function reviewLabels(h, id, action = 'start') {
+  let labelsWritten = false;
   const errors = [], completed = action === 'verdict', rework = action === 'rework', followup = action === 'followup', check = action === 'check' || followup, abandon = action === 'abandon', starting = action === 'start';
   try {
     const reviewer = loadTask(h, id), verdict = completed ? fs.readFileSync(reviewer.report, 'utf8').split(/\r?\n/)[0].trim() : null;
@@ -3912,7 +3997,7 @@ function reviewLabels(h, id, action = 'start') {
     let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? task.reviewVerdict?.pr ?? (abandon ? reviewer.reviewLabelBefore?.pr : null);
     if (!url && rework && run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 }).code !== 0) return;
     if (!url) {
-      const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { cwd: task.worktree, timeout: 2000 });
+      const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
       if (found.code !== 0 && /no pull requests? found|no pull request associated/i.test(found.stderr)) return;
       if (found.code !== 0) throw new Error(found.stderr || 'PR lookup failed');
       url = found.stdout.trim();
@@ -3921,7 +4006,7 @@ function reviewLabels(h, id, action = 'start') {
     if (!m) throw new Error('invalid implementation PR URL');
     const repo = `repos/${m[2]}/${m[3]}`, issue = `${repo}/issues/${m[4]}/labels`;
     const api = (method, endpoint, extra = [], input, timeout = 10000) => {
-      const r = gh(['api', '--hostname', m[1], '--method', method, endpoint, ...extra], { timeout, ...(input ? { input: JSON.stringify(input) } : {}) });
+      const r = gh(['api', '--hostname', m[1], '--method', method, endpoint, ...extra], { task, timeout, ...(input ? { input: JSON.stringify(input) } : {}) });
       if (r.code !== 0) throw new Error(r.stderr || `${method} ${endpoint} failed`);
       return r.stdout;
     };
@@ -3970,7 +4055,7 @@ function reviewLabels(h, id, action = 'start') {
       const source = process.env.CREW_REVIEW_LABELS_REPO ?? 'timurproko/MyWorkflows';
       if (!/^[\w.-]+\/[\w.-]+$/.test(source)) throw new Error('invalid CREW_REVIEW_LABELS_REPO');
       // Omitting ref selects the source's default branch without another API read.
-      const r = gh(['api', '--hostname', 'github.com', '--method', 'GET', `repos/${source}/contents/labels/base.json`, '--header', 'Accept: application/vnd.github.raw+json'], { timeout: 2000 });
+      const r = gh(['api', '--hostname', 'github.com', '--method', 'GET', `repos/${source}/contents/labels/base.json`, '--header', 'Accept: application/vnd.github.raw+json'], { task, timeout: 2000 });
       if (r.code !== 0) throw new Error(r.stderr || r.error?.message || 'manifest request failed');
       const manifest = JSON.parse(r.stdout), validName = n => typeof n === 'string' && n.trim().length > 0;
       if (manifest?.version !== 1 || keys.some(key => !validName(manifest.labels?.[key]?.name) || (manifest.labels[key].previousNames !== undefined && (!Array.isArray(manifest.labels[key].previousNames) || !manifest.labels[key].previousNames.every(validName))))) throw new Error('invalid review label manifest');
@@ -4021,9 +4106,25 @@ function reviewLabels(h, id, action = 'start') {
       if (JSON.parse(api('GET', `${repo}/labels/${encodeURIComponent(desired)}`)).name !== desired) throw new Error(`shared label not defined: ${desired}`);
       if (starting && loadTask(h, id).state !== 'working') return;
       api('POST', issue, ['--input', '-'], { labels: [desired] });
+      labelsWritten = true;
     } catch (error) { errors.push(error.message); }
   } catch (error) { errors.push(error.message); }
-  finally { if (errors.length) console.error(`crew: review labels: ${errors.join('; ').replace(/\s+/g, ' ')}; advisory only`); }
+  finally {
+    if (errors.length) {
+      const reason = redactGithub(errors.join('; ').replace(/\s+/g, ' '));
+      if (labelsWritten) console.error(`crew: review labels warning: ${reason}`);
+      else {
+        // A polling coordinator must see a real failure, not endless advisory noise.
+        const project = readJson(taskFile(h, id))?.project ?? id;
+        const marker = path.join(h.dir, 'state', 'review-label-warnings', createHash('sha256').update(`${project}:${reason}`).digest('hex'));
+        try {
+          fs.mkdirSync(path.dirname(marker), { recursive: true });
+          fs.writeFileSync(marker, '', { flag: 'wx' });
+          console.error(`crew: review labels are not being written: ${reason}`);
+        } catch (error) { if (error.code !== 'EEXIST') console.error(`crew: review labels are not being written: ${reason}`); }
+      }
+    }
+  }
 }
 
 // The pull request a worker (or its gate) opened: a link in its report, else what GitHub has
@@ -4033,7 +4134,7 @@ function pullRequestOf(task, branch, { firstLine = false } = {}) {
   const text = fs.existsSync(task.report) ? fs.readFileSync(task.report, 'utf8') : '';
   const reported = PR_LINK.exec(firstLine ? text.trim().split(/\r?\n/)[0] ?? '' : text)?.[0];
   if (reported) return reported;
-  const asked = gh(['pr', 'view', branch, '--json', 'url', '--jq', '.url'], { cwd: task.worktree, timeout: 60000 });
+  const asked = gh(['pr', 'view', branch, '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 60000 });
   return /https?:\/\/\S+/.exec(asked?.stdout ?? '')?.[0] ?? null;
 }
 // Commits of the copy that its pushed branch lacks: 0 when all is pushed, null when the branch
@@ -4047,7 +4148,7 @@ function unpushedCommits(git, branch) {
 }
 // "draft, 2 of 3 outcomes ticked" from one read of the pull request; null when GitHub does not answer.
 function pullRequestState(h, task, url) {
-  const found = readPrAtUrl(url, 'isDraft body', { timeout: 60000 });
+  const found = readPrAtUrl(url, 'isDraft body', { task, timeout: 60000 });
   if (!found) return null;
   rememberTaskPr(h, task, found.facts);
   const pr = found.pr;
@@ -4154,7 +4255,7 @@ function cmdLand(args) {
   if (task.state === 'closed' && finishMergedTask(h, task)) return;
   if (task.state !== 'reported') refuse(`Task ${id} is ${task.state}; it is delivered only after its worker reported.`);
   const project = registeredProject(h, task.project) ?? refuse(`Unknown project: ${task.project}.`);
-  const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { timeout: 120000 });
+  const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: project, timeout: 120000 });
   const no = (why, code = 6) => refuse(`Task ${id} was not delivered: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone. Its commits are still on branch ${branchOf(task)} in ${project.path}.`);
   const dirty = git('status', '--porcelain');
@@ -4228,8 +4329,7 @@ function cmdLand(args) {
   fs.writeFileSync(bodyFile, `${report}\n\n---\nWork of crew task \`${id}\` (${task.agent}), ${subjects.length} commit${subjects.length === 1 ? '' : 's'}.\n`);
   // A machine can be signed in to GitHub as several people. If one of them is the owner of
   // the repository, the pull request is opened as that one.
-  const env = githubEnvironment(remote.stdout);
-  const made = gh(['pr', 'create', '--base', base, '--head', `${branchOf(task)}`, '--title', title || subjects[0], '--body-file', bodyFile], { cwd: wt, env, timeout: 120000 });
+  const made = gh(['pr', 'create', '--base', base, '--head', `${branchOf(task)}`, '--title', title || subjects[0], '--body-file', bodyFile], { task, cwd: wt, timeout: 120000 });
   const url = /https?:\/\/\S+/.exec(made.stdout)?.[0];
   if (made.error || made.code !== 0 || !url) no(`its branch ${branchOf(task)} is pushed, but the pull request was not opened (${made.error?.message ?? lastLine(made.stderr || made.stdout)}). Run \`crew land ${id}\` again, or open it by hand.`, 4);
   saveTask(h, { ...loadTask(h, id), pr: url, landed: now() });
@@ -4238,11 +4338,6 @@ function cmdLand(args) {
   console.log(`delivered ${id}: ${url} (against ${base}, ${subjects.length} commit${subjects.length === 1 ? '' : 's'}). Merging it is the person's decision.`);
   backlogMove(h, id, 'done', ['--pr', url]);
   finishMergedTask(h, loadTask(h, id));
-}
-
-function githubEnvironment(remote) {
-  const owner = githubOwner(remote), token = owner ? gh(['auth', 'token', '--user', owner]) : null;
-  return token?.code === 0 && token.stdout.trim() ? { ...process.env, GH_TOKEN: token.stdout.trim() } : process.env;
 }
 
 // --- crew maintains itself -------------------------------------------------------
@@ -4372,7 +4467,7 @@ function cmdSelfmerge(args) {
     refuse('CREW_SELFTEST_TIMEOUT_SECONDS must be an integer from 1 to 7200; no repair was published.');
   }
   const suiteTimeout = timeoutText === undefined ? 60 * 60 * 1000 : Number(timeoutText) * 1000;
-  const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { timeout: 120000 });
+  const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: githubProjectForTask(task), timeout: 120000 });
   const no = (why, code = 6) => refuse(`Repair ${id} was not published: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone.`);
   const dirty = git('status', '--porcelain');
@@ -4440,11 +4535,9 @@ function cmdSelfmerge(args) {
   fs.writeFileSync(bodyFile, `## Proposal\n\nRepair the reported defect in crew's own source without changing repository infrastructure. The repair is delivered for the person's merge rather than pushed to main.\n\n## Implementation\n\n- [x] ${outcome}\n\n## Acceptance\n\n- The reported crew defect is repaired on a branch based on the published main.\n- Repository infrastructure remains unchanged by this repair.\n`);
   const checked = runTool('delivery', ['check-body', '--body-file', bodyFile, '--final'], { cwd: wt, timeout: 60000 });
   if (checked && checked.code !== 0) no(`its pull request body was rejected by delivery (${lastLine(checked.stderr || checked.stdout)}). Nothing was pushed.`);
-  const remote = git('remote', 'get-url', 'origin');
-  const env = githubEnvironment(remote.stdout);
   const pushed = git('push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
   if (pushed.code !== 0) no(`the push was refused (${lastLine(pushed.stderr)}). Nothing was overwritten; check the remote branch and Git access before delivering again.`, 4);
-  const made = gh(['pr', 'create', '--draft', '--base', 'main', '--head', branch, '--title', subject, '--body-file', bodyFile], { cwd: wt, env, timeout: 120000 });
+  const made = gh(['pr', 'create', '--draft', '--base', 'main', '--head', branch, '--title', subject, '--body-file', bodyFile], { task, cwd: wt, timeout: 120000 });
   const url = /https?:\/\/\S+/.exec(made.stdout)?.[0];
   if (made.error || made.code !== 0 || !url) no(`its branch ${branch} is pushed, but the pull request was not opened (${made.error?.message ?? lastLine(made.stderr || made.stdout)}). Run \`crew selfrepair ${id}\` again.`, 4);
   saveTask(h, { ...loadTask(h, id), pr: url, landed: now() });
@@ -4483,15 +4576,18 @@ export function canonicalPrUrl(value) {
 // Runner/clock injection keeps deadline and failure tests deterministic; production reads
 // are serial, bounded subprocesses. This helper neither reads reports nor writes anything.
 export function discoverTaskPrs(tasks, projects, { execute = run, clock = () => performance.now(), observe = () => {},
-  verifyRecorded = () => false, attempted = () => {}, wallClock = () => Date.now() } = {}) {
+  verifyRecorded = () => false, attempted = () => {}, wallClock = () => Date.now(),
+  authenticate = execute === run ? projectGithubEnvironment : () => ({}) } = {}) {
+  let githubProject;
   const deadline = clock() + 10000, repositories = new Map();
   let verifications = 0;
   const fail = reason => { throw new Error(reason); };
-  const read = (command, args, cwd, failure, partial = false) => {
+  const read = (command, args, cwd, failure, partial = false, github = false) => {
+    const credentials = github ? authenticate(githubProject) : {};
     const remaining = Math.floor(deadline - clock());
     if (remaining <= 0) fail('budget-exhausted');
     const result = execute(command, args, { cwd, timeout: Math.min(2000, remaining), killSignal: 'SIGKILL', maxBuffer: 1048576,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com', GH_REPO: '', GH_PAGER: 'cat' } });
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com', GH_REPO: '', GH_PAGER: 'cat', ...credentials } });
     if (result.error?.code === 'ETIMEDOUT') fail('timeout');
     if (result.error?.code === 'ENOBUFS' || Buffer.byteLength(result.stdout ?? '') + Buffer.byteLength(result.stderr ?? '') > 1048576) fail('invalid-response');
     if (result.error || (result.code !== 0 && !(partial && result.code === 1))) fail(failure);
@@ -4499,11 +4595,12 @@ export function discoverTaskPrs(tasks, projects, { execute = run, clock = () => 
     return result.stdout.trim();
   };
   const ask = (args, cwd, partial = false) => GH.endsWith('.mjs')
-    ? read(process.execPath, [GH, ...args], cwd, 'github-unavailable', partial) : read(GH, args, cwd, 'github-unavailable', partial);
+    ? read(process.execPath, [GH, ...args], cwd, 'github-unavailable', partial, true) : read(GH, args, cwd, 'github-unavailable', partial, true);
   const parse = text => { try { return JSON.parse(text); } catch { fail('invalid-response'); } };
   const samePath = (a, b) => comparablePath(fs.realpathSync.native(a)) === comparablePath(fs.realpathSync.native(b));
   const repoName = value => typeof value === 'string' && /^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(value) && !['.', '..'].includes(value.split('/')[1]);
   return tasks.map(task => {
+    githubProject = projects?.[task.project] ?? { path: task.projectPath ?? task.worktree };
     if (task.pr != null) {
       const url = canonicalPrUrl(task.pr);
       if (url && task.state === 'closed' && verifyRecorded(task) && verifications < 5 && clock() < deadline) {
@@ -4511,7 +4608,10 @@ export function discoverTaskPrs(tasks, projects, { execute = run, clock = () => 
           verifications++; attempted(task);
           const found = verifiedPrRead(parse(ask(prReadArgs(url), undefined, true)), url, new Date(wallClock()).toISOString());
           if (found) observe(task, found.facts);
-        } catch { /* An unproven absence never changes recorded-link discovery. */ }
+        } catch (error) {
+          if (error instanceof Refusal) console.error(`crew: ${error.message}`);
+          // An unproven absence never changes recorded-link discovery.
+        }
       }
       return url ? prResult('known', url, 'recorded') : prResult('unavailable', null, null, 'invalid-recorded-pr');
     }
@@ -4568,6 +4668,7 @@ export function discoverTaskPrs(tasks, projects, { execute = run, clock = () => 
       // Only our stable reason codes escape; filesystem/runner errors reveal no paths,
       // credentials, raw stderr or report content, and cannot fail the status command.
       const reasons = ['missing-identity', 'worktree-unavailable', 'branch-mismatch', 'repository-mismatch', 'unsupported-remote', 'github-unavailable', 'invalid-response', 'ambiguous-pr', 'timeout', 'budget-exhausted'];
+      if (error instanceof Refusal) { console.error(`crew: ${error.message}`); return prResult('unavailable', null, null, 'github-account-unavailable'); }
       return prResult('unavailable', null, null, reasons.includes(error.message) ? error.message : 'worktree-unavailable');
     }
   });
@@ -4766,7 +4867,8 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew project list --json [--home <absolute-home>]   authoritative project kinds
   crew project set-kind <name> --kind workflow|plain|gate --home <absolute-home> --expected-path <folder> --json
       change only an existing project's kind; another recorded owner refuses
-  crew project add <name> <git folder> [--gate-skip <steps>|none] [--workflow delivery|plain]   register a project   (crew project list)
+  crew project add <name> <git folder> [--gate-skip <steps>|none] [--workflow delivery|plain] [--github-account <login>]   register a project   (crew project list)
+  crew project set <name> --github-account <login>   pin GitHub credentials; preserve other settings
       re-adding replaces the registration: omitted workflow and gate-skip choices are dropped
   crew project remove <name>               forget a project with no unfinished tasks
   crew start | crew end                    take or release the home for this session
