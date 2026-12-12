@@ -61,11 +61,11 @@ crew start | crew end                    take or release the home for this sessi
 crew config worker-space [combined|per-project]   show/change new-task space grouping (default combined)
 crew config worker-space --capabilities --json   discover local worker-space-only setter v1
 crew config worker-space --set-local <mode> --home <absolute-home> --json   set only this preference without terminal ownership
-crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [who] "<task>"
+crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
     who: [--agent a1|pi|claude] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]
 crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   candidates and quota now, next choice marked
 crew relaunch <id> [who] ["<why>"]       end the current session and hand over working, stopped or failed work; copy stays
-crew wait <id>... [--timeout seconds] [--no-fallback]   wait for reports; recover stopped or idle workers
+crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
 crew status [--all] [--json]             tasks, terminals and elapsed time; JSON also shows delivery kind, standby eligibility and recovery
 crew status --json --discover-prs       opt-in, versioned GitHub read-only PR discovery before workers report
 crew status --json --view fleet         minimal v1 fleet and PR-lifetime history; optional --discover-prs
@@ -76,7 +76,7 @@ crew done [<id>]                         (worker) my report is written
 crew tools [--json]                      companion tools on this machine and what crew does with each
 crew backlog [tasks-axi command...]      the durable list of work in this home (tasks-axi)
 crew tell <id> [--rework] "<message>"    send a follow-up; --rework explicitly requests fixes
-crew review <id> [who]                   review a reported ship in parallel with CI
+crew review <id> [who]                   review a working ship's pushed head or reported work alongside CI
 crew land <id> [--title "<title>"]       push a ship task's branch and open a pull request, or record the one its workflow or gate opened
 crew fix [who] "<problem>"               start a worker that repairs crew itself
 crew selfrepair <id>                     check that repair and open its pull request
@@ -123,6 +123,9 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   close reviewers whose `APPROVE`/`CHANGES NEEDED` report is already on disk (for example
   delivered in an earlier session, or whose terminal already ended); finish removes the
   ended terminal from Core so its space empties, and `crew wait` still prints the report.
+  Owning waits also retry guarded cleanup of child reviewers whose verdict was delivered
+  during their final busy turn; receipt consumption never suppresses that retry. Reported
+  merged ships still receive guarded cleanup even when default wait or `--all` is already satisfied.
   Each automatic finish prints one
   cleanup line (JSON status sends notices to stderr), and repeated finish is harmless.
   Read-only inspectors never stop workers.
@@ -654,10 +657,33 @@ as a successful return; reports and unmerged branches stay retained.
 Workers run only useful targeted tests, push through the project's publication path and
 report immediately, without waiting for CI or the delivery bot. As soon as implementation
 reports, publish/record the PR with `crew land` and start `crew review`: CI and review run
-together. Review requires a reported worker, not passing checks or ticked outcomes. It keeps
-the safe PR-head fast-forward and refuses ahead/diverged copies rather than overwriting work.
-`crew wait` returns at the report as before; it does not read checks, send failed-check tells
-or hold a reported ship for CI. Existing provider/quota/idle recovery is unchanged.
+together. Explicit `crew review <id>` also accepts a working ship: it verifies the exact open
+PR and reviews that pushed SHA, even if its author has dirty, ahead or diverged local work.
+Review fetches objects without changing the author's branch, index or FETCH_HEAD and runs in
+its own read-only copy. It never waits for passing checks or ticked outcomes.
+
+Opt in at admission with `crew spawn <id> --project <name> --kind ship --auto-review "<task>"`.
+The owning `crew wait` observes reports and pushed PR heads, starts one reviewer per task,
+and coalesces newer pushes to the newest head while an earlier review finishes. Repeated
+observations do not duplicate reviews. Plan reports wait for approval rather than automatic
+implementation review. A failed/malformed reviewer needs attention, not an automatic retry loop.
+No daemon runs: keep wait active and immediately re-enter it while work remains; status does
+not schedule reviews. Manual commands remain available; merging remains the person's.
+`crew wait a b` now returns when **any** selected task reports, fails, needs a person, or has
+a child review/CI result; it names the task and head. Previously it waited for every ID to
+settle, then printed reports; `crew wait a b --all` preserves that barrier. Unrelated working
+tasks are not described as timed out on a successful first-event return. Actual timeout stays
+exit 124; needing a person stays exit 7. Duplicate task IDs are harmless.
+
+Owner wait remembers consumed automatic reports and child-review results across invocations,
+so re-entering wait can reach later results instead of repeating an old automatic report.
+Manual reported tasks remain immediately readable without CI reads. Inspectors do not consume
+the owner's receipts or launch reviewers. Explicit reviewer IDs still work. Automatic ships
+also observe exact-head check-run/status changes; names, results and available job links appear
+on wait, but these observations do **not** certify required checks green or trigger rework.
+No-check, failed-read and moving-head evidence is unavailable, not green CI. `--all` continues
+observation while waiting for the original task-report barrier. Existing provider/quota/idle
+recovery is unchanged. See [event-loop details](docs/event-loop.md).
 
 The coordinator gathers CI failures and review findings, then sends both in one `crew tell --rework`
 so one fix push covers them. Every finding is **BLOCKING** (the change does not do what it
@@ -722,10 +748,11 @@ Status never changes GitHub labels; explicit PR discovery may publish local term
 
 Reviewers are given a fixed branch-head SHA, recorded as `reviewHead`. When the task has an
 open PR, that SHA is the PR's head, not the local branch: a delivery bot may push a
-finalization commit after the worker. Before launching, `crew review` fetches that head
-(`refs/pull/<n>/head` from `origin`) and fast-forwards the ship copy to it; when the copy is
-ahead of the PR, diverged from it, or cannot be fast-forwarded, the review is refused and
-nothing is launched. Without a readable open PR the local head is reviewed. A valid verdict records
+finalization commit after the worker. Before launching, `crew review` fetches missing head objects
+(`refs/pull/<n>/head` from `origin`) without moving author refs, index or FETCH_HEAD.
+Ahead, diverged and dirty author copies do not block review of published work.
+A working task requires a verified open PR; a reported manual task without readable PR
+evidence retains local-head review. Only one reviewer can be active per task. A valid verdict records
 `reviewVerdict` on both the reviewer and ship task: verdict, reviewed `head`, observed
 `currentHead`, `stale`, `needsReview`, timestamp and reviewer ID (and PR link when known).
 For a PR, that same state read supplies its current head. Approval is retained separately
