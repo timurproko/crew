@@ -26,7 +26,7 @@ Crew SHALL allow reported ship review alongside CI and working ship review of it
 
 ### Requirement: Coordinator instructions use the parallel fix loop
 
-Crew's coordinator instructions SHALL keep an event wait active for outstanding work, re-entering after each event. Instructions SHALL explain opt-in automatic review/rework, manual equivalents, classified findings, fix-only subsequent review and escalation after two failed rounds. Merge readiness SHALL require covered approval and green required checks. New scope SHALL start a new task; existing homes SHALL refresh rules at start. Merging SHALL remain the person's unless explicitly authorized.
+Crew's coordinator instructions SHALL keep an event wait active for outstanding work, re-entering after each event. Instructions SHALL explain opt-in automatic review, manual combined fixes, classified findings, fix-only subsequent review and escalation after two failed rounds. Merge readiness SHALL require covered approval and green required checks. New scope SHALL start a new task; existing homes SHALL refresh rules at start. Merging SHALL remain the person's unless explicitly authorized.
 
 #### Scenario: Implementation is reported
 
@@ -45,12 +45,12 @@ Crew's coordinator instructions SHALL keep an event wait active for outstanding 
 
 #### Scenario: One result arrives while other tasks continue
 
-- **WHEN** wait returns a report, review, CI or handover event with outstanding work remaining
+- **WHEN** wait returns a report, review or CI event with outstanding work remaining
 - **THEN** the coordinator handles that event and waits again rather than waiting for the person to request status
 
 ### Requirement: Minimal review labels have explicit lifecycle limitations
 
-Crew SHALL retain Build, Review and Approved roles without a new approval-waiting-for-CI label. Automatic review/rework SHALL use the existing advisory lifecycle hooks; manual-mode reported wait and status SHALL not signal labels. No background label sweep, lease or pending-label protocol SHALL be added. Abandoned reviews SHALL retain last-local-reviewer restoration safeguards. Closed/merged PRs SHALL receive no new role assignments.
+Crew SHALL retain Build, Review and Approved roles without a new approval-waiting-for-CI label. Automatic review SHALL use the existing advisory lifecycle hooks; manual-mode reported wait and status SHALL not signal labels. No background label sweep, lease or pending-label protocol SHALL be added. Abandoned reviews SHALL retain last-local-reviewer restoration safeguards. Closed/merged PRs SHALL receive no new role assignments.
 
 #### Scenario: Reviewer stops without a valid verdict
 
@@ -79,7 +79,7 @@ Crew SHALL retain Build, Review and Approved roles without a new approval-waitin
 
 ### Requirement: Unsupported status views have detectable errors
 
-Crew SHALL reject unknown --view values with a nonzero usage exit and a stable unsupported-status-view diagnostic naming the value. Fleet SHALL require --json. Status without --view SHALL retain existing fields and order, allowing additive review context, event-loop and context-handover facts. These additions SHALL NOT alter minimal fleet v1. Status SHALL not run the event controller or query CI.
+Crew SHALL reject unknown --view values with a nonzero usage exit and a stable unsupported-status-view diagnostic naming the value. Fleet SHALL require --json. Status without --view SHALL retain existing fields and order, allowing additive review context and event-loop facts. These additions SHALL NOT alter minimal fleet v1. Status SHALL not run the event controller or query CI.
 
 #### Scenario: New client probes unsupported view
 
@@ -94,11 +94,11 @@ Crew SHALL reject unknown --view values with a nonzero usage exit and a stable u
 #### Scenario: Legacy consumer still requests all history
 
 - **WHEN** a caller requests status --all --json without --view
-- **THEN** all historical rows and legacy fields remain present alongside additive review, event-loop and context-handover facts, without CI requests or automated messages
+- **THEN** all historical rows and legacy fields remain present alongside additive review and event-loop facts, without CI requests or automated messages
 
 ### Requirement: Legacy tasks and orchestration commands remain compatible
 
-Tasks without placement metadata SHALL retain combined inheritance and remain reportable and finishable without bulk migration. Space contracts SHALL stay compatible across lifecycle commands; end SHALL release ownership without moving work. Status SHALL NOT reconcile spaces. Additive full-status event-loop and context-handover facts SHALL preserve the minimal fleet contract. Missing auto-review fields SHALL mean manual mode.
+Tasks without placement metadata SHALL retain combined inheritance and remain reportable and finishable without bulk migration. Space contracts SHALL stay compatible across lifecycle commands; end SHALL release ownership without moving work. Status SHALL NOT reconcile spaces. Additive event-loop facts SHALL preserve the minimal fleet contract. Missing auto-review fields SHALL mean manual mode.
 
 #### Scenario: Updated tool loads an old running task
 
@@ -146,38 +146,23 @@ Crew SHALL offer per-task --auto-review at ship spawn. While the owner waits, ea
 - **WHEN** a workflow worker reports Plan rather than Implementation
 - **THEN** crew exposes the plan event without launching automatic implementation review or sending automatic rework
 
-### Requirement: Automatic rework combines review and required CI
+### Requirement: CI results wake automatic waits without certifying readiness
 
-For automatic tasks, Crew SHALL combine a head's completed review and settled required CI into one rework message containing its SHA, report path, BLOCKING and FOLLOW-UP lists, and failing required job names/links. The first failed round SHALL request one fix; the second SHALL ask the coordinator to involve the person. Unknown evidence SHALL not count as green or a failed round. Manual commands SHALL remain available.
+For automatic ships, wait SHALL expose changed check-run and legacy-status results for the verified current PR head. Unavailable, empty or unknown evidence SHALL NOT certify required checks green. CI observation SHALL not send rework or delay review. Manual-mode reported wait SHALL retain its no-CI-read contract.
 
-#### Scenario: Review and CI finish in either order
+#### Scenario: CI changes while a reviewer works
 
-- **WHEN** the current head's review requests changes or required CI fails, and both sources have settled
-- **THEN** crew sends exactly one combined rework message regardless of result order, including empty finding or failure lists explicitly when applicable
+- **WHEN** an automatic ship's current-head CI changes from pending to a completed result
+- **THEN** wait names the ship, head and check/status result without stopping the reviewer or author
 
-#### Scenario: Only CI fails
+#### Scenario: Head moves or evidence is unavailable
 
-- **WHEN** the head's review approves but a required job fails
-- **THEN** automatic rework identifies that job and its link without manufacturing a negative review verdict
-
-#### Scenario: Only follow-ups remain
-
-- **WHEN** review approves with only FOLLOW-UP findings and required checks are green on the covered current head
-- **THEN** wait announces approval and green checks, leaves merge authority unchanged and exposes follow-ups without requesting rework
-
-#### Scenario: A fix fails again
-
-- **WHEN** the fix head completes the second failed combined review/CI round
-- **THEN** crew returns a needs-a-person event and sends no second automatic fix message or third automated review/fix round
-
-#### Scenario: Head changes or evidence is unavailable
-
-- **WHEN** the PR advances, a required check reruns, or required-check evidence is unavailable
-- **THEN** crew withholds stale readiness and stale rework, reports unavailable evidence when applicable and evaluates only the latest proven head and attempts
+- **WHEN** the PR advances during CI reads or a CI request is denied or malformed
+- **THEN** wait does not publish the stale snapshot as current and unavailable evidence does not become green required checks
 
 ### Requirement: Wait returns the first relevant task event
 
-Crew wait with multiple IDs SHALL return when any selected task reports, fails, stops, needs a person, or has a review, CI or context/provider-handover event, naming its task and head where applicable. --all SHALL preserve the old all-task terminal/report barrier while still processing automatic tasks. Durable event consumption SHALL survive wait restart without losing later events or repeating automatic actions. Timeout SHALL remain exit 124; needs-a-person SHALL remain exit 7.
+Crew wait with multiple IDs SHALL return when any selected task reports, fails, stops, needs a person, or has a review or CI event, naming its task and head where applicable. --all SHALL preserve the old all-task terminal/report barrier while still processing automatic tasks. Durable event consumption SHALL survive wait restart without losing later events or repeating automatic actions. Timeout SHALL remain exit 124; needs-a-person SHALL remain exit 7.
 
 #### Scenario: First report wakes the coordinator
 
