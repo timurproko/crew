@@ -18,7 +18,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crew-test-'));
 const fakeUser = path.join(root, 'user'); fs.mkdirSync(fakeUser);
 process.env.HOME = fakeUser; process.env.USERPROFILE = fakeUser;
-const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState, contextUsage } = await import('./crew.mjs');
+const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState, contextUsage, policyDiagnostic } = await import('./crew.mjs');
 const slash = p => p.replace(/\\/g, '/');
 const WINDOWS = process.platform === 'win32';
 const githubFixture = name => JSON.parse(fs.readFileSync(path.join(here, 'docs', 'fixtures', 'github', name), 'utf8'));
@@ -94,7 +94,18 @@ const fake = path.join(root, 'fake-hc.mjs'), world = path.join(root, 'world.json
 fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
 fs.writeFileSync(fake, `
 import fs from 'node:fs';
-const file = ${JSON.stringify(world)}, w = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
+const file = ${JSON.stringify(world)}, lock = file + '.transaction', deadline = Date.now() + 10000;
+// Atomic rename protects readers, not read-modify-write transactions. Every Core
+// invocation (including get/read) serializes its complete world transaction.
+for (;;) {
+  try { fs.mkdirSync(lock); break; }
+  catch (error) { if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5); }
+}
+let released = false;
+const release = () => { if (!released) { released = true; fs.rmdirSync(lock); } };
+process.once?.('exit', release); // native process.exit; VM exits unwind the finally below
+try {
+const w = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
 // Polling tests read concurrently: publish complete fake-Core worlds atomically.
 w.log.push(a); const save = () => { const temp = file + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(w)); fs.renameSync(temp, file); };
 // Optional adoption model for placement tests only; it is not native Herdr evidence.
@@ -139,6 +150,7 @@ else if (a[0] === 'send') {
   save();
 }
 else save();
+} finally { release(); }
 `);
 // Keep real CLI processes and real locks, but execute the tiny deterministic
 // fake Core in-process. Starting another Node per 2-second Core probe measures
@@ -4606,6 +4618,209 @@ gapTests['context-authority'] = () => {
   assert.match(f.call(['--help']).out, /context-limit/);
 };
 
+gapTests['context-followup-continuity'] = () => {
+  const f = contextFixture('context-followup-continuity'), task = f.spawn('author', ['--agent', 'pi']);
+  const messages = ['APPROVED: implement the new zebra-export behavior; preserve customer_id.', "Changed requirements: keep 'quotes', $HOME; & literal.\nUnicode Привіт 日本語 🛟."];
+  for (const message of messages) {
+    const r = f.call(['tell', task.id, '--rework', message]); assert.equal(r.code, 0, r.out);
+  }
+  const told = f.task(task.id); assert.equal(told.coordinatorMessages.length, 2);
+  for (let i = 0; i < messages.length; i++) {
+    assert.equal(told.coordinatorMessages[i].message, messages[i]); assert.equal(told.coordinatorMessages[i].delivery, 'sent'); assert.equal(told.coordinatorMessages[i].rework, true);
+  }
+  f.high(told); let r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 0, r.out);
+  const next = f.task(task.id), packet = fs.readFileSync(next.handover.brief, 'utf8');
+  for (const message of messages) assert.ok(packet.includes(message), 'Takeover carries real coordinator follow-ups verbatim');
+  assert.ok(packet.indexOf(messages[0]) < packet.indexOf(messages[1]));
+  assert.deepEqual(next.coordinatorMessages, told.coordinatorMessages); assert.equal(next.tells, 2); assert.equal(next.reworks, 2);
+  const failed = f.spawn('failed-send', ['--agent', 'pi']); setTerminal(failed.terminal, { sendError: true });
+  r = f.call(['tell', failed.id, 'Changed requirement whose delivery cannot be confirmed.']); assert.equal(r.code, 4, r.out);
+  assert.equal(f.task(failed.id).coordinatorMessages[0].delivery, 'unconfirmed');
+  const legacy = f.spawn('legacy', ['--agent', 'pi']); f.save({ ...legacy, tells: 1 }); f.high(legacy);
+  r = f.call(['wait', legacy.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, /legacy coordinator follow-up text is unavailable/);
+  assert.equal(f.task(legacy.id).terminal, legacy.terminal, 'Missing old follow-ups require a person, not obsolete instructions');
+};
+
+gapTests['context-idle-refresh'] = () => {
+  const f = contextFixture('context-idle-refresh');
+  for (const state of ['working', 'blocked', 'unknown']) {
+    const task = f.spawn(`idle-to-${state}`, ['--agent', 'pi']);
+    fs.writeFileSync(path.join(task.worktree, 'dirty.txt'), 'original dirty source'); f.high(task, 'idle');
+    const script = path.join(f.dir, `during-git-${state}.mjs`);
+    fs.writeFileSync(script, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync;let statuses=0;cp.spawnSync=function(command,args,options){const result=original(command,args,options);
+if(command==='git'&&args.includes('status')&&++statuses===2){
+const file=${JSON.stringify(world)}, w=JSON.parse(fs.readFileSync(file,'utf8'));
+${state === 'unknown' ? 'w.silent=true;' : `w.terminals[${JSON.stringify(task.terminal)}].status.state=${JSON.stringify(state)};`}
+fs.writeFileSync(file,JSON.stringify(w));fs.writeFileSync(${JSON.stringify(path.join(task.worktree, 'new-during-git.txt'))},'new source while inspecting');}
+return result;};syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)}); await main(process.argv.slice(2));`);
+    const before = readWorld().log.length;
+    const r = f.call(['wait', task.id, '--timeout', '2'], {}, script); assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover pending/);
+    assert.ok(!readWorld().log.slice(before).some(a => ['run', 'kill', 'rm'].includes(a[0])), `Fresh ${state} evidence prevents stopping dirty work`);
+    assert.equal(f.task(task.id).terminal, task.terminal);
+    assert.equal(fs.readFileSync(path.join(task.worktree, 'new-during-git.txt'), 'utf8'), 'new source while inspecting');
+    const w = readWorld(); delete w.silent; fs.writeFileSync(world, JSON.stringify(w));
+  }
+};
+
+const policyText = 'Codex error: This content was flagged for possible cybersecurity risk';
+function refusalFixture(name) {
+  const f = contextFixture(name);
+  const stopped = (task, text = policyText, state = 'error') => setTerminal(task.terminal, { status: { state, app: task.agent }, screen: text });
+  const sends = () => readWorld().log.filter(a => a[0] === 'send');
+  return { ...f, stopped, sends };
+}
+
+gapTests['provider-refusal'] = () => {
+  const fixtures = JSON.parse(fs.readFileSync(path.join(here, 'docs/fixtures/policy-refusals.json'), 'utf8'));
+  const profile = { agent: 'pi', launch: { model: 'openai-codex/test', family: 'copilot' } };
+  for (const { text, provider } of fixtures.refusals) assert.deepEqual(policyDiagnostic(profile, text), { kind: 'refusal', provider, text });
+  for (const text of fixtures.notRefusals) assert.equal(policyDiagnostic(profile, text), null, text);
+  assert.equal(policyDiagnostic({ agent: 'pi', launch: { model: 'gateway/test', family: 'codex' } }, 'Error: content_filter').provider, 'unknown', 'Quota family is not policy identity');
+  assert.equal(policyDiagnostic({ agent: 'claude' }, 'API Error: content_policy_violation').provider, 'anthropic');
+  assert.equal(policyDiagnostic({ agent: 'a1' }, 'Error: content_filter').provider, 'unknown');
+  const f = refusalFixture('provider-refusal'), task = f.spawn('refused', ['--agent', 'pi', '--model', 'openai-codex/test']);
+  const head = commit(task.worktree, { 'unpublished.txt': 'unpublished work' }, 'unpublished');
+  fs.writeFileSync(path.join(task.worktree, 'dirty.txt'), 'retain this source');
+  const saved = { ...task, reviews: 'not-a-real-parent', reviewHead: head, reviewRound: 2, reviewVerdict: { head, verdict: 'APPROVE' }, autoFix: { packet: 'packet.md', failedRounds: 2 }, futureMetadata: { untouched: true },
+    candidates: [...task.candidates, { harness: 'a1', model: 'github-copilot/other' }], chain: [{ harness: 'a1', model: 'github-copilot/other' }] };
+  f.save(saved);
+  const text = `  ${policyText} — Привіт 'quotes' $HOME; & ${'complete text '.repeat(40)}  `;
+  f.stopped(task, text); const before = readWorld().log.length;
+  let r = f.call(['wait', task.id, '--timeout', '3']); assert.equal(r.code, 7, r.out);
+  assert.ok(r.out.includes(text), 'Complete printable refusal text is verbatim, not truncated or collapsed');
+  assert.equal(r.out.split(/\r?\n/).filter(line => line.includes('needs a person')).length, 1);
+  assert.match(r.out, /provider openai/);
+  let latest = f.task(task.id); assert.equal(latest.policyRefusal.state, 'needs-person'); assert.equal(latest.policyRefusal.text, text);
+  assert.equal(latest.state, 'working'); assert.equal(latest.nudges.length, 1); assert.equal(latest.nudges[0].kind, 'policy');
+  assert.equal(f.sends().length, 1); assert.match(f.sends()[0][2], /Do not retry or reformulate/);
+  assert.ok(!readWorld().log.slice(before).some(a => ['run', 'kill', 'rm'].includes(a[0])), 'Refusal never launches/stops/removes a worker');
+  for (const key of ['task', 'brief', 'report', 'terminal', 'terminals', 'terminalLaunches', 'worktree', 'workerSpace', 'reviewHead', 'reviewRound', 'reviewVerdict', 'autoFix', 'futureMetadata', 'candidates', 'chain', 'tried', 'dispatch', 'fallbacks', 'tells']) assert.deepEqual(latest[key], saved[key], key);
+  assert.equal(git('-C', task.worktree, 'rev-parse', 'HEAD').trim(), head);
+  assert.equal(fs.readFileSync(path.join(task.worktree, 'dirty.txt'), 'utf8'), 'retain this source');
+  r = f.call(['wait', task.id, '--timeout', '1']); assert.equal(r.code, 7, r.out); assert.equal(f.sends().length, 1, 'Another wait cannot reset allowance');
+  const record = JSON.stringify(f.task(task.id));
+  r = f.call(['status']); assert.ok(r.out.includes(`${task.id}: needs a person - policy/content refusal [provider openai]: ${text}`));
+  const shown = JSON.parse(f.call(['status', '--json']).out).tasks.find(t => t.id === task.id);
+  assert.equal(shown.needsPerson, true); assert.equal(shown.policyRefusal.active, true); assert.equal(shown.policyRefusal.text, text);
+  const log = readWorld().log.length;
+  const fleet = JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out).tasks.find(t => t.id === task.id);
+  assert.ok(!Object.hasOwn(fleet, 'policyRefusal')); assert.ok(!Object.hasOwn(fleet, 'needsPerson'));
+  assert.ok(!readWorld().log.slice(log).some(a => ['read', 'send', 'run', 'kill'].includes(a[0])));
+  assert.equal(JSON.stringify(f.task(task.id)), record, 'Status observation is passive');
+  // One earlier network continuation consumes the allowance; not another notice.
+  const prior = f.spawn('prior-nudge', ['--agent', 'pi']); f.stopped(prior);
+  f.save({ ...prior, recovery: { terminal: prior.terminal, errors: 1 }, nudges: [{ kind: 'error', terminal: prior.terminal, attempt: 1 }] });
+  r = f.call(['wait', prior.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.equal(f.sends().length, 1);
+  assert.equal(f.task(prior.id).policyRefusal.priorContinuation, true);
+  // Raw control characters remain exact in JSON, escaped rather than executed on console.
+  const controlled = f.spawn('controls', ['--agent', 'pi']); const raw = `\x1b[31m${policyText}\x1b[0m\t`;
+  f.stopped(controlled, raw); r = f.call(['wait', controlled.id, '--timeout', '2']); assert.equal(r.code, 7, r.out);
+  assert.equal(f.task(controlled.id).policyRefusal.text, raw); assert.ok(!r.out.includes('\x1b'));
+  assert.ok(r.out.includes('\\u001b[31m')); assert.ok(r.out.includes('\\u0009'));
+};
+
+gapTests['refusal-authority'] = () => {
+  const f = refusalFixture('refusal-authority');
+  for (const [id, env, flags] of [['inspector', { CREW_TERMINAL: 'inspector' }, []], ['disabled-env', { CREW_NO_FALLBACK: '1' }, []], ['disabled-flag', {}, ['--no-fallback']]]) {
+    const task = f.spawn(id, ['--agent', 'pi']); f.stopped(task);
+    const before = JSON.stringify(f.task(id)), count = f.sends().length;
+    const shown = JSON.parse(f.call(['status', '--json'], env).out).tasks.find(t => t.id === id);
+    assert.equal(shown.policyRefusal.text, policyText); assert.equal(shown.policyRefusal.state, 'observed'); assert.equal(shown.needsPerson, true);
+    const r = f.call(['wait', id, ...flags, '--timeout', '2'], env); assert.equal(r.code, 7, r.out); assert.ok(r.out.includes(policyText));
+    assert.equal(JSON.stringify(f.task(id)), before); assert.equal(f.sends().length, count);
+  }
+  const working = f.spawn('old-transcript', ['--agent', 'pi']); f.stopped(working, policyText, 'working');
+  let r = f.call(['wait', working.id, '--timeout', '0.1']); assert.equal(r.code, 124, r.out); assert.equal(f.task(working.id).policyRefusal, undefined);
+  const count = f.sends().length;
+  const permission = f.spawn('permission', ['--agent', 'pi']);
+  setTerminal(permission.terminal, { status: { state: 'blocked', app: 'pi', kind: 'permission', msg: 'Allow this command?' }, screen: policyText });
+  r = f.call(['wait', permission.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, /Allow this command/); assert.equal(f.task(permission.id).policyRefusal, undefined);
+  const question = f.spawn('question', ['--agent', 'pi']);
+  f.stopped(question, `${policyText}\nDo you trust the files in this folder?`);
+  r = f.call(['wait', question.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, /Do you trust/);
+  const blocked = f.spawn('already-blocked', ['--agent', 'pi']); f.stopped(blocked, policyText, 'blocked');
+  r = f.call(['wait', blocked.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.equal(f.task(blocked.id).policyRefusal.state, 'needs-person');
+  assert.equal(f.sends().length, count, 'Permission/question and blocked refusals are never answered');
+  const reported = f.spawn('reported', ['--agent', 'pi']); f.stopped(reported); fs.writeFileSync(reported.report, 'Complete.'); f.save({ ...reported, state: 'reported' });
+  assert.equal(f.call(['wait', reported.id, '--timeout', '0.1']).code, 0); assert.equal(f.sends().length, count);
+  const rules = path.join(f.home, 'coordinator', 'AGENTS.md'); fs.writeFileSync(rules, '# older rules');
+  assert.equal(f.call(['start']).code, 0); assert.match(fs.readFileSync(rules, 'utf8'), /never relaunch.*another provider.*own/i);
+  assert.match(f.call(['--help']).out, /policy\/content refusal/);
+};
+
+gapTests['refusal-persistence'] = () => {
+  const f = refusalFixture('refusal-persistence'), task = f.spawn('persistent', ['--agent', 'pi']); f.stopped(task);
+  setTerminal(task.terminal, { onSends: [{ status: { state: 'working', app: 'pi', msg: 'Context: 150% used' } }] });
+  let r = f.call(['wait', task.id, '--timeout', '0.2']); assert.equal(r.code, 124, r.out);
+  assert.equal(f.task(task.id).policyRefusal.state, 'notified'); assert.equal(f.sends().length, 1);
+  r = f.call(['wait', task.id, '--timeout', '0.1']); assert.equal(r.code, 124, r.out); assert.equal(f.sends().length, 1);
+  assert.equal(f.task(task.id).terminal, task.terminal, 'Unresolved refusal suppresses context renewal even after working flickers');
+  f.stopped(task, 'Error: usage limit reached');
+  r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.ok(r.out.includes(policyText)); assert.equal(f.sends().length, 1);
+  const old = f.task(task.id).policyRefusal;
+  r = f.call(['relaunch', task.id, '--agent', 'pi', '--model', 'gateway/manual']); assert.equal(r.code, 0, r.out);
+  const next = f.task(task.id); assert.notEqual(next.terminal, task.terminal); assert.deepEqual(next.policyRefusal, old, 'Manual relaunch retains refusal context');
+  setTerminal(next.terminal, { status: { state: 'working', app: 'pi' }, screen: policyText });
+  r = f.call(['wait', next.id, '--timeout', '0.1']); assert.equal(r.code, 124, r.out);
+  const shown = JSON.parse(f.call(['status', '--json']).out).tasks.find(t => t.id === task.id);
+  assert.equal(shown.needsPerson, false); assert.equal(shown.policyRefusal.active, false);
+  f.stopped(next, 'Error: content_filter'); r = f.call(['wait', next.id, '--timeout', '2']); assert.equal(r.code, 7, r.out);
+  assert.deepEqual(f.task(task.id).policyRefusals, [old]); assert.equal(f.task(task.id).policyRefusal.provider, 'unknown');
+  assert.equal(f.sends().length, 2, 'Only the explicitly chosen new generation has its own notice allowance');
+  const fast = f.spawn('fast-report', ['--agent', 'pi']); f.stopped(fast);
+  setTerminal(fast.terminal, { reportOnSend: path.join(f.home, 'tasks', fast.id, 'task.json') });
+  r = f.call(['wait', fast.id, '--timeout', '2']); assert.equal(r.code, 0, r.out); assert.equal(f.task(fast.id).state, 'reported');
+  const delivery = f.spawn('send-failure', ['--agent', 'pi']); f.stopped(delivery); setTerminal(delivery.terminal, { sendError: true });
+  r = f.call(['wait', delivery.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); const sent = f.sends().length;
+  assert.equal(f.task(delivery.id).policyRefusal.delivery, 'unconfirmed');
+  r = f.call(['wait', delivery.id, '--timeout', '0.1']); assert.equal(r.code, 7, r.out); assert.equal(f.sends().length, sent, 'Unconfirmed sends are not retried');
+};
+
+gapTests['refusal-concurrent-waits'] = async () => {
+  const f = refusalFixture('refusal-concurrent-waits'), task = f.spawn('refused', ['--agent', 'pi']); f.stopped(task);
+  const options = { terminal: 'owner-refusal-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
+  const one = projectProcess(f, ['wait', task.id, '--timeout', '4'], options), two = projectProcess(f, ['wait', task.id, '--timeout', '4'], options);
+  for (const r of await Promise.all([one.result, two.result])) { assert.equal(r.code, 7, r.out); assert.ok(r.out.includes(policyText)); }
+  assert.equal(f.sends().length, 1, 'Concurrent waits share one durable notice allowance');
+  assert.equal(f.task(task.id).policyRefusal.state, 'needs-person'); assert.equal(f.task(task.id).terminal, task.terminal);
+};
+
+gapTests['refusal-relaunch-race'] = async () => {
+  const f = refusalFixture('refusal-relaunch-race'), task = f.spawn('racing', ['--agent', 'pi']); f.stopped(task);
+  const ready = path.join(f.dir, 'ready'), release = path.join(f.dir, 'release'), script = path.join(f.dir, 'paused-read.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync;let paused=false;cp.spawnSync=function(command,args,options){const result=original(command,args,options);
+if(!paused&&args[0]===${JSON.stringify(fake)}&&args[1]==='read'&&args[2]===${JSON.stringify(task.terminal)}){paused=true;fs.writeFileSync(${JSON.stringify(ready)},'ready');
+while(!fs.existsSync(${JSON.stringify(release)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}return result;};syncBuiltinESMExports();
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  const waiter = projectProcess(f, ['wait', task.id, '--timeout', '15'], { script, terminal: 'owner-refusal-relaunch-race', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0' } });
+  try {
+    await until(() => fs.existsSync(ready));
+    const r = f.call(['relaunch', task.id, '--agent', 'pi', '--model', 'manual/replacement']); assert.equal(r.code, 0, r.out);
+    const next = f.task(task.id); setTerminal(next.terminal, { status: { state: 'working', app: 'pi' } });
+    fs.writeFileSync(release, 'go');
+    await until(() => readWorld().log.some(a => a[0] === 'get' && a.at(-1) === next.terminal));
+    fs.writeFileSync(next.report, 'Replacement completed.'); f.save({ ...f.task(task.id), state: 'reported', reported: new Date().toISOString() });
+    const result = await waiter.result; assert.equal(result.code, 0, result.out);
+    assert.equal(f.task(task.id).policyRefusal, undefined); assert.equal(f.sends().length, 0, 'Stale refusal cannot notify or block the replacement');
+  } finally { fs.writeFileSync(release, 'go'); waiter.child.kill(); await waiter.result; }
+};
+
+gapTests['refusal-network-regression'] = () => {
+  const f = refusalFixture('refusal-network-regression'), task = f.spawn('network', ['--agent', 'pi']); f.stopped(task, 'Error: connection reset by peer');
+  let r = f.call(['wait', task.id, '--timeout', '4'], { CREW_RECOVERY_SECONDS: '0.02' }); assert.equal(r.code, 7, r.out);
+  const latest = f.task(task.id), nudges = latest.nudges;
+  assert.deepEqual(nudges.map(n => [n.kind, n.attempt]), [['error', 1], ['error', 2], ['error', 3]]); assert.equal(latest.policyRefusal, undefined);
+  assert.ok(Date.parse(nudges[0].at) - Date.parse(latest.recovery.since) >= 20);
+  assert.ok(Date.parse(nudges[1].at) - Date.parse(nudges[0].at) >= 80);
+  assert.ok(Date.parse(nudges[2].at) - Date.parse(nudges[1].at) >= 200);
+  const quota = f.spawn('quota', ['--agent', 'pi']); f.save({ ...quota, candidates: [...quota.candidates, { harness: 'a1' }], chain: [{ harness: 'a1' }] });
+  f.stopped(quota, 'Error: usage limit reached');
+  r = f.call(['wait', quota.id, '--timeout', '0.2']); assert.equal(r.code, 124, r.out);
+  assert.equal(f.task(quota.id).agent, 'a1'); assert.equal(f.task(quota.id).policyRefusal, undefined); assert.equal(f.task(quota.id).fallbacks.length, 1);
+};
+
 gapTests.chain = () => {
   const dir = path.join(root, 'gap-quota'); fs.mkdirSync(dir); const bin = path.join(dir, 'bin'); fs.mkdirSync(bin);
   for (const name of ['a1', 'pi', 'claude']) fs.writeFileSync(path.join(bin, name), '');
@@ -5418,7 +5633,10 @@ const {main} = await import(${JSON.stringify(new URL('./crew.mjs', import.meta.u
   assert.deepEqual(original.owner, { terminal: owner, live: true, mine: false });
   assert.deepEqual(original.tasks.map(t => t.id), ['draft', 'scout']);
   assert.deepEqual(Object.keys(original.tasks[0]), ['id', 'state', 'kind', 'agent', 'launch', 'standby', 'standbyStatus', 'fallbacks', 'project', 'terminal',
-    'core', 'nudges', 'continuations', 'recovery', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding']);
+    'core', 'nudges', 'continuations', 'recovery', 'context', 'handover', 'contextRenewals', 'policyRefusal', 'policyRefusals', 'needsPerson', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding']);
+  assert.deepEqual(original.tasks[0].context, { usage: null, limit: 100 });
+  assert.equal(original.tasks[0].handover, null); assert.deepEqual(original.tasks[0].contextRenewals, []);
+  assert.equal(original.tasks[0].policyRefusal, null); assert.deepEqual(original.tasks[0].policyRefusals, []); assert.equal(original.tasks[0].needsPerson, false);
   assert.equal(original.tasks[0].pr, null);
   r = legacy(['status', '--all', '--json']); assert.equal(r.code, 0, r.out);
   assert.deepEqual(JSON.parse(r.out).tasks.map(t => t.id), ['closed', 'draft', 'scout']);

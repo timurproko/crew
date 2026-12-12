@@ -25,12 +25,17 @@ Crew SHALL recognize context usage only from supported harness status-line forma
 
 ### Requirement: Automatic takeovers preserve all working-copy state
 
-Automatic context or refusal takeover SHALL require the owning recovery-enabled wait, current generation and confirmed session stop. Clean or fully committed work SHALL permit takeover; uncommitted source SHALL permit it only when the old worker was proven idle before stopping. Unknown Git/Core evidence, protected operations or locks SHALL defer action. No takeover SHALL discard, stash, reset or overwrite work.
+Automatic context takeover SHALL require the owning recovery-enabled wait, current generation and confirmed session stop. Clean or fully committed work SHALL permit takeover; uncommitted source SHALL permit it only when the old worker was proven idle before stopping. Unknown Git/Core evidence, protected operations or locks SHALL defer action. No takeover SHALL discard, stash, reset or overwrite work.
 
 #### Scenario: Busy worker is dirty
 
-- **WHEN** an over-limit or policy-refused worker is busy with staged, unstaged or non-ignored untracked changes
+- **WHEN** an over-limit worker is busy with staged, unstaged or non-ignored untracked changes
 - **THEN** crew defers takeover and exposes one reason line rather than killing it or launching a second writer
+
+#### Scenario: Idle worker resumes during Git inspection
+
+- **WHEN** dirty work was initially idle but current Core evidence after Git inspection shows working, blocked or unknown
+- **THEN** crew defers without killing the worker or launching a second writer
 
 #### Scenario: Idle worker has uncommitted work
 
@@ -44,7 +49,7 @@ Automatic context or refusal takeover SHALL require the owning recovery-enabled 
 
 ### Requirement: Takeover briefs preserve task and session continuity
 
-A takeover SHALL use a durable brief containing the original task, latest available report/review requests, PR/head facts, local branch/commits, Git status and dirty-file inventory. It SHALL preserve task identity, placement, terminal ownership history, fixed review head and pending review/CI obligations. Long multiline text SHALL use lossless spooling. Context renewal SHALL allow the same available saved profile without consuming its quota fallback chain.
+A takeover SHALL use a durable brief containing the original task, canonical coordinator follow-ups, latest report/review requests, PR/head facts, local branch/commits, Git status and dirty-file inventory. It SHALL preserve task identity, placement, terminal ownership history, fixed review head and pending review/CI obligations. Long multiline text SHALL use lossless spooling. Context renewal SHALL allow the same available saved profile without consuming its quota fallback chain.
 
 #### Scenario: Singleton needs fresh context
 
@@ -56,6 +61,11 @@ A takeover SHALL use a durable brief containing the original task, latest availa
 - **WHEN** brief/report/Git details contain long multiline text, Unicode, quotes or shell metacharacters
 - **THEN** the replacement receives them without truncation or shell interpretation
 
+#### Scenario: Coordinator changes the assignment before renewal
+
+- **WHEN** the coordinator sends approval, revised requirements or rework through crew tell and the worker later renews
+- **THEN** canonical full messages and delivery receipts survive in chronological order and appear in the takeover brief; missing legacy message text requires a person
+
 #### Scenario: Worker is a reviewer or a fix is pending
 
 - **WHEN** a reviewer or author receives a fresh session
@@ -66,47 +76,52 @@ A takeover SHALL use a durable brief containing the original task, latest availa
 - **WHEN** a replacement immediately exceeds the limit again without healthy context or task progress
 - **THEN** crew reports the condition for a person rather than creating an unbounded renewal loop
 
-### Requirement: Provider refusals have distinct recovery
+### Requirement: Provider refusals require bounded human escalation
 
-Crew SHALL distinguish explicit current stopped policy/content refusals from transient errors. The owning wait SHALL select an available saved candidate of a different proven provider without more than one continuation; immediate handover is preferred. The new provider SHALL independently evaluate the unchanged task with the prior refusal reason. Crew SHALL not conceal or rewrite refusals to evade policy, or weaken safety settings.
+Crew SHALL distinguish explicit current stopped policy/content refusals from transient errors. The owning recovery-enabled wait SHALL send at most one notice for a refusal and mark a repeated refusal as needing a person. An existing continuation SHALL count toward that limit. Crew SHALL never automatically relaunch or switch providers because of a refusal, rewrite a refused request or weaken safety settings.
 
 #### Scenario: Codex refuses a review
 
 - **WHEN** a currently stopped reviewer reports `Codex error: This content was flagged for possible cybersecurity risk`
-- **THEN** crew uses refusal recovery rather than the three-message network retry schedule and preserves that reason in the takeover brief
+- **THEN** crew preserves that diagnostic, permits at most one notice to preserve/report work and escalates continued refusal to a person instead of using the network retry schedule
 
 #### Scenario: One continuation already occurred
 
-- **WHEN** a policy refusal is recognized after one continuation message
-- **THEN** no further continuation is sent, and crew hands over or asks for a person
+- **WHEN** a policy refusal is recognized after a continuation message for the same stop
+- **THEN** no further notice is sent and crew reports needs-a-person without starting another worker
+
+#### Scenario: Wait restarts after escalation
+
+- **WHEN** another wait observes the same worker/assignment after refusal escalation
+- **THEN** the durable person-needed fact prevents further notices or automatic quota/context replacement
 
 #### Scenario: Error is ordinary or a person is needed
 
 - **WHEN** evidence is a transient network error, quota/login stop, genuine permission/question or old refusal text while working
-- **THEN** existing error, quota and permission safeguards apply rather than refusal-specific recovery
+- **THEN** existing network/quota behavior remains unchanged and genuine permission/questions receive no automatic answer
 
-### Requirement: Refusal preferences rank only permitted different providers
+### Requirement: Refusal context and work remain unchanged
 
-Crew SHALL accept task and project preferred provider orders, with task preference winning and the admitted choice saved. Preferences SHALL rank only the task's saved authorized candidates, not add providers or borrow another coordinator policy. Different harnesses, accounts or models of the same provider SHALL not qualify as different providers. Unknown identity or exhausted alternatives SHALL require a person, not a retry loop.
+Crew SHALL preserve the task, working copy, saved policy, fixed reviewer target, approval and optional review/fix obligations during refusal escalation. Additive facts SHALL retain the provider or explicit unknown identity and complete verbatim terminal diagnostic. Only a person's explicit decision SHALL authorize a manual relaunch; no provider preference configuration or refusal candidate selection SHALL be added.
 
-#### Scenario: Preferred provider is unavailable
+#### Scenario: Refused worker has dirty work
 
-- **WHEN** the preferred different-provider candidate is unusable but another permitted different provider remains
-- **THEN** crew follows the saved preference/candidate order and records the reason without widening the chain
+- **WHEN** a refused task has staged, unstaged, untracked or unpublished work
+- **THEN** escalation does not kill its terminal, mutate or dispose of its copy, change the assignment or reset its review/fix budget
 
-#### Scenario: Provider is ambiguous or already refused
+#### Scenario: Person chooses manual relaunch
 
-- **WHEN** a candidate has ambiguous provider identity, conflicts with known identity or belongs to a provider already refused for this obligation
-- **THEN** it cannot be selected as a different-provider escape and crew chooses another proven alternative or escalates
+- **WHEN** the person explicitly authorizes `crew relaunch <id> --agent ...`
+- **THEN** existing manual relaunch semantics apply, historical refusal context remains retained and the new generation does not inherit the old worker's active escalation marker
 
-#### Scenario: Current coordinator or project preference changes
+#### Scenario: Provider cannot be identified
 
-- **WHEN** coordinator identity or project preferences change after task admission
-- **THEN** automatic refusal recovery retains the saved task policy rather than silently rebuilding it
+- **WHEN** the terminal diagnostic and saved launch cannot establish the provider
+- **THEN** crew reports unknown rather than inventing a provider or consulting another candidate chain
 
 ### Requirement: Recovery authority remains bounded
 
-Non-owner waits, --no-fallback and CREW_NO_FALLBACK=1 SHALL prevent both new takeover paths. Reported/completed workers SHALL not be renewed merely for high context usage. Permission or trust prompts SHALL never be answered automatically. Automatic takeover SHALL not merge, alter provider policies or reset review/fix budgets.
+Non-owner waits, --no-fallback and CREW_NO_FALLBACK=1 SHALL prevent context renewal and automatic refusal notices; passive refusal reporting SHALL remain allowed. Reported/completed workers SHALL not be renewed merely for high context usage. Permission or trust prompts SHALL never be answered automatically. Automatic takeover SHALL not merge, alter provider policies or reset review/fix budgets.
 
 #### Scenario: Recovery is disabled
 

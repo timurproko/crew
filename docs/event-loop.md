@@ -88,7 +88,10 @@ Renewal is a separate lifecycle from quota failure/manual relaunch. Under the ex
 placement/task ordering it validates current generation and nonce launch authority, exclusive
 copy ownership, Git source/history/operations and locks. Dirty source requires positive
 idle/done evidence immediately before stop; clean/unpublished commits may transfer while
-busy. It rechecks Core and Git after installation/quota probes, cancels old launch authority,
+busy. It rechecks Core and Git after installation/quota probes, then refreshes Core again after
+the potentially slow Git inspection, immediately before cancellation. Dirty work may use
+the idle exception only from that final observation; working, blocked and unknown transitions
+never inherit a stale idle exception. It cancels old launch authority,
 stops only the recorded worker, confirms it ended **before** removing its terminal, and
 rechecks source and ownership again. New commits during stop are included; new dirt after
 stopping a busy worker blocks. No reset, stash, clean or copy disposal occurs. An interrupted
@@ -96,7 +99,11 @@ or unconfirmed stop/start is durably blocked for a person, not automatically ret
 
 The durable takeover brief preserves the original task and canonical brief/report/task paths,
 recorded (not freshly verified) PR facts, immutable reviewer head, local branch/HEAD, recent
-commits and the full dirty-file inventory. A full saved task snapshot retains unknown optional
+commits, the full dirty-file inventory and canonical chronological coordinator follow-ups.
+`crew tell` saves each full message and forwarded instruction in `coordinatorMessages` before
+Core delivery; its receipt is pending, sent or unconfirmed. Newer instructions may supersede
+the original assignment. Legacy follow-up counts without canonical text block renewal for a
+person rather than silently losing approvals or changed requirements. A full saved task snapshot retains unknown optional
 review/fix metadata and packet references without truncating canonical inputs. Missing and
 potentially stale evidence is explicit. Long Unicode/quoted inputs stay in the packet;
 the short launch instruction uses the existing lossless prompt transport. Approval evidence,
@@ -115,3 +122,55 @@ Non-owner inspection cannot consume owner receipts; no-fallback disables renewal
 recovery writes. Full status reads recognized usage and saved facts without controlling work;
 fleet adds no terminal reads or fields. Existing homes refresh the generated coordinator
 rules at start. Ordinary network retry timing and quota recovery remain unchanged.
+
+## Policy/content refusal escalation
+
+A policy/content refusal is a human decision, never a provider-selection signal. The
+current stopped terminal diagnostic is classified before generic quota/network recovery.
+Supported synthetic examples include the reported Codex cybersecurity-risk diagnostic,
+`content_policy_violation`, `content_filter`, explicit safety/content-policy rejection and
+explicit inability to assist because of policy/safety. Only anchored current diagnostics
+count: quoted/fenced examples and prose are excluded, newer network diagnostics supersede
+older refusal lines, and working transcript text is ignored. Genuine permission/trust
+questions take precedence and are never answered. A Core-blocked refusal escalates directly
+without a notice.
+
+The owning recovery-enabled wait reserves at most one notice before sending it to the same
+worker. The notice asks the worker to preserve/report work, not to retry, disguise the
+request, bypass policy or change providers. An existing continuation for the current stop
+uses that allowance. Continued refusal after subsequent observation becomes durable
+`policyRefusal.state: needs-person` and wait returns exit 7. A failed/unconfirmed send also
+requires a person; it is not retried. Concurrent waits serialize the reservation/send, and
+another wait or working flicker cannot reset it. While unresolved, the refusal prevents all
+automatic quota, context, network or crashed-agent replacement, even if the screen changes.
+The task's ordinary state remains working; the additive marker records the person-needed
+condition without pretending the task reported or discarding its copy.
+
+Refusal facts bind to terminal, relaunch generation and explicit assignment (`told`), keeping
+provider, exact raw text, first text/time, latest observation and notice facts. Provider
+identity comes only from the reported diagnostic or recorded launch, not quota-family
+overrides. Unknown providers remain explicitly unknown; this is display evidence, not
+permission to select another candidate. A person's explicit tell/relaunch can establish a
+new assignment/generation; earlier facts stay retained, and later refusal records archive
+prior generations in `policyRefusals`. Existing manual relaunch semantics are unchanged.
+There is no new policyProvider profile field or provider-order preference.
+
+Wait and plain status emit one task/provider/refusal line without shortening or rewriting
+printable whitespace/prose. Control characters are visibly escaped for safe single-line
+console output; full JSON retains the raw text verbatim. Full status includes `policyRefusal`
+(with active/historical distinction), `policyRefusals` and `needsPerson`. It may read up to
+40 lines from an unreported stopped task's current terminal, but does not send notices,
+persist recovery actions, consume receipts or relaunch. Fleet v1 adds no reads or fields.
+Non-owner and no-fallback waits may report a refusal immediately but cannot send/persist a
+notice. Reported/completed workers use ordinary completion handling. Child reviewer refusal
+lines name the parent, reviewer and fixed head through the existing wait result path.
+
+No refusal escalation changes the assignment text, brief, report, working-copy files, saved
+candidate policy, approval, fixed reviewer target, pending fix obligations or round budget.
+It never kills/removes a terminal, allocates a copy or starts a replacement. Generated rules
+require the coordinator to pass the refusal verbatim to the person and never relaunch on
+another provider on its own; only the person decides on explicit manual relaunch.
+
+The fake Core serializes complete world read-modify-write transactions (including get/read),
+not just atomic file replacement, so concurrent fixture readers cannot undo a confirmed
+kill/removal. This strengthens the fixture without weakening production stop guards.

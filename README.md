@@ -493,6 +493,33 @@ Claude profile.
   merged-task automatic finish described above. Only explicit PR discovery may publish
   the verified PR URL as terminal metadata (see below).
 
+### Policy/content refusals need a person
+
+A policy/content refusal is **not** a transient network error. For a current stopped
+diagnostic such as `Codex error: This content was flagged for possible cybersecurity risk`,
+the owning recovery-enabled wait sends at most one notice to preserve work and report the
+refusal, **not** to retry or rephrase the request. If the refusal persists it returns
+needs-a-person (exit 7), with the task, provider and complete diagnostic in one line.
+An earlier continuation counts toward that allowance. Re-entering wait or a working flicker
+cannot grant another notice or automatic quota/context replacement for the unresolved refusal.
+
+Crew never automatically switches providers or relaunches because of a refusal. The
+coordinator must pass the refusal verbatim to the person and **must not relaunch on another
+provider on its own**. The person decides; existing explicit `crew relaunch <id> --agent ...`
+remains available. No provider preference-order setting is added. Task/copy/source state,
+saved dispatch, approval, reviewer head and fix budgets are unchanged by escalation.
+
+Full/plain status exposes passive `policyRefusal` and `needsPerson` facts; raw JSON preserves
+the exact diagnostic, while console control characters are visibly escaped rather than
+executed. Provider names come from the reported diagnostic or recorded launch; ambiguous
+upstreams are unknown, not guessed from quota configuration. Current supported examples are
+in `docs/fixtures/policy-refusals.json`. Quoted/fenced examples, old refusal text while working
+and a refusal superseded by a newer network diagnostic are not current refusal evidence.
+Genuine questions/permissions require a person without an automatic answer. Non-owner and
+no-fallback waits can report refusals but cannot send notices or persist recovery actions;
+status never sends a notice and fleet v1 adds no reads or fields. Ordinary network retry
+intervals and quota/login handovers remain unchanged for tasks without an unresolved refusal.
+
 ### Fresh context, same task
 
 `crew config context-limit` shows the limit (default **100%**); the owner can set a finite
@@ -510,11 +537,15 @@ for arbitrary customized agent footers; a renderer that does not publish that ev
 not renew automatically.
 
 Renewal retains the exact copy, unpublished commits, ignored output and all task metadata.
-Busy uncommitted source defers until positive idle/done evidence. Git operations/locks,
+Busy uncommitted source defers until positive idle/done evidence rechecked after Git
+inspection immediately before stopping. Git operations/locks,
 unknown ownership or an unconfirmed stop never authorize another writer. Dirt appearing
 while a busy clean worker stops needs a person. A durable `tasks/<id>/takeover-<nonce>.md`
 links the original brief, latest report, canonical task/packet references and recorded PR
-facts, and contains branch/HEAD, commits and dirty-file inventory. The replacement receives
+facts, and contains branch/HEAD, commits, dirty-file inventory and chronological coordinator
+follow-ups. `crew tell` persists full messages and delivery receipts before sending, so
+approvals and revised requirements survive renewal. Legacy tasks with follow-up counts but
+missing canonical message text need a person instead of renewing with obsolete instructions. The replacement receives
 only a short read-the-brief instruction, preserving long Unicode inputs outside Core's
 command transport. Immediate repeated overflow without healthy context or a new commit
 needs a person rather than a renewal loop.

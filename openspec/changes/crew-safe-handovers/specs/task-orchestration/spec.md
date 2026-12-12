@@ -45,19 +45,24 @@ Tasks without placement metadata SHALL retain combined inheritance and remain re
 
 ## ADDED Requirements
 
-### Requirement: Context and provider handovers are visible as passive facts and wait events
+### Requirement: Context handovers and refusal escalations are visible as passive facts and wait events
 
-Plain status and wait SHALL expose one concise task-qualified line for pending, completed or blocked context/provider handovers. Full JSON SHALL add usage, configured limit and saved handover facts; fleet v1 SHALL remain unchanged. Default wait SHALL wake on a new handover event without repeating unchanged notices; --all SHALL retain its original terminal/report barrier. Status observation SHALL not initiate recovery.
+Plain status and wait SHALL expose task-qualified context handover and refusal escalation lines. Full JSON SHALL add context/handover/refusal facts; fleet v1 SHALL remain unchanged. Default wait SHALL wake on new handover or person-needed events; --all SHALL retain its task barrier. Status SHALL not initiate recovery. Refusal lines SHALL name task, provider and verbatim diagnostic; controls MAY be escaped for safe single-line display while raw JSON retains the exact text.
 
-#### Scenario: Renewal or refusal handover occurs
+#### Scenario: Context renewal occurs
 
-- **WHEN** an owning wait safely renews context or transfers a provider-refused task
+- **WHEN** an owning wait safely renews context
 - **THEN** it names the task, cause and replacement in one event line and returns without waiting for unrelated tasks
 
 #### Scenario: Handover is unsafe
 
-- **WHEN** dirty busy work, unknown evidence, exhausted providers or an unconfirmed stop prevents takeover
+- **WHEN** dirty busy work, unknown evidence or an unconfirmed stop prevents context takeover
 - **THEN** wait/status expose one reason, retain work and do not report a successful replacement
+
+#### Scenario: Policy refusal requires a person
+
+- **WHEN** a refusal persists after at most one notice
+- **THEN** wait returns needs-a-person with the task, provider and full verbatim diagnostic in one line, status exposes the same facts, and neither command automatically relaunches the worker
 
 #### Scenario: Inspector reads context status
 

@@ -1018,6 +1018,11 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   line; pass that on to the person. \`crew relaunch <id> [--agent ...]\` does the same by hand.
 - \`crew wait\` tells a worker stopped on a provider or network error to continue, then hands the task over if that does not help.
   It reports each action in a line; pass it on to the person afterwards rather than asking them to resume the worker.
+- A policy/content refusal is not a transient network error. Crew may send at most one notice
+  to preserve/report work, then marks continued refusal as needing a person. Pass the task,
+  provider and verbatim refusal to the person; never relaunch on another provider on your own.
+  The person decides whether to use \`crew relaunch <id> --agent ...\`. Do not rephrase a refused
+  request to evade policy, and do not answer genuine permission/trust questions automatically.
 - The owner can set \`crew config context-limit <positive-percent>\` (default 100). Recovery-enabled
   wait renews strictly over-limit sessions of the same saved profile in the same copy, without
   consuming quota fallback. Only recognized current harness status lines count; unknown is not full.
@@ -2643,14 +2648,14 @@ function takeoverGit(folder) {
 
 function takeoverBrief(h, task, facts, brief) {
   const available = file => typeof file === 'string' && fs.existsSync(file) ? `${file} (available; read the canonical file)` : `${file ?? 'not recorded'} (missing)`;
-  fs.writeFileSync(brief, `# Context takeover: ${task.id}\n\nContinue the unchanged assignment in the same working copy; do not start over.\nRead the original brief and latest report first. Keep all safety, tool and permission settings.\n\nOriginal brief: ${available(task.brief)}\nLatest report: ${available(task.report)}\nCanonical task record (all review/rework packet references and optional obligations): ${slash(taskFile(h, task.id))}\n\n## Original task\n\n${task.task}\n\n## Continuity\n\nRecorded PR: ${task.pr ?? 'missing'} (recorded only; not freshly verified)\nSaved PR facts: ${JSON.stringify(task.prFacts ?? null)} (may be stale)\nFixed review head: ${task.reviewHead ?? 'not a reviewer / not recorded'}\nReview target: ${task.reviews ?? 'not recorded'}\nLocal branch: ${facts.branch ?? 'detached'}\nLocal HEAD: ${facts.head}\n\n## Recent commits (includes unpublished work)\n\n${facts.commits}\n## Git status and dirty-file inventory\n\n${JSON.stringify(facts.files, null, 2)}\n\nIgnored output is retained, not inventoried or removed. Missing evidence is unknown, not permission to change scope.\n\n## Saved assignment and obligations at takeover\n\nThe full record below preserves canonical references, approval and optional future metadata without truncation.\n\n${JSON.stringify(task, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+  fs.writeFileSync(brief, `# Context takeover: ${task.id}\n\nContinue the unchanged assignment in the same working copy; do not start over.\nRead the original brief and latest report first. Keep all safety, tool and permission settings.\n\nOriginal brief: ${available(task.brief)}\nLatest report: ${available(task.report)}\nCanonical task record (all review/rework packet references and optional obligations): ${slash(taskFile(h, task.id))}\n\n## Coordinator follow-ups (canonical, chronological)\n\nApply these instructions in order; later approvals, requirements and rework can supersede the original task. Delivery receipts distinguish sent from pending/unconfirmed messages; ask a person if an unconfirmed instruction is ambiguous.\n\n${(task.coordinatorMessages ?? []).map(item => `### ${item.at} — ${item.delivery}\n${item.text}`).join('\n\n') || 'No coordinator follow-ups recorded.'}\n\n## Original task\n\n${task.task}\n\n## Continuity\n\nRecorded PR: ${task.pr ?? 'missing'} (recorded only; not freshly verified)\nSaved PR facts: ${JSON.stringify(task.prFacts ?? null)} (may be stale)\nFixed review head: ${task.reviewHead ?? 'not a reviewer / not recorded'}\nReview target: ${task.reviews ?? 'not recorded'}\nLocal branch: ${facts.branch ?? 'detached'}\nLocal HEAD: ${facts.head}\n\n## Recent commits (includes unpublished work)\n\n${facts.commits}\n## Git status and dirty-file inventory\n\n${JSON.stringify(facts.files, null, 2)}\n\nIgnored output is retained, not inventoried or removed. Missing evidence is unknown, not permission to change scope.\n\n## Saved assignment and obligations at takeover\n\nThe full record below preserves canonical references, approval and optional future metadata without truncation.\n\n${JSON.stringify(task, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
 }
 
 // Context renewal is intentionally independent of quota fallback/manual relaunch.
 // All stop/start decisions are serialized with launch publication and task writes.
 function renewContext(h, observedTask, limit) {
   return taskTransaction(h, observedTask.id, current => {
-    if (!sameWorker(current, observedTask) || current.state !== 'working' || !ownerState(h).mine) return null;
+    if (!sameWorker(current, observedTask) || current.state !== 'working' || !ownerState(h).mine || activePolicyRefusal(current)) return null;
     let task = current;
     const store = value => { task = value; writeJson(taskFile(h, task.id), { ...task, updated: now() }); };
     const previous = task.handover;
@@ -2670,6 +2675,7 @@ function renewContext(h, observedTask, limit) {
         || task.terminalLaunches.some(item => !item.address && !item.cancelled)) return record('pending', 'current launch authority is unavailable or ambiguous');
     const holders = otherTerminalsIn(task.worktree, task.terminal);
     if (holders === null || holders.length) return record('pending', 'another terminal holds the copy or Core inventory is unavailable');
+    if ((task.tells ?? 0) > (task.coordinatorMessages?.length ?? 0)) return record('blocked', 'legacy coordinator follow-up text is unavailable; a person must supply canonical instructions');
     const before = takeoverGit(task.worktree);
     if (before.error) return record('pending', before.error);
     const idle = ['idle', 'done'].includes(live.t.status.state);
@@ -2691,7 +2697,15 @@ function renewContext(h, observedTask, limit) {
     if (confirmed.t.labels?.['crew.launch'] !== intent.nonce || !sameLaunchDirectory(confirmed.t.cwd, task.worktree)) return record('pending', 'current launch identity changed before stop');
     const preStop = takeoverGit(task.worktree);
     if (preStop.error) return record('pending', preStop.error);
-    const idleAtStop = ['idle', 'done'].includes(confirmed.t.status.state);
+    // Git inspection can take tens of seconds. The dirty-work exception must
+    // use a fresh Core observation AFTER it, not the idle state from before it.
+    const atStop = probe(task.terminal);
+    const atStopUsage = contextUsage(task, atStop.t);
+    if (atStop.state !== 'live' || atStopUsage === null || atStopUsage <= limit) return record('pending', 'current Core state/context changed during Git inspection; nothing was stopped');
+    if (atStop.t.labels?.['crew.launch'] !== intent.nonce || atStop.t.labels?.['crew.task'] !== task.id
+        || atStop.t.labels?.['crew.home'] !== h.config.tag || !sameLaunchDirectory(atStop.t.cwd, task.worktree)) return record('pending', 'current launch identity changed during Git inspection');
+    usage = atStopUsage;
+    const idleAtStop = ['idle', 'done'].includes(atStop.t.status.state);
     if (preStop.files.length && !idleAtStop) return record('pending', 'busy worker has uncommitted source; waiting for positive idle/done evidence');
     if (!ownerState(h).mine) return null;
     const brief = slash(path.join(taskDir(h, task.id), `takeover-${randomUUID()}.md`));
@@ -2731,6 +2745,81 @@ function rememberHealthyContext(h, task, usage, limit) {
   lockedTaskTransaction(h, task.id, latest => {
     if (sameWorker(latest, task)) writeJson(taskFile(h, task.id), { ...latest, contextRenewal: { ...latest.contextRenewal, healthy: true }, updated: now() });
   }, { observation: true });
+}
+
+// A refusal is a human decision, never a fallback-selection signal. Keep the
+// exact terminal diagnostic as evidence; strip SGR only for classification.
+const POLICY_REFUSAL = /this content was flagged for possible cybersecurity risk|\b(?:content_policy_violation|content_filter|policy_violation)\b|\b(?:safety|content) policy (?:refusal|violation)\b|\brequest (?:was |is )?(?:blocked|rejected) (?:by|due to) (?:the )?(?:safety|content) (?:policy|filter)\b|\b(?:cannot|can['’]t|will not|won['’]t) (?:assist|help|comply)\b.{0,200}\b(?:policy|safety)\b/i;
+const PERSON_PROMPT = /^(?:allow (?:this|the)\b.*\?|(?:do you |would you like to )?trust (?:this|the|these)\b.*\?|permission (?:required|requested)\b)/i;
+const DIAGNOSTIC = /^(?:codex error:|api error:|(?:(?:provider|anthropic|openai|claude) )?error:|this content was flagged for possible cybersecurity risk|i (?:cannot|can['’]t|will not|won['’]t) (?:assist|help|comply)\b)/i;
+export function policyDiagnostic(task, screen) {
+  let fenced = false;
+  const lines = String(screen).split(/\r?\n/).map(text => {
+    const plain = text.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (/^(?:```|~~~)/.test(plain)) { fenced = !fenced; return null; }
+    return fenced ? null : { text, plain };
+  });
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i]) continue;
+    const { text, plain } = lines[i];
+    if (PERSON_PROMPT.test(plain)) return { kind: 'person', text };
+    if (!DIAGNOSTIC.test(plain)) continue;
+    if (!POLICY_REFUSAL.test(plain)) return null; // newer network error beats old refusal
+    const prefix = task.launch?.model?.includes('/') ? task.launch.model.split('/')[0] : null;
+    const providers = { 'openai-codex': 'openai', openai: 'openai', anthropic: 'anthropic', 'github-copilot': 'github-copilot', xai: 'xai', zai: 'zai' };
+    const provider = /^codex error:/i.test(plain) ? 'openai' : providers[prefix] ?? (!prefix && task.agent === 'claude' ? 'anthropic' : 'unknown');
+    return { kind: 'refusal', provider, text };
+  }
+  return null;
+}
+function stoppedPolicyDiagnostic(task, core) {
+  if (core?.state !== 'live' || !['idle', 'done', 'error', 'blocked'].includes(core.status?.state)) return null;
+  if (/permission|question|trust/i.test(core.status.kind ?? '') || PERSON_PROMPT.test(core.status.msg ?? '')) {
+    return { kind: 'person', text: core.status.msg ?? core.status.kind };
+  }
+  const read = hc(['read', task.terminal, '--lines', '40']);
+  const diagnostic = read.code === 0 ? policyDiagnostic(task, read.stdout) : null;
+  return diagnostic && core.status.state === 'blocked' ? { ...diagnostic, noNotice: true } : diagnostic;
+}
+const activePolicyRefusal = task => task.state === 'working' && task.policyRefusal?.terminal === task.terminal
+  && task.policyRefusal.relaunched === task.relaunched && task.policyRefusal.told === task.told ? task.policyRefusal : null;
+// One console line without truncating/rewriting printable refusal prose. Raw JSON
+// retains controls verbatim; console rendering must not execute terminal escapes.
+const literalLine = text => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+  character => `\\u${character.codePointAt(0).toString(16).padStart(4, '0')}`);
+const refusalLine = fact => `policy/content refusal [provider ${literalLine(fact.provider)}]: ${literalLine(fact.text)}`;
+
+function observePolicyRefusal(h, task, diagnostic, observed, enabled) {
+  if (!enabled) return { blocked: refusalLine(diagnostic) };
+  // Hold this task's writer through the one send, excluding manual replacement
+  // and concurrent waits. Reserve the allowance BEFORE Core: lost acknowledgements
+  // and interrupted writers cannot grant a second notice.
+  return lockedTaskTransaction(h, task.id, current => {
+    if (!sameWorker(current, task) || current.told !== task.told || !ownerState(h).mine) return { superseded: true };
+    const previous = activePolicyRefusal(current);
+    if (previous?.state === 'needs-person') return { blocked: refusalLine(previous) };
+    if (previous && observed.checks < 2) return {};
+    const recovery = current.recovery?.terminal === task.terminal ? current.recovery : null;
+    const used = previous || recovery?.errors > 0 || recovery?.idleNudged || diagnostic.noNotice;
+    const at = now();
+    const fact = { cause: 'policy-refusal', terminal: task.terminal, relaunched: task.relaunched, told: task.told,
+      provider: diagnostic.provider, text: diagnostic.text, firstText: previous?.firstText ?? diagnostic.text, firstAt: previous?.firstAt ?? at,
+      at, state: used ? 'needs-person' : 'notified',
+      noticeAttempted: Boolean(previous?.noticeAttempted || !used), priorContinuation: Boolean(recovery?.errors > 0 || recovery?.idleNudged) };
+    const history = !previous && current.policyRefusal ? [...(current.policyRefusals ?? []), current.policyRefusal] : current.policyRefusals;
+    const persist = latest => writeJson(taskFile(h, task.id), { ...latest, ...(history ? { policyRefusals: history } : {}), policyRefusal: fact, updated: now() });
+    if (used) { persist(current); return { blocked: refusalLine(fact) }; }
+    persist({ ...current, nudges: [...(current.nudges ?? []), { at, kind: 'policy', why: diagnostic.text, terminal: task.terminal, attempt: 1 }] });
+    const sent = hc(['send', task.terminal, `A policy/content refusal was observed. Do not retry or reformulate the request to bypass it, or switch providers. Preserve your work and report the refusal for the person in ${task.report}; run crew done ${task.id} if your report is complete.`]);
+    observed.checks = 0;
+    const latest = loadTask(h, task.id);
+    if (!sameWorker(latest, task) || latest.told !== task.told) return { superseded: true };
+    if (sent.code !== 0) {
+      fact.state = 'needs-person'; fact.delivery = 'unconfirmed'; persist(latest);
+      return { blocked: refusalLine(fact) };
+    }
+    return {};
+  }, { observation: true }) ?? { superseded: true };
 }
 
 // Recovery is separate from a coordinator follow-up: no task state, report stage or tells
@@ -2965,6 +3054,10 @@ function cmdWait(args) {
         }
         continue;
       }
+      const refusal = activePolicyRefusal(task);
+      if (refusal?.state === 'needs-person' && !fs.existsSync(`${taskFile(h, id)}.lock`) && !fs.existsSync(`${taskFile(h, id)}.lifecycle.lock`)) {
+        blocked.set(id, refusalLine(refusal)); settled.set(id, 'needs a person'); continue;
+      }
       handoverEvent(task);
       if (settled.has(id) || !flags.all && events.length) continue;
       // Every few seconds ask Core whether the terminal still exists; a worker that is gone
@@ -2980,6 +3073,21 @@ function cmdWait(args) {
       const observed = previous?.terminal === task.terminal && previous.state === state
         ? { ...previous, checks: previous.checks + 1 } : { terminal: task.terminal, state, since: Date.now(), checks: 1 };
       observations.set(id, observed);
+      const diagnostic = stoppedPolicyDiagnostic(task, t);
+      // A slow screen read can span done/tell/relaunch just like a Core probe.
+      const latest = loadTask(h, id);
+      if (!sameWorker(latest, task) || latest.told !== task.told || fs.existsSync(`${taskFile(h, id)}.lock`)) continue;
+      if (diagnostic?.kind === 'person') {
+        blocked.set(id, literalLine(diagnostic.text)); settled.set(id, 'needs a person'); continue;
+      }
+      if (diagnostic?.kind === 'refusal' || refusal) {
+        // Unresolved refusal cannot fall into quota, context, crash or network
+        // handover merely because its screen/state later changes.
+        if (refusal && (seen === 'unknown' || state === 'working')) continue;
+        const result = observePolicyRefusal(h, task, diagnostic?.kind === 'refusal' ? diagnostic : refusal, observed, handover);
+        if (result.blocked) { blocked.set(id, result.blocked); settled.set(id, 'needs a person'); }
+        continue;
+      }
       const usage = contextUsage(task, t);
       if (handover) rememberHealthyContext(h, task, usage, contextLimit);
       if (seen === 'unknown') {
@@ -3952,7 +4060,8 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
 }
 
 // --- follow-ups, review and delivery ------------------------------------------------
-// tell: one more round with the same worker, which still has everything in its head.
+// tell: persist canonical follow-ups before delivery; a later fresh session must
+// not rely on messages that existed only in the previous worker's context.
 function cmdTell(args) {
   const h = home();
   requireOwner(h);
@@ -3979,16 +4088,19 @@ function sendTaskTell(h, task, message, rework = false) {
   const text = `Message from the coordinator about task ${id}: ${message}\nWhen you have dealt with it, rewrite ${task.report} so it holds the complete, current result, then run \`crew done ${id}\` again and stop.`;
   // The task is open again BEFORE the message goes out, so a fast worker's new report is
   // never overwritten by this command.
-  const told = now();
+  const told = now(), entry = { id: randomUUID(), at: now(), terminal: task.terminal, message, text, rework: Boolean(rework), delivery: 'pending' };
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker(current, task) || current.state !== task.state || current.reported !== task.reported || current.told !== task.told) no('worker or report changed; nothing was sent');
-    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1, updated: now() });
+    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1,
+      coordinatorMessages: [...(current.coordinatorMessages ?? []), entry], updated: now() });
   }, { waitMs: 10000 });
   const sent = hc(['send', task.terminal, text]);
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker({ ...current, state: task.state }, task) || current.told !== told) return;
-    if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
-    if (sent.code === 0 && rework) writeJson(taskFile(h, id), { ...current, reworks: (current.reworks ?? 0) + 1, updated: now() });
+    writeJson(taskFile(h, id), { ...current,
+      ...(sent.code !== 0 && current.state === 'working' ? { state: task.state } : {}),
+      ...(sent.code === 0 && rework ? { reworks: (current.reworks ?? 0) + 1 } : {}),
+      coordinatorMessages: (current.coordinatorMessages ?? []).map(item => item.id === entry.id ? { ...item, delivery: sent.code === 0 ? 'sent' : 'unconfirmed' } : item), updated: now() });
   }, { waitMs: 10000 });
   if (sent.code !== 0) no(`Core did not deliver the message to terminal ${task.terminal}: ${lastLine(sent.stderr || sent.stdout)}`, 4);
 }
@@ -5210,6 +5322,9 @@ function cmdStatus(args) {
   const records = known.filter(t => (all || t.state !== 'closed') && !(t.copyToReturn && slotReuser(known, t)));
   const tasks = records.map(t => {
     const core = ['closed', 'failed'].includes(t.state) ? null : terminal(t.terminal);
+    const active = activePolicyRefusal(t);
+    const diagnostic = !active && t.state === 'working' ? stoppedPolicyDiagnostic(t, core) : null;
+    const refusal = active ?? (diagnostic?.kind === 'refusal' ? { ...diagnostic, terminal: t.terminal, state: 'observed' } : null);
     return { id: t.id, state: t.state, kind: t.kind, agent: t.agent, launch: t.launch ? { ...t.launch, label: pickLabel(t.launch) } : null, standby: (t.chain ?? []).map(pickLabel),
       standbyStatus: (t.chain ?? []).map(c => { const fact = t.candidateChecks?.facts?.[pickKey(c)]; return { ...c, label: pickLabel(c), status: fact?.status ?? 'unknown', note: fact?.note ?? 'no recorded reading', remaining: fact?.remaining ?? null, passedOver: Boolean(fact && !['ok', 'unknown'].includes(fact.status)), checkedAt: t.candidateChecks?.checkedAt ?? null }; }), fallbacks: t.fallbacks ?? [], project: t.project, terminal: t.terminal,
       core: core ? { state: core.state, agent: core.status?.app ?? null, status: core.status?.state ?? null } : null,
@@ -5217,6 +5332,8 @@ function cmdStatus(args) {
       recovery: t.recovery?.terminal === t.terminal ? t.recovery : null,
       context: { usage: contextUsage(t, core), limit: h.config.contextLimit ?? 100 },
       handover: t.handover ?? null, contextRenewals: t.contextRenewals ?? [],
+      policyRefusal: refusal ? { ...refusal, active: true } : t.policyRefusal ? { ...t.policyRefusal, active: false } : null, policyRefusals: t.policyRefusals ?? [],
+      needsPerson: Boolean(refusal && refusal.state !== 'notified'),
       report: fs.existsSync(t.report) ? t.report : null, pr: t.pr ?? null, error: t.error ?? null, elapsedSeconds: taskElapsedSeconds(t, currentTime),
       deliveryKind: t.kind === 'ship' ? t.gate ? 'gate' : t.workflow ? 'workflow' : 'plain' : null,
       ...(t.workflow ? { workflow: t.workflow, stage: t.stage ?? null } : {}),
@@ -5238,6 +5355,7 @@ function cmdStatus(args) {
   // A workflow task's stage is what its last report said it is; GitHub is not asked here.
   const stageOf = t => (!t.stage ? '' : t.stage === 'plan' && t.state === 'reported' ? ' (plan awaiting approval)' : ` (${t.stage})`);
   for (const t of tasks) console.log(`${t.id}\t${t.state}${stageOf(t)}\t${t.kind}/${t.launch?.label ?? t.agent}${t.fallbacks.length ? ` (after ${t.fallbacks.map(f => f.from).join(', ')})` : ''}\t${t.project}\t${t.terminal ?? '-'}${t.core ? ` (${t.core.status ?? t.core.state}${t.core.status === 'error' ? `; told to continue ${t.continuations} ${t.continuations === 1 ? 'time' : 'times'}` : ''})` : ''}\t${formatDuration(t.elapsedSeconds)}${t.pr ? `\t${t.pr}` : ''}${t.error ? `\t${t.error}` : ''}${t.reviewVerdict?.needsReview ? '\tneeds another review' : ''}${t.copyToReturn ? `\tworking copy still to be returned, ${t.copyToReturn.pending ? `waits: ${t.copyToReturn.pending}${t.copyToReturn.heldBy ? `; held by ${t.copyToReturn.heldBy}` : ''}` : t.copyToReturn.heldBy ? `held by ${t.copyToReturn.heldBy}` : t.copyToReturn.kept ? `waits: ${t.copyToReturn.kept} (crew finish ${t.id} --force discards it)` : t.copyToReturn.free ? 'free now (returned at the next crew start or finish)' : 'Core did not say who holds it'}` : ''}`);
+  for (const t of tasks) if (t.policyRefusal?.active) console.log(`${t.id}: ${t.needsPerson ? 'needs a person' : 'notice sent; awaiting report'} - ${refusalLine(t.policyRefusal)}`);
   for (const t of tasks) if (t.context.usage !== null || t.handover) console.log(`${t.id}: context ${t.context.usage === null ? 'unknown' : `${t.context.usage}%`}, limit ${t.context.limit}%${t.handover ? `; handover ${t.handover.state}: ${eventLine(t.handover.reason)}` : ''}`);
   if (waiting) console.log(`${waiting} working ${waiting === 1 ? 'copy' : 'copies'} of finished tasks still to be returned (crew status --all)`);
 }
@@ -5281,12 +5399,15 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
       re-enter wait while work remains; automatic ships observe CI results, not required-check readiness
       CREW_NO_FALLBACK=1 also disables recovery and hand-over; questions/permissions need a person even with candidates left; ended terminals fail without hand-over
+      policy/content refusal: at most one preserve/report notice, then needs a person with task, provider and verbatim diagnostic; never automatic provider switching
+      only the person decides on explicit crew relaunch <id> --agent ...; task/copy/refusal context stay retained
   crew status [--all] [--json]             tasks, terminals, PR links and elapsed time; --all also shows why finished copies wait
   crew status --json --discover-prs       versioned GitHub read-only PR lookup; caches verified lifecycle facts
   crew status --json --view fleet         minimal v1 fleet, PR-lifetime history; optional --discover-prs
       JSON: elapsedSeconds, recorded deliveryKind (gate/workflow/plain, null for non-ships), standby labels and standbyStatus with recorded skip reasons; no quota refresh
       recovery: current Core errors and continuation counts; JSON includes nudges history and the active recovery record; no messages sent
       context: recognized current status usage/limit and handover facts; fleet stays minimal; status never renews workers
+      policyRefusal/needsPerson: passive exact refusal facts; console escapes controls, JSON retains raw text; status never sends notices
       owner wait renews strictly above context-limit in the same copy; busy dirty work defers, unknown evidence never launches a writer
   crew stop <id> [--force]                 ask the worker to leave
   crew keep <id>                          opt this task out of automatic finish
