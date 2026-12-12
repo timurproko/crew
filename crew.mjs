@@ -939,8 +939,12 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
      delivered depends on the project: see "Code changes".
    - Independent tasks may be spawned one after another without waiting; they run together.
    - Who does it is crew's choice unless the person said otherwise: see "Who does the work".
-2. \`crew wait <id> [<id>...]\` returns each worker's report. For implementation, start review
-   at once as below; do not wait for CI or the delivery bot.
+2. \`crew wait <id> [<id>...]\` observes reports and reviews. Keep a wait active while work is
+   outstanding; handle each result and immediately wait again, rather than asking the person
+   for a status prompt. For implementation, start review at once; do not wait for CI or the delivery bot.
+   Add \`--auto-review\` to ship spawn to review each observed pushed head while its author
+   continues. \`crew review <id>\` also explicitly reviews a working task's pushed PR head.
+   One reviewer runs per task; newer pushes coalesce. No active wait means no automatic push detection.
 3. Tell the person the result in your own words. Do not paste the whole report unless asked.
 4. \`crew finish <id>\` stops the worker and removes its terminal and working copy.
    Finish only after the person has their answer; never finish a task that is still working
@@ -1982,7 +1986,7 @@ const branchOf = task => task.branch ?? `crew/${task.id}`;
 function cmdSpawn(args) {
   const h = home();
   requireOwner(h, 'spawn work');
-  const { flags, rest } = takeFlags(args, ['project', 'kind', 'type', 'task-file', ...PICK_FLAGS], ['no-fallback']);
+  const { flags, rest } = takeFlags(args, ['project', 'kind', 'type', 'task-file', ...PICK_FLAGS], ['no-fallback', 'auto-review']);
   const opts = { kind: flags.kind ?? 'scout', project: flags.project, ...(flags.type !== undefined ? { type: flags.type } : {}) };
   const [id, ...words] = rest;
   let task = words.join(' ').trim();
@@ -1995,12 +1999,14 @@ function cmdSpawn(args) {
   requireProjectName(opts.project);
   if (!validId(id) || !task) refuse(`Usage: crew spawn <id> --project <name> [--kind scout|ship] [--type feature|fix|...] ${PICK_USAGE} "<task>"`);
   if (!['scout', 'ship'].includes(opts.kind)) refuse(`Unknown kind: ${opts.kind}`);
+  if (flags['auto-review'] && opts.kind !== 'ship') refuse('--auto-review requires --kind ship.');
   if (opts.type !== undefined && (opts.kind !== 'ship' || !BRANCH_TYPES.includes(opts.type))) refuse(opts.kind !== 'ship' ? 'Only a ship task has a branch, so only it takes --type.' : `Unknown type: ${opts.type}. Known: ${BRANCH_TYPES.join(', ')}`);
   // Checked before anything is created: an unknown agent or a bad profile makes no task.
   if (flags.agent !== undefined && !AGENTS[flags.agent]) refuse(`Unknown agent: ${flags.agent}. Known: ${Object.keys(AGENTS).join(', ')}`);
   const project = registeredProject(h, opts.project) ?? refuse(`Unknown project: ${opts.project}. See \`crew project list\`.`);
   if (fs.existsSync(taskDir(h, id))) refuse(`Task ${id} already exists.`);
-  launchWorker(h, { id, opts, chosen: chooseWorker(h, opts.kind, flags, 'a1', opts.project), project, task });
+  launchWorker(h, { id, opts, chosen: chooseWorker(h, opts.kind, flags, 'a1', opts.project), project, task,
+    extra: flags['auto-review'] ? { autoReview: true } : {} });
 }
 const PICK_USAGE = `[--agent ${Object.keys(AGENTS).join('|')}] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]`;
 
@@ -2405,6 +2411,13 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
       : run('git', ['-C', project.path, 'worktree', 'add', '--detach', worktree, 'HEAD']);
     if (wt.code !== 0) failed(wt.stderr.trim(), Boolean(wt.error));
   }
+  if (record.reviews && reviewSha(record.reviewHead)) {
+    const git = (...args) => run('git', ['-C', worktree, ...args], { timeout: 10000 });
+    if (git('cat-file', '-e', `${record.reviewHead}^{commit}`).code !== 0) {
+      git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', project.path, record.reviewHead);
+      if (git('cat-file', '-e', `${record.reviewHead}^{commit}`).code !== 0) failed('the isolated copy cannot read the exact review head');
+    }
+  }
   if (intent) fs.writeFileSync(intent, `${task.trim()}\n`);
   // Frozen at reservation: newer settings or copy signals cannot reclassify this task.
   const workflow = record.workflow === 'delivery';
@@ -2671,10 +2684,11 @@ function cmdWait(args) {
   ids.forEach(id => loadTask(h, id));
   const autoNotices = new Map();
   autoFinishShips(h, ids, autoNotices);
+  autoReviewTasks(h, ids);
   const deadline = Date.now() + timeout * 1000, settled = new Map(), blocked = new Map();
   while (settled.size < ids.length && Date.now() < deadline) {
     const check = Date.now() >= nextCheck;
-    if (check) { nextCheck = Date.now() + timing.check; autoFinishShips(h, ids, autoNotices); }
+    if (check) { nextCheck = Date.now() + timing.check; autoFinishShips(h, ids, autoNotices); autoReviewTasks(h, ids); }
     for (const id of ids) {
       if (settled.has(id)) continue;
       const task = loadTask(h, id);
@@ -3675,10 +3689,23 @@ function cmdReview(args) {
   const { flags, rest } = takeFlags(args, PICK_FLAGS, ['no-fallback']);
   const id = rest[0];
   if (!id) refuse(`Usage: crew review <id> ${PICK_USAGE}`);
+  loadTask(h, id);
+  return withReviewLock(h, id, () => startReview(h, id, flags));
+}
+function withReviewLock(h, id, action, observation = false) {
+  return withOwnedProcessLock(path.join(taskDir(h, id), 'review.lock'), action, { observation, waitMs: 10000,
+    busyMessage: `review-busy: ${id}; another command is scheduling its reviewer.`, busyCode: 6 });
+}
+function activeReview(h, id) {
+  return allTasks(h).find(t => t.reviews === id && ['preparing', 'working'].includes(t.state));
+}
+function startReview(h, id, flags = {}, expectedHead = null) {
   if (flags.agent !== undefined && !AGENTS[flags.agent]) refuse(`Unknown agent: ${flags.agent}. Known: ${Object.keys(AGENTS).join(', ')}`);
   const task = loadTask(h, id);
   if (task.kind !== 'ship' || task.selfFix) refuse(`Task ${id} is not a ship task of a project; only those have a branch to review.`);
-  if (task.state !== 'reported') refuse(`Task ${id} is ${task.state}; review it after its worker reported.`);
+  if (!['working', 'reported'].includes(task.state)) refuse(`Task ${id} is ${task.state}; review working or reported ships.`);
+  const active = activeReview(h, id);
+  if (active) { console.log(`review ${id}: already running as ${active.id} at ${active.reviewHead ?? 'its reserved head'}`); return active.id; }
   const project = registeredProject(h, task.project) ?? refuse(`Unknown project: ${task.project}.`);
   const opts = { kind: 'scout', project: task.project }, workerSpace = resolveWorkerSpace(h, task);
   // Without a choice and without a review chain in the configuration: CREW_REVIEW_AGENT, else the author's agent.
@@ -3689,6 +3716,9 @@ function cmdReview(args) {
   const known = {};
   const reviewHead = pullRequestReviewHead(task, known), target = reviewHead ?? branchOf(task);
   if (!reviewSha(reviewHead)) refuse(`Task ${id} has no verifiable fixed head to review.`, 6);
+  if (expectedHead && reviewHead !== expectedHead) return null;
+  const current = loadTask(h, id);
+  if (current.state !== task.state || current.terminal !== task.terminal || current.told !== task.told) refuse(`Task ${id} changed before review; retry.`, 6);
   const approvedHead = approvedHeadOf(task), approval = approvalCovers(task, approvedHead, reviewHead);
   const reviewBase = task.reviewVerdict?.head ?? approvedHead;
   const coverage = reviewBase === approvedHead ? approval : approvalCovers(task, reviewBase, reviewHead);
@@ -3714,6 +3744,41 @@ function cmdReview(args) {
   publishTaskTerminal(loadTask(h, id), known.pr);
   reviewLabels(h, reviewId);
   console.log(`next: crew wait ${reviewId}; on CHANGES NEEDED: crew tell ${id} --rework "<the defects>", wait, and review again`);
+  return reviewId;
+}
+
+// Optional controller: only the owner waiting observes pushes. Reports do not grant
+// workers coordinator authority, and status never launches reviewers.
+function autoReviewTasks(h, ids) {
+  if (!ownerState(h).mine) return;
+  for (const id of ids) {
+    const task = loadTask(h, id);
+    if (!task.autoReview || task.kind !== 'ship' || task.selfFix || !['working', 'reported'].includes(task.state)
+        || task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(firstReportLine(task)))) continue;
+    withReviewLock(h, id, () => {
+      try {
+        const known = {}, head = pullRequestReviewHead({ ...task, state: 'working' }, known);
+        const saved = lockedTaskTransaction(h, id, current => {
+          if (!sameWorker(current, task) || current.told !== task.told) return false;
+          writeJson(taskFile(h, id), { ...current, reviewWatch: { head, pr: known.pr, error: null }, updated: now() });
+          return true;
+        }, { observation: true });
+        if (!saved || activeReview(h, id)) return;
+        // A terminal/report failure needs attention, not an automatic launch loop.
+        if (allTasks(h).some(t => t.reviews === id && t.reviewHead === head)) return;
+        startReview(h, id, {}, head);
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error;
+        lockedTaskTransaction(h, id, current => {
+          if (!sameWorker(current, task)) return;
+          const reason = error.message.replace(/\s+/g, ' ');
+          if (current.reviewWatch?.error === reason) return;
+          writeJson(taskFile(h, id), { ...current, reviewWatch: { ...current.reviewWatch, error: reason }, updated: now() });
+          console.log(`== ${id}: automatic review unavailable - ${reason}`);
+        }, { observation: true });
+      }
+    }, true);
+  }
 }
 
 // land: hand a finished ship task to the person as a pull request. Merging stays with them.
@@ -3780,41 +3845,39 @@ function reviewHeadOf(task) {
   const r = run('git', ['-C', task.worktree, 'rev-parse', branchOf(task)], { timeout: 2000 });
   return r.code === 0 && /^[a-f0-9]{40,64}$/.test(r.stdout.trim()) ? r.stdout.trim() : null;
 }
-// An open pull request is reviewed at its own head: in a delivery-workflow repository a bot
-// pushes after the worker, so the local branch can be behind it. The ship copy is
-// fast-forwarded to that head; a copy that cannot be is refused. Without a readable open
-// pull request the local head is reviewed, and the staleness rule judges it later.
+// Fetch objects only: never move the author's branch, index or FETCH_HEAD.
+// A working task must prove its published PR; reported manual work retains local fallback.
 function pullRequestReviewHead(task, known) {
   const local = reviewHeadOf(task);
-  let url = reviewPrUrl(task);
-  if (!url) {
-    const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
-    if (found.code !== 0) return local;
-    url = found.stdout.trim();
-  }
-  const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pulls?\/(\d+)\/?$/.exec(url);
-  if (!m) return local;
-  known.pr = canonicalPrUrl(url);
-  const read = gh(['api', '--hostname', m[1], '--method', 'GET', `repos/${m[2]}/${m[3]}/pulls/${m[4]}`], { task, timeout: 2000 });
-  let pr = null;
-  try { if (read.code === 0) pr = JSON.parse(read.stdout); } catch { /* local review fallback */ }
-  const head = pr?.head?.sha;
-  if (pr?.state !== 'open' || pr.merged_at || typeof head !== 'string' || !/^[a-f0-9]{40,64}$/.test(head) || head === local) return local;
-  const git = (...a) => run('git', ['-C', task.worktree, ...a], { githubProject: githubProjectForTask(task), timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-  const where = `The pull request ${url} is at ${head.slice(0, 12)} but the ship copy ${task.worktree} (branch ${branchOf(task)}) is at ${local?.slice(0, 12) ?? 'an unreadable head'}`;
-  if (!local) refuse(`${where}; nothing was reviewed.`);
-  if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-    const fetched = git('fetch', '--quiet', 'origin', `refs/pull/${m[4]}/head`);
-    if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) refuse(`${where}, and its head could not be fetched: ${lastLine(fetched.stderr || fetched.stdout) || 'not found on origin'}. Nothing was reviewed.`);
-  }
-  if (git('merge-base', '--is-ancestor', local, head).code === 0) {
-    const merged = git('merge', '--ff-only', '--quiet', head);
-    if (merged.code !== 0 || reviewHeadOf(task) !== head) refuse(`${where}; the local copy is behind and could not be fast-forwarded: ${lastLine(merged.stderr || merged.stdout) || 'the branch is not checked out there'}. Nothing was reviewed.`);
-    console.log(`crew: fast-forwarded ${branchOf(task)} in the ship copy to the pull request head ${head.slice(0, 12)}`);
+  try {
+    let url = reviewPrUrl(task);
+    if (!url) {
+      const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
+      if (found.code !== 0) throw Error('published PR unavailable');
+      url = found.stdout.trim();
+    }
+    const origin = run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 });
+    // Legacy reported local-only projects have no remote but can still review local work.
+    if (origin.code !== 0 && task.state === 'reported') { known.pr = canonicalPrUrl(url); return local; }
+    const context = taskPullRequest({ ...task, pr: url, report: '' });
+    if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('no verified open PR');
+    const head = context.pr.head.sha;
+    known.pr = context.url;
+    known.head = head;
+    const git = (...args) => run('git', ['-C', task.worktree, ...args], { githubProject: githubProjectForTask(task), timeout: 10000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
+      git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', `refs/pull/${context.number}/head`);
+      if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
+        git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', head);
+        if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) throw Error('exact published head could not be fetched');
+      }
+    }
     return head;
+  } catch (error) {
+    if (task.state === 'reported') return local;
+    refuse(`Task ${task.id}: cannot review its pushed head (${error.message}); nothing was reviewed.`, 6);
   }
-  const ahead = git('merge-base', '--is-ancestor', head, local).code === 0;
-  refuse(`${where}; the local copy is ${ahead ? 'ahead of the pull request: push it first' : 'diverged from the pull request: reconcile them first'}. Nothing was reviewed.`);
 }
 // Existing-PR publication must prove repository and branch identity; the report
 // link is only a locator. This helper does not gate review or poll CI.
@@ -3866,7 +3929,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
   if (!reviewSha(approvedHead) || !reviewSha(head)) return result;
   if (approvedHead === head) return { ...result, covered: true, verified: true, mode: 'delta', reason: 'approved head' };
   if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task), task); run('git', ['-C', task.worktree, 'fetch', '--quiet', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
+    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task), task); run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
   }
   const ancestor = git('merge-base', '--is-ancestor', approvedHead, head);
   if (ancestor.code !== 0) return { ...result, verified: ancestor.code === 1, reason: ancestor.code === 1 ? 'approved head is not an ancestor; full review required' : result.reason };
@@ -3906,7 +3969,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
           if (changed.code === 0 && paths.length && paths.every(p => prefixes.some(prefix => p.startsWith(prefix)))) result.excluded.push(sha);
         } else if (parents.length === 2 && reviewSha(pr.base?.sha)) {
           if (git('cat-file', '-e', `${pr.base.sha}^{commit}`).code !== 0) {
-            run('git', ['-C', task.worktree, 'fetch', '--quiet', 'origin', pr.base.sha], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+            run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', pr.base.sha], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
           }
           if (git('merge-base', '--is-ancestor', parents[1], pr.base.sha).code !== 0) continue;
           const merged = git('merge-tree', '--write-tree', ...parents);
@@ -3940,7 +4003,7 @@ function recordReviewContext(h, reviewer) {
   const report = fs.readFileSync(reviewer.report, 'utf8'), verdict = report.split(/\r?\n/)[0].trim();
   if (!['APPROVE', 'CHANGES NEEDED'].includes(verdict)) return;
   const parent = loadTask(h, reviewer.reviews);
-  if (parent.kind !== 'ship' || parent.selfFix || parent.stage === 'plan' || /^Plan:/i.test(fs.existsSync(parent.report) ? fs.readFileSync(parent.report, 'utf8').trim() : '')) return;
+  if (parent.kind !== 'ship' || parent.selfFix || parent.state === 'reported' && (parent.stage === 'plan' || /^Plan:/i.test(fs.existsSync(parent.report) ? fs.readFileSync(parent.report, 'utf8').trim() : ''))) return;
   const saved = taskTransaction(h, parent.id, current => {
     const changes = current.reviewChanges ?? [];
     const advances = verdict === 'CHANGES NEEDED' && !changes.includes(reviewer.id);
@@ -3955,7 +4018,7 @@ function recordReviewContext(h, reviewer) {
 function recordReviewVerdict(h, task, reviewer, verdict, currentHead, pr) {
   const head = reviewer.reviewHead ?? null;
   const coverage = verdict === 'APPROVE' ? approvalCovers({ ...task, ...(pr ? { pr } : {}) }, head, currentHead) : null;
-  const stale = verdict === 'APPROVE' && !coverage.covered;
+  const stale = verdict === 'APPROVE' ? !coverage.covered : head !== currentHead;
   const reviewVerdict = { verdict, head, currentHead, stale, needsReview: verdict !== 'APPROVE' || stale, at: now(), reviewer: reviewer.id, ...(coverage ? { coverage } : {}), ...(pr ? { pr } : {}) };
   saveTask(h, { ...loadTask(h, reviewer.id), reviewVerdict });
   const approvedHead = verdict === 'APPROVE' && reviewSha(head) ? head : approvedHeadOf(task);
@@ -3988,13 +4051,13 @@ function reviewLabels(h, id, action = 'start') {
     const task = rework || check ? reviewer : loadTask(h, reviewer.reviews);
     if (task.kind !== 'ship' || task.selfFix) return;
     const first = fs.existsSync(task.report) ? fs.readFileSync(task.report, 'utf8').split(/\r?\n/)[0].trim() : '';
-    if (task.stage === 'plan' || /^Plan:/i.test(first)) return;
+    if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(first))) return;
     if (completed) recordReviewVerdict(h, task, reviewer, verdict, reviewHeadOf(task));
     if (check && !task.reviewVerdict) return;
     if (rework && task.reviewVerdict) lockedTaskTransaction(h, id, current => {
       if (current.reviewVerdict) writeJson(taskFile(h, id), { ...current, reviewVerdict: { ...current.reviewVerdict, needsReview: true, invalidated: true } });
     });
-    let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? task.reviewVerdict?.pr ?? (abandon ? reviewer.reviewLabelBefore?.pr : null);
+    let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? reviewer.pr ?? task.reviewVerdict?.pr ?? (abandon ? reviewer.reviewLabelBefore?.pr : null);
     if (!url && rework && run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 }).code !== 0) return;
     if (!url) {
       const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
@@ -4876,7 +4939,8 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew config worker-space --capabilities --json   discover worker-space-local-set v1 (no home needed)
   crew config worker-space --set-local <mode> --home <absolute-home> --json   local worker-space-only preference; no ownership needed
       existing workers never move; reviews and replacements inherit their task's space; connected project names need compatible Herdr
-  crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [who] "<task>"
+  crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
+      --auto-review: owner wait reviews each observed pushed head, one reviewer, newest head wins; no daemon
       or --task-file <UTF-8 file> instead of positional task text (multiline safe)
       PowerShell: crew.ps1 forwards multiline task text without cmd.exe truncation
       who: ${PICK_USAGE}
@@ -4899,7 +4963,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       backlog: only reported scouts move here (not reviewers, except legacy treehouse); ships move at land
   crew done [<id>]                         (worker) my report is written
   crew tell <id> [--rework] "<message>"    send a follow-up; --rework explicitly requests fixes
-  crew review <id> [who]                   review a reported ship in parallel with CI
+  crew review <id> [who]                   review a working ship's pushed head or reported work alongside CI
   crew land <id> [--title "<title>"]       push/open a plain PR, or record the workflow/gate PR
       first land requires a reported worker, existing copy and clean tracked/untracked files; an already-landed PR can return early
       plain PR text uses the first 200 report lines plus attribution; workflow draft/outcome summary is best-effort
