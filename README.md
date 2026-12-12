@@ -683,7 +683,14 @@ without resetting that budget. Repeated polls, reruns and worker replacements do
 another round. Missing or blocked authors retain a prepared packet, not a second writer.
 Delivery intent is saved before send; a crash or ambiguous acknowledgment requires manual
 reconciliation, never blind resend. A final live-generation/permission/head check narrows,
-but cannot eliminate, the last-read/send race between GitHub and Core. Repeated
+but cannot eliminate, the last-read/send race between GitHub and Core.
+Head-covered approval plus green required checks wakes wait once with the exact SHA; proven
+zero requirements produces a distinct “no required checks configured” notice. New pushes,
+pending reruns, explicit rework or lost evidence withdraw the saved notice. Durable notices
+and owner receipts survive restarted waits. FOLLOW-UP counts and the report path stay visible
+for separate backlog work. These are not full mergeability certificates: drafts, review
+requirements and other policy remain GitHub's/person's. Labels remain advisory; Crew neither
+writes a Ready label nor merges or arms auto-merge. The person merges. Repeated
 observations do not duplicate reviews. Plan reports wait for approval rather than automatic
 implementation review. A failed/malformed reviewer needs attention, not an automatic retry loop.
 No daemon runs: keep wait active and immediately re-enter it while work remains; status does

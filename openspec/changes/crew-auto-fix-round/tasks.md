@@ -17,6 +17,6 @@ Implementation prerequisite: PR 40 must be merged and this draft plan approved. 
 
 ## 3. Approval plus green required checks wakes wait without merging
 
-- [ ] 3.1 Publish deduplicated head-qualified approval/green, no-required-checks and attention events with freshness invalidation; auto-fix-events tests cover new pushes, reruns, unknown evidence, manual commands and FOLLOW-UP backlog handoff.
-- [ ] 3.2 Preserve owner/inspector authority, event receipts, settled-ship cleanup and deferred child-review cleanup; targeted automatic-ship-finish, wait-deferred-review-cleanup, reported-wait-no-ci and new event tests pass.
-- [ ] 3.3 Update README, docs/event-loop.md, help and generated coordinator rules with person-only merge authority and advisory-label limits; focused output/template tests pass and Windows/Linux CI runs the full suite. Commit this outcome separately.
+- [x] 3.1 Publish deduplicated head-qualified approval/green, no-required-checks and attention events with freshness invalidation; auto-fix-events tests cover new pushes, reruns, unknown evidence, manual commands and FOLLOW-UP backlog handoff.
+- [x] 3.2 Preserve owner/inspector authority, event receipts, settled-ship cleanup and deferred child-review cleanup; targeted automatic-ship-finish, wait-deferred-review-cleanup, reported-wait-no-ci and new event tests pass.
+- [x] 3.3 Update README, docs/event-loop.md, help and generated coordinator rules with person-only merge authority and advisory-label limits; focused output/template tests pass and Windows/Linux CI runs the full suite. Commit this outcome separately.

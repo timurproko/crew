@@ -599,7 +599,7 @@ const parse = JSON.parse; JSON.parse = (...args) => {
   f.status(other); shown = JSON.parse(f.call(['agents', '--json']).out); assert.equal(shown.candidates[0].model, '123'); assert.equal(shown.candidates[0].floor, 50);
 });
 gapTests['repair-scope'] = () => {
-  for (const file of ['crew.mjs', 'crew.test.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
+  for (const file of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
   for (const file of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', 'package.json', 'scripts/build.mjs', 'LICENSE', '.gitignore', '.gitattributes', 'openspec/specs/tool-maintenance/spec.md', 'crew/crew.mjs', 'other.mjs', 'bin-other/file']) assert.ok(!repairFile(file), file);
 };
 function repairFixture(name, sharedOrigin) {
@@ -5698,6 +5698,7 @@ else if(method==='GET' && endpoint.includes('/check-runs?')) {
   if(s.checksDenied) fail('checks unavailable');
   console.log(JSON.stringify({check_runs:(s.checks ?? [{id:1,name:'Readiness',status:'completed',conclusion:'success'}]).map(c=>({head_sha:s.head,html_url:'https://checks.test/'+c.id,...c}))}));
   if(s.moveAfterChecks) { s.head=s.moveAfterChecks; s.moveAfterChecks=null; fs.writeFileSync(file,JSON.stringify(s)); }
+  if(s.moveAtPublication) { s.readsAfterChecks=0; fs.writeFileSync(file,JSON.stringify(s)); }
 }
 else if(method==='GET' && endpoint.includes('/statuses?')) console.log(JSON.stringify(s.statuses ?? []));
 else if(method==='GET' && endpoint.includes('/commits/')) console.log(JSON.stringify(s.commits?.[endpoint.split('/').at(-1)] ?? {}));
@@ -5711,6 +5712,9 @@ else if(endpoint.endsWith('/pulls/42/reviews')) {
 }
 else if(method==='GET' && endpoint.includes('/pulls/')) {
   if(s.remote) { const head=spawnSync('git',['--git-dir',s.remote,'rev-parse',s.branch ?? 'feature/ship'],{encoding:'utf8'}); if(head.status===0)s.head=head.stdout.trim(); }
+  if(s.moveAtPublication && s.readsAfterChecks!==undefined) {
+    s.readsAfterChecks++; if(s.readsAfterChecks===2) {s.head=s.moveAtPublication;s.moveAtPublication=null;} fs.writeFileSync(file,JSON.stringify(s));
+  }
   if(s.prDenied) fail('PR state unavailable');
   if(s.prDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.prDelay);
   const recorded = ${JSON.stringify(recordedRestPr(42, 'feature/ship', 'pull-get-open.json'))};
@@ -5983,7 +5987,7 @@ gapTests['terminal-pr-discovery'] = () => {
 gapTests['coordinator-parallel-loop'] = () => {
   const f=gapFixture('parallel-coordinator'), file=path.join(f.home,'coordinator','AGENTS.md');
   const expected=fs.readFileSync(file,'utf8'), text=expected.replace(/\s+/g,' ');
-  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks']) assert.ok(text.includes(part),part);
+  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks','automatic-fix consent','one combined fix packet','Uncertain sends','no required checks configured','labels stay advisory','only the person merges']) assert.ok(text.includes(part),part);
   fs.writeFileSync(file,'old coordinator instructions');
   const r=f.call(['start']); assert.equal(r.code,0,r.out); assert.match(r.out,/coordinator rules changed/);
   assert.equal(fs.readFileSync(file,'utf8'),expected,'Existing homes receive the new baseline at crew start');
@@ -6722,13 +6726,66 @@ gapTests['auto-fix-delivery'] = async () => {
   } finally { a.child.kill(); b.child.kill(); await Promise.all([a.result, b.result]); }
 };
 
+gapTests['auto-fix-events'] = () => {
+  const f = autoFixFixture('events'), reviewer = f.start().task;
+  f.done(reviewer, 'APPROVE\n\n## What I checked\nRead diff.\nFOLLOW-UP docs.md: queue separately.');
+  let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /approval covers [a-f0-9]+; required checks are green/);
+  assert.match(r.out, /merging is the person/); assert.match(r.out, /FOLLOW-UP backlog: 1 item/);
+  const first = f.task('ship').autoFix.lastReadiness; assert.equal(first.head, f.control().head); assert.equal(f.sends().length, 0);
+  // Reproduce interruption after durable publication but before the wait receipt.
+  const savedNotice = f.task('ship'); delete savedNotice.waitSeen.readiness; f.save(savedNotice);
+  r = f.wait(); assert.match(r.out, /required checks are green/, 'unconsumed durable notice survives restart');
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /approval covers/);
+  f.ci('pending'); r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /notice withdrawn/); assert.equal(f.task('ship').autoFix.lastReadiness, null);
+  f.ci(); r = f.wait(); assert.match(r.out, /required checks are green/); assert.equal(f.task('ship').autoFix.readinessRevision, 3);
+  f.control({ requiredDenied: true }); r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.equal(f.task('ship').autoFix.lastReadiness, null);
+  f.control({ requiredDenied: false }); r = f.wait(); assert.match(r.out, /required checks are green/);
+  const before = f.task('ship').autoFix.readinessRevision;
+  // Optional failures are not required-CI transitions and do not request rework.
+  f.control({ checks: [...f.control().checks, { id: 8, name: 'optional', app: { id: 42 }, status: 'completed', conclusion: 'failure' }] });
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.equal(f.task('ship').autoFix.readinessRevision, before);
+  r = f.call(['tell', 'ship', 'Informational note only.']); assert.equal(r.code, 0, r.out);
+  f.wait(); assert.equal(f.task('ship').autoFix.lastReadiness.fingerprint, first.fingerprint);
+  r = f.call(['tell', 'ship', '--rework', 'Manual request for code changes.']); assert.equal(r.code, 0, r.out);
+  r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.equal(f.sends().length, 2, 'only the two explicit manual messages were sent');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  // A later explicit review can resolve manual rework without resetting budgets.
+  const manual = f.start('ship', '-2').task; f.done(manual, 'APPROVE\n## What I checked\nRequested changes.');
+  r = f.wait(); assert.match(r.out, /required checks are green/);
+  const next = f.push('new-head'); r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.doesNotMatch(r.out, /approval covers/);
+  const current = f.task('ship-review-3'); assert.equal(current.reviewHead, next);
+  f.done(current, 'APPROVE\nFOLLOW-UP docs.md: separate task.'); r = f.wait(); assert.match(r.out, new RegExp(`approval covers ${next}`));
+  f.control({ requiredChecks: [], classicNone: true }); r = f.wait(); assert.match(r.out, /no required checks configured/);
+  assert.equal(f.task('ship').autoFix.lastReadiness.state, 'none');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  const calls = f.calls().length, saved = f.task('ship').autoFix;
+  const shown = JSON.parse(f.call(['status', '--json']).out); assert.deepEqual(shown.tasks.find(t => t.id === 'ship').autoFix, saved); assert.equal(f.calls().length, calls);
+  f.control({ requiredDenied: true }); r = f.call(['wait', 'ship', '--timeout', '0.01'], { CREW_TERMINAL: 'inspector' });
+  assert.equal(r.code, 0, r.out); assert.deepEqual(f.task('ship').autoFix, saved, 'inspectors cannot withdraw readiness or consume owner facts');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  const publication = autoFixFixture('publication'), fixed = publication.start().task;
+  publication.done(fixed, 'APPROVE\n## What I checked\nRead diff.');
+  const moved = commit(publication.ship.worktree, { 'publication.txt': 'new head' }, 'head moves during publication');
+  publication.control({ moveAtPublication: moved }); r = publication.wait();
+  assert.doesNotMatch(r.out, /approval covers/); assert.equal(publication.task('ship').autoFix.lastReadiness, undefined, 'final publication read suppresses a stale notice');
+  const malformed = autoFixFixture('malformed'), bad = malformed.start().task;
+  malformed.done(bad, 'Not a valid review verdict.'); r = malformed.wait(); assert.equal(r.code, 7, r.out); assert.equal(malformed.sends().length, 0);
+  const plan = autoFixFixture('plan'); plan.save({ ...plan.task('ship'), stage: 'plan', workflow: true });
+  fs.writeFileSync(plan.ship.report, 'Plan: https://github.com/acme/demo/pull/42'); plan.ci('failure'); plan.wait();
+  assert.equal(plan.sends().length, 0); assert.ok(!fs.existsSync(path.join(plan.home, 'tasks', 'ship-review')));
+  assert.equal(plan.calls().filter(c => c.endpoint === 'graphql').length, 0, 'plan reports do not enter required-CI aggregation');
+};
+
 gapTests['required-ci'] = () => {
   requiredCiTests();
   const f = reviewLabelsFixture('required-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
+  f.control({ loggedIn: 'writer', requireCredential: true });
+  assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
   f.control({ requiredChecks: [{ context: 'suite', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'failure' }] });
   let r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI failed at/);
   assert.equal(f.task(ship.id).autoFix.ci.state, 'failed'); assert.equal(f.task(ship.id).tells, undefined);
+  assert.ok(f.calls().filter(c => c.endpoint === 'graphql' || c.endpoint?.includes('/rules/branches/')).every(c => c.projectCredential && c.host === 'github.com'), 'required evidence uses the project account');
   const calls = f.calls().length;
   r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(r.out).tasks.find(t => t.id === ship.id).autoFix.ci.state, 'failed');
   const fleet = JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out); assert.equal(fleet.tasks.find(t => t.id === ship.id).autoFix, undefined);

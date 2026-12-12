@@ -101,3 +101,26 @@ If the head changes after that bounded delta review was reserved, manual review 
 rather than silently launching a third review. Explicit manual review/tell/land can continue;
 they and provider/session replacements never reset the saved automatic obligation or budget.
 Existing display reviewRound remains independent. Plan reports never enter this controller.
+
+## Fresh head-qualified notices, not merge authority
+
+Covered APPROVE plus `green` required CI emits one notice naming the immutable head. With
+positively zero requirements it instead says “no required checks configured”; that is not
+green CI. FOLLOW-UP counts and the report path expose separate backlog work without widening
+the fix. Current PR/head is re-read immediately before publication. A push, pending rerun,
+explicit rework or lost evidence clears the saved notice and emits a withdrawal. The same head
+can announce again after fresh evidence recovers. Per-task durable notices and normal owner
+receipts suppress unchanged output and recover a publication interrupted before its receipt.
+Inspectors cannot publish, withdraw, consume owner receipts or control the loop.
+
+Evidence admission rotates oldest observations first within the shared ten-second budget;
+unobserved tasks wait for a later active wait. No daemon is introduced. Full status includes
+saved consent, head/CI/review facts, action, failed rounds, escalation and last-readiness facts
+without network requests; fleet v1 is unchanged. Normal report receipts, settled merged-ship
+cleanup and deferred child-review cleanup stay independent of these notices. Manual reported
+wait still does not read CI. `--all` retains its report barrier; intermediate notices do not
+satisfy that barrier.
+
+These notices do not certify full GitHub mergeability. Drafts, review requirements and other
+policy remain GitHub's/person's; labels stay advisory and there is no new Ready-label writer,
+delivery dispatch, policy/permission change, merge or auto-merge. The person merges.
