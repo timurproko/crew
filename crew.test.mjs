@@ -2572,8 +2572,11 @@ gapTests['launch-commandline'] = () => {
 gapTests['relaunch-multiline'] = () => {
   const f = gapFixture('relaunch-multiline', { CREW_NO_QUOTA: '1' });
   const task = f.spawn('resume', ['--agent', 'pi']);
+  // Relaunch probes installation even for one candidate; never use the host's Claude.
+  const agents = path.join(f.dir, 'agents'); fs.mkdirSync(agents);
+  fs.writeFileSync(path.join(agents, WINDOWS ? 'claude.cmd' : 'claude'), '', { mode: 0o755 });
   const reason = "Continue the previous session's work.\n\nDo not lose apostrophes: it's still needed.\nKeep \"quotes\", `backticks`, $variables and $(commands) literal.\nUnicode: café — 日本語.\n" + 'A long follow-up line. '.repeat(200).trimEnd();
-  const r = f.call(['relaunch', task.id, '--agent', 'claude', reason]);
+  const r = f.call(['relaunch', task.id, '--agent', 'claude', reason], { CREW_AGENT_PATH: agents });
   assert.equal(r.code, 0, r.out);
   assert.equal(f.task(task.id).fallbacks.at(-1).why, reason);
   const launch = readWorld().log.filter(args => args[0] === 'run').at(-1);
