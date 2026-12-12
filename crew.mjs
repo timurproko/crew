@@ -2021,6 +2021,14 @@ function startTerminal(h, { id, worktree, label, pick, instruction, workerSpace,
     `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(HERE, 'crew.mjs')))} _launch-check ${shq(id)} ${shq(nonce)} || exit $?; ${githubExport}{ ${command}; }`,
     'exec bash --login -i',
   ].join('; ');
+  // Keep long/multiline prompts out of Core's Windows command-line transport:
+  // it can truncate an otherwise correctly quoted -c argument mid-quote.
+  let shellArgs = ['-c', line];
+  if (line.length > 4000 || /[\r\n]/.test(line)) {
+    const script = path.join(h.dir, 'tasks', id, `launch-${nonce}.sh`);
+    fs.writeFileSync(script, line, { flag: 'wx', mode: 0o600 });
+    shellArgs = [bashPath(script)];
+  }
   const tag = h.config.tag;
   return { note, ...hcJson(['run', '--json', '--bg', '--keep', '--no-parent', '--no-notify', '--cwd', worktree,
     // crew.kind is what the worker is, for anything that shows terminals (Herdr's pane header).
@@ -2029,7 +2037,7 @@ function startTerminal(h, { id, worktree, label, pick, instruction, workerSpace,
     '--label', `herdr.space=${workerSpace.id}`, '--label', `herdr.tab=${tag}-${id}`, '--label', 'herdr.right-click=menu',
     '--label', 'crew.space.version=1', '--label', `crew.space.mode=${workerSpace.mode}`, '--label', `crew.space.project=${workerSpace.project}`,
     ...(workerSpace.name === null ? [] : ['--label', `crew.space.name=${workerSpace.name}`]),
-    '--', bashProgram(), '--login', '-i', '-c', line], receipt ? { stdoutFile: receipt } : undefined) };
+    '--', bashProgram(), '--login', '-i', ...shellArgs], receipt ? { stdoutFile: receipt } : undefined) };
 }
 function sameLaunchDirectory(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;

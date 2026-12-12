@@ -2569,6 +2569,34 @@ gapTests['launch-commandline'] = () => {
     assert.equal(fs.readFileSync(claudeConfig, 'utf8'), sharedConfig, 'Focused launches cannot leak Claude trust entries into the main suite');
   } finally { fs.writeFileSync(world, before); }
 };
+gapTests['relaunch-multiline'] = () => {
+  const f = gapFixture('relaunch-multiline', { CREW_NO_QUOTA: '1' });
+  const task = f.spawn('resume', ['--agent', 'pi']);
+  const reason = "Continue the previous session's work.\n\nDo not lose apostrophes: it's still needed.\nKeep \"quotes\", `backticks`, $variables and $(commands) literal.\nUnicode: café — 日本語.\n" + 'A long follow-up line. '.repeat(200).trimEnd();
+  const r = f.call(['relaunch', task.id, '--agent', 'claude', reason]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(task.id).fallbacks.at(-1).why, reason);
+  const launch = readWorld().log.filter(args => args[0] === 'run').at(-1);
+  assert.ok(launch.at(-1).length < 4000 && !launch.at(-1).includes('\n'), 'Long multiline instructions must not be embedded in the Core command line');
+  assert.ok(!launch.includes('-c'), 'Bash must read the oversized launch script from a file');
+  const launchScript = path.join(f.home, 'tasks', task.id, path.basename(launch.at(-1)));
+  const line = fs.readFileSync(launchScript, 'utf8');
+  const bash = WINDOWS ? 'C:/Program Files/Git/bin/bash.exe' : 'bash';
+  const syntax = spawnSync(bash, ['--noprofile', '--norc', '-n', bashPath(launchScript)], { encoding: 'utf8' });
+  assert.equal(syntax.status, 0, syntax.stderr);
+  const capture = path.join(f.dir, 'capture.mjs'), output = path.join(f.dir, 'argv.json');
+  fs.writeFileSync(capture, `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(output)},JSON.stringify(process.argv.slice(2)));`);
+  const resumed = f.task(task.id), nonce = resumed.terminalLaunches.at(-1).nonce;
+  const check = `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(here, 'crew.mjs')))} _launch-check ${shq(task.id)} ${shq(nonce)}`;
+  const script = path.join(f.dir, 'execute.sh');
+  fs.writeFileSync(script, line.replace(check, ':').replaceAll(shq('claude'), `${shq(bashPath(process.execPath))} ${shq(slash(capture))}`).replace('exec bash --login -i', ':'));
+  const result = spawnSync(bash, ['--noprofile', '--norc', bashPath(script)], { encoding: 'utf8', env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(output), result.stderr);
+  const args = JSON.parse(fs.readFileSync(output, 'utf8'));
+  assert.equal(args[0], `Read the brief at ${task.brief} and carry it out exactly. Another worker (pi) began this task and had to stop: ${reason}. What it did is already in this working copy: look at \`git status\` and \`git log\`, and at ${task.report} if it exists, then continue from there instead of starting again.`);
+  assert.deepEqual(args.slice(1), AGENTS.claude.args);
+};
 gapTests['launch-report-during-core'] = async () => {
   const before = fs.readFileSync(world, 'utf8');
   try {
