@@ -703,7 +703,7 @@ gapTests['selfrepair-failure-diagnostic'] = () => {
   assert.match(r.out, /deadline 3600 seconds/); assert.match(r.out, /expected fixture assertion/);
   assert.equal(f.task(t.id).pr, undefined);
   assert.equal(spawnSync('git', ['-C', f.origin, 'rev-parse', '--verify', `refs/heads/${t.branch}`]).status, 128);
-  assert.deepEqual(JSON.parse(fs.readFileSync(f.log, 'utf8')), [], 'A failing suite never reaches GitHub publication');
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.log, 'utf8')).filter(c => c.a[0] !== 'auth'), [], 'A failing suite never reaches GitHub publication');
 };
 
 gapTests['selfrepair-deadline'] = () => {
@@ -746,7 +746,7 @@ cp.spawnSync=function(command,args,options){
     }
     assert.equal(JSON.parse(fs.readFileSync(observed, 'utf8')).timeout, 2000);
     assert.equal(spawnSync('git', ['-C', f.origin, 'rev-parse', '--verify', `refs/heads/${t.branch}`]).status, 128);
-    assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).length, 0, 'No publication on suite failure');
+    assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).filter(c => c.a[0] !== 'auth').length, 0, 'No publication on suite failure');
   }
   fs.writeFileSync(mode, 'pass');
   const r = f.call(['selfrepair', t.id], env); assert.equal(r.code, 0, r.out); assert.match(r.out, /tests passed in [\d.]+s/);
@@ -760,7 +760,7 @@ gapTests.selfrepair = () => {
   const t = f.task('fix-1'); f.reported(t);
   commit(t.worktree, { 'unrelated.txt': 'Not a tool file.\n' }, 'outside the allowlist');
   r = f.call(['selfrepair', t.id]); assert.equal(r.code, 6, r.out); assert.match(r.out, /outside crew's own files/);
-  assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).length, 0);
+  assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).filter(c => c.a[0] !== 'auth').length, 0);
   git('-C', t.worktree, 'reset', '-q', '--hard', 'HEAD~1');
   commit(t.worktree, { 'docs/repair.md': 'The repair.\n', 'README.md': 'The repaired root README.\n' }, 'fix(crew): repair the reported defect');
   const rejectedBody = path.join(f.dir, 'rejected-body.mjs'); fs.writeFileSync(rejectedBody, "console.error('invalid repair body'); process.exit(1);\n");
@@ -775,7 +775,7 @@ gapTests.selfrepair = () => {
   const tip = git('-C', t.worktree, 'rev-parse', 'HEAD').trim();
   assert.equal(git('-C', f.origin, 'rev-parse', t.branch).trim(), tip);
   const calls = JSON.parse(fs.readFileSync(f.log, 'utf8')), made = calls.find(x => x.a[1] === 'create');
-  assert.deepEqual(calls.find(x => x.a[0] === 'auth').a, ['auth', 'token', '--user', 'acme']); assert.ok(made.token);
+  assert.deepEqual(calls.find(x => x.a[0] === 'auth').a, ['auth', 'token', '--hostname', 'github.com', '--user', 'acme']); assert.ok(made.token);
   assert.ok(made.a.includes('--draft')); assert.equal(made.a[made.a.indexOf('--base') + 1], 'main');
   assert.match(made.body, /^## Proposal[\s\S]*## Implementation\n\n- \[x\] [^\n]+[\s\S]*## Acceptance/); assert.ok(!made.body.includes('## Automation'));
   assert.equal((made.body.match(/^- \[x\]/gm) || []).length, 1, 'One delivered outcome describes this repair');
@@ -4787,6 +4787,8 @@ function prDiscoveryFixture(name) {
   fs.writeFileSync(log, '[]'); fs.writeFileSync(control, '{}');
   fs.writeFileSync(fakeGh, `import fs from 'node:fs';
 const a = process.argv.slice(2), log = ${JSON.stringify(log)}, control = JSON.parse(fs.readFileSync(${JSON.stringify(control)}, 'utf8'));
+if(a[0]==='auth') { if(control.account && a.includes(control.account)) { console.log('discovery-secret'); process.exit(0); } process.exit(1); }
+if(control.account && process.env.GH_TOKEN!=='discovery-secret') { console.error('wrong discovery credential'); process.exit(1); }
 fs.writeFileSync(log, JSON.stringify([...JSON.parse(fs.readFileSync(log, 'utf8')), a]));
 if (control.fail) { console.log(${JSON.stringify(JSON.stringify(githubFixture('rest-permission.json')))}); console.error(${JSON.stringify(githubFixture('rest-permission.json.meta').stderr)}); process.exit(1); }
 if (control.malformed) { console.log('not json'); process.exit(0); }
@@ -4973,6 +4975,7 @@ gapTests['pr-facts-commands'] = () => {
   f.save({ ...t, state: 'reported', workflow: 'delivery', stage: 'implementation', pr: url });
   const gh = path.join(f.dir, 'gh.mjs'), log = path.join(f.dir, 'gh-log.json'), missing = path.join(f.dir, 'missing-pr'); fs.writeFileSync(log, '[]');
   fs.writeFileSync(gh, `import fs from 'node:fs'; const a = process.argv.slice(2), log = ${JSON.stringify(log)};
+if(a[0]==='auth') process.exit(1); // Local credential discovery is not a PR evidence request.
 fs.writeFileSync(log, JSON.stringify([...JSON.parse(fs.readFileSync(log)), a]));
 const pr = {url:${JSON.stringify(url)},state:'MERGED',mergedAt:${JSON.stringify(stamp)},closedAt:${JSON.stringify(stamp)},headRefOid:${JSON.stringify(tip)},isDraft:true,body:''};
 if (a.includes('graphql') && fs.existsSync(${JSON.stringify(missing)})) { console.log(JSON.stringify({data:{repository:{nameWithOwner:'acme/demo',pullRequests:{totalCount:1},pullRequest:null}},errors:[{type:'NOT_FOUND',path:['repository','pullRequest']}]})); process.exit(1); }
@@ -5014,6 +5017,7 @@ gapTests['pr-facts-foreign-merge'] = () => {
   f.save({ ...task, pr: 'https://github.com/other/foreign/pull/9' });
   const fakeGh = path.join(f.dir, 'gh.mjs'), log = path.join(f.dir, 'calls.json'); fs.writeFileSync(log, '[]');
   fs.writeFileSync(fakeGh, `import fs from 'node:fs'; const a = process.argv.slice(2), file = ${JSON.stringify(log)};
+if(a[0]==='auth') process.exit(1);
 fs.writeFileSync(file, JSON.stringify([...JSON.parse(fs.readFileSync(file)),a]));
 if (a.includes('graphql')) console.log(JSON.stringify({data:{repository:{nameWithOwner:'other/foreign',pullRequests:{totalCount:1},pullRequest:{url:'https://github.com/other/foreign/pull/9',state:'MERGED',headRefOid:${JSON.stringify(tip)},mergedAt:'2026-01-01T00:00:00Z',closedAt:'2026-01-01T00:00:00Z'}}}}));
 else if (a[0]==='pr' && a[1]==='list') console.log('[]'); else process.exit(1);`);
@@ -5595,7 +5599,7 @@ cp.spawnSync=(command,args,options)=>{
       const response=original(command,args,options);if(response.status!==0)return response;
       fs.writeFileSync(task.report,verdict);
       const done=original(process.execPath,[${JSON.stringify(path.join(here, 'crew.mjs'))},'done',task.id],{cwd:${JSON.stringify(f.home)},env:{...process.env,CREW_TERMINAL:task.terminal},encoding:'utf8'});
-      if(done.status!==0 || /crew: review labels:/.test(done.stdout+done.stderr))throw Error(done.stdout+done.stderr);
+      if(done.status!==0 || /crew: review labels (?:warning|are not being written):/.test(done.stdout+done.stderr))throw Error(done.stdout+done.stderr);
       return response;
     }
     if(s.duringFinish && task?.state==='working' && endpoint?.endsWith(suffix)){
@@ -5611,7 +5615,9 @@ cp.spawnSync=(command,args,options)=>{
 const a=process.argv.slice(2), file=${JSON.stringify(state)}, s=JSON.parse(fs.readFileSync(file,'utf8')), log=${JSON.stringify(log)};
 let task; try { task=JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+s.watch+'/task.json','utf8')); } catch {}
 const method=a[a.indexOf('--method')+1], endpoint=a.find(x=>x.startsWith('repos/')), input=a.includes('--input') ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
-fs.writeFileSync(log,JSON.stringify([...JSON.parse(fs.readFileSync(log,'utf8')),{a,method,endpoint,input,saved:task?.state}]));
+if(a[0]==='auth') { if(s.loggedIn && a.includes(s.loggedIn)) { console.log('project-secret'); process.exit(0); } process.exit(1); }
+fs.writeFileSync(log,JSON.stringify([...JSON.parse(fs.readFileSync(log,'utf8')),{a,method,endpoint,input,saved:task?.state,projectCredential:process.env.GH_TOKEN==='project-secret',host:process.env.GH_HOST}]));
+if(s.requireCredential && process.env.GH_TOKEN!=='project-secret') { console.error('wrong GitHub account'); process.exit(1); }
 const fail = msg => { console.error(msg+'\\nsecond diagnostic line'); process.exit(1); };
 if(s.network) fail('network unavailable');
 if(a[0]==='pr') { if(s.noPr) fail('no pull requests found for branch'); console.log('https://github.com/acme/demo/pull/42'); process.exit(0); }
@@ -5634,7 +5640,7 @@ if((s.duringVerdict || s.duringFinish) && task?.state==='working' && endpoint.en
     if(done.status!==0) fail(done.stdout+done.stderr);
   }
 }
-if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail('variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
+if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
 else if(endpoint.endsWith('/contents/labels/base.json')) {
   if(s.manifestDenied) fail('manifest unavailable');
   if(s.manifestDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.manifestDelay);
@@ -5675,7 +5681,7 @@ else fail('unexpected fake request');`);
   const start = (id = 'ship', suffix = '', script) => { const review = `${id}-review${suffix}`; control({ watch: review }); const from = allCalls().length, r = f.call(['review', id, '--agent', 'pi'], {}, script); starts.push([from, allCalls().length]); assert.equal(r.code, 0, r.out); return { task: f.task(review), result: r }; };
   const done = (task, report) => { control({ watch: task.id }); if (report !== undefined) fs.writeFileSync(task.report, report); return crew(['done', task.id], { cwd: f.home, terminal: task.terminal, env }); };
   const writes = () => calls().filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
-  const warnings = r => r.out.split(/\r?\n/).filter(line => line.startsWith('crew: review labels:'));
+  const warnings = r => r.out.split(/\r?\n/).filter(line => /^crew: review labels (?:warning|are not being written):/.test(line));
   return { ...f, under, approved, changes, oldUnder, oldChanges, manifest, control, calls, headReads, parent, start, done, writes, warnings, quotaReads, finishResult, cancelStart };
 }
 function reviewRemote(f, task) {
@@ -5685,6 +5691,111 @@ function reviewRemote(f, task) {
   git('-C', task.worktree, 'push', '-q', 'origin', `HEAD:refs/heads/${task.branch}`);
   return remote;
 }
+gapTests['github-project-account'] = () => {
+  const f = reviewLabelsFixture('github-account', { GH_TOKEN: 'active-other-account' });
+  f.control({ loggedIn: 'writer', requireCredential: true });
+  let r = f.call(['project', 'add', 'demo', f.repo, '--github-account', 'writer']);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'crew.json'))).projects.demo.githubAccount, 'writer');
+  const ship = f.parent();
+  const started = f.start();
+  assert.deepEqual(f.warnings(started.result), []);
+  assert.ok(f.writes().some(c => c.method === 'POST'), 'Pinned account writes review labels');
+  assert.ok(f.calls().filter(c => c.a[0] !== 'auth').every(c => c.projectCredential && c.host === 'github.com'), 'Every project gh request uses the pin, including the shared manifest');
+  const line = readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
+  assert.ok(line.includes('writer') && line.includes('GH_TOKEN') && !line.includes('project-secret'), 'Workers resolve credentials without putting tokens in Core commands');
+  const registry = path.join(f.home, 'crew.json'), config = JSON.parse(fs.readFileSync(registry));
+  config.projects.demo.futureSetting = 'preserved'; fs.writeFileSync(registry, JSON.stringify(config));
+  r = f.call(['project', 'set', 'demo', '--github-account', 'missing']);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(JSON.parse(fs.readFileSync(registry)).projects.demo.futureSetting, 'preserved');
+  r = f.call(['review', ship.id, '--agent', 'pi']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /missing.*not logged in.*gh auth login --hostname github.com/);
+  assert.ok(!r.out.includes('project-secret'));
+  r = f.call(['spawn', 'missing-pin', '--project', 'demo', '--agent', 'pi', 'Do not launch.']);
+  assert.notEqual(r.code, 0); assert.ok(!fs.existsSync(path.join(f.home, 'tasks', 'missing-pin')));
+  f.control({ network: true });
+  // Already-reported verdict checks are advisory but must not hide/repeat failure.
+  const reviewer = started.task;
+  r = f.done(reviewer, 'APPROVE');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /review labels are not being written:/);
+  r = f.call(['status']);
+  assert.ok(!r.out.includes('review labels are not being written:'), 'Same failure is reported once across commands');
+  // Two registrations of one repository must still keep their own credentials.
+  f.control({ network: false });
+  assert.equal(f.call(['project', 'add', 'other', f.repo, '--github-account', 'writer']).code, 0);
+  r = f.call(['spawn', 'other-ship', '--project', 'other', '--kind', 'ship', '--agent', 'pi', 'Other project.']);
+  assert.equal(r.code, 0, r.out);
+  const other = f.task('other-ship'); fs.writeFileSync(other.report, 'Implementation: https://github.com/acme/demo/pull/42');
+  f.save({ ...other, state: 'reported' });
+  const review = f.start(other.id);
+  assert.deepEqual(f.warnings(review.result), [], 'The other project does not inherit the first registration’s missing pin');
+};
+
+gapTests['github-owner-default'] = () => {
+  const f = reviewLabelsFixture('github-owner', { GH_TOKEN: 'active-other-account' });
+  const ship = f.parent();
+  reviewRemote(f, ship);
+  f.control({ loggedIn: 'acme', requireCredential: true });
+  const { task, result } = f.start();
+  assert.deepEqual(f.warnings(result), []);
+  assert.ok(f.calls().every(c => c.projectCredential), 'Owner login wins over active account without an explicit pin');
+  const line = readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
+  const auth = line.slice(line.indexOf('set +x;'), line.indexOf("{ 'pi'"));
+  assert.ok(auth.includes("--user 'acme'"));
+  const r = spawnSync('bash', ['--noprofile', '--norc', '-c', `${auth}test "$GH_TOKEN" = project-secret && test "$GH_HOST" = github.com`], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout, '', 'Worker token export is silent');
+  assert.ok(!JSON.stringify(readWorld()).includes('project-secret'), 'Core logs never contain the token');
+  f.control({ variablesDenied: true, variablesReason: 'access denied project-secret' });
+  const done = f.done(task, 'APPROVE');
+  assert.equal(done.code, 0, done.out); assert.match(done.out, /access denied \[redacted\]/);
+  assert.ok(!done.out.includes('project-secret'));
+};
+
+gapTests['github-git-account'] = () => {
+  const f = reviewLabelsFixture('github-git', { GH_TOKEN: 'active-other-account' });
+  const ship = f.parent(); reviewRemote(f, ship);
+  f.control({ loggedIn: 'writer', requireCredential: true });
+  assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
+  commit(ship.worktree, { 'account.md': 'Pinned push.\n' }, 'fix: pinned push');
+  const script = path.join(f.dir, 'observe-git.mjs'), log = path.join(f.dir, 'git-env.json');
+  fs.writeFileSync(log, '[]');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync;cp.spawnSync=(command,args,options)=>{
+ if(command==='git' && args.some(a=>['fetch','push','ls-remote'].includes(a))) {
+  const file=${JSON.stringify(log)};fs.writeFileSync(file,JSON.stringify([...JSON.parse(fs.readFileSync(file)),{args,pinned:options.env.GH_TOKEN==='project-secret',host:options.env.GH_HOST}]));
+ }
+ return original(command,args,options);
+};syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  const result = f.call(['land', ship.id], {}, script);
+  assert.equal(result.code, 0, result.out);
+  const calls = JSON.parse(fs.readFileSync(log));
+  assert.ok(calls.some(c => c.args.includes('push')));
+  assert.ok(calls.every(c => c.pinned && c.host === 'github.com'), 'Crew fetches and pushes with the selected credential');
+  assert.ok(f.calls().every(c => c.projectCredential), 'Land also uses it for PR creation and merged-state reads');
+};
+
+gapTests['github-discovery-account'] = () => {
+  const f = prDiscoveryFixture('github-account'), projects = { demo: { ...f.projects.demo, githubAccount: 'writer' } };
+  const runner = discoveryRunner(f);
+  const results = discoverTaskPrs([f.task], projects, { execute: runner.execute, authenticate: project => {
+    assert.equal(project.githubAccount, 'writer'); return { GH_TOKEN: 'discovery-secret', GH_HOST: 'github.com' };
+  } });
+  assert.equal(results[0].status, 'known');
+  assert.ok(runner.calls.filter(c => c.command !== 'git').every(c => c.options.env.GH_TOKEN === 'discovery-secret'));
+  f.set({ account: 'writer' });
+  assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
+  let r = f.call(['status', '--json', '--discover-prs']);
+  assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(r.out).tasks[0].prDiscovery.status, 'known');
+  f.set({});
+  r = f.call(['status', '--json', '--discover-prs']);
+  assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(r.out).tasks[0].prDiscovery.reason, 'github-account-unavailable');
+  assert.match(r.err, /writer.*not logged in.*gh auth login --hostname github.com/);
+  assert.ok(!r.err.includes('discovery-secret'));
+};
+
 gapTests['terminal-pr-hooks'] = () => {
   const f = reviewLabelsFixture('terminal-pr'), url = 'https://github.com/acme/demo/pull/42';
   const labels = t => readWorld().terminals[f.task(t.id).terminal].labels;
@@ -6140,7 +6251,7 @@ gapTests['review-label-renames'] = () => {
   const missing = f.start('missing-current'); assert.equal(f.warnings(missing.result).length, 1);
   assert.deepEqual(f.control().labels, ['unrelated']); assert.ok(!f.writes().slice(at).some(c => c.method === 'POST'), 'No old-name fallback when the current definition is missing');
   at = f.writes().length; f.control({ labels: ['unrelated', f.oldUnder, f.oldChanges, 'Earlier approval'] });
-  const r = f.done(missing.task, 'CHANGES NEEDED'); assert.equal(f.warnings(r).length, 1);
+  const r = f.done(missing.task, 'CHANGES NEEDED'); assert.equal(f.warnings(r).length, 0, 'Identical missing-definition failure is reported once');
   assert.deepEqual(f.control().labels, ['unrelated']); assert.ok(!f.writes().slice(at).some(c => c.method === 'POST'));
   // The source can change between operations: no memory or disk snapshot survives a hook.
   f.control({ manifest: f.manifest, defined: [f.under, f.approved, f.changes] }); f.parent('future'); const task = f.start('future').task;
@@ -6459,7 +6570,7 @@ cp.spawnSync=function(command,args,options){const r=original.apply(this,argument
     if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT', 'The delayed state read really times out');
     at = f.calls().length;
     const done = f.done(task, 'APPROVE');
-    assert.equal(done.code, 0, done.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(done).length, 1, done.out);
+    assert.equal(done.code, 0, done.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(done).length, 0, 'Identical PR-state failure is reported once: ' + done.out);
     assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
     assert.equal(bounds().at(-1).timeout, 2000);
     if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT');
@@ -6491,14 +6602,14 @@ gapTests['review-label-failures'] = () => {
     f.parent(id); f.control({ labels: ['unrelated'], ...patch }); const n = f.calls().length, { task, result } = f.start(id);
     assert.equal(task.state, 'working'); assert.equal(f.warnings(result).length, 1, result.out);
     assert.ok(f.calls().slice(n).every(c => c.saved === 'working'));
-    const r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(r).length, 1, r.out);
+    const r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(r).length, 0, 'Identical failure is not repeated at verdict: ' + r.out);
     if (id === 'opt-out' || id === 'variables') assert.ok(!f.calls().slice(n).some(c => ['POST', 'DELETE'].includes(c.method) || c.endpoint?.includes('/contents/')), 'Opt-out or unreadable variables skip manifest reads and writes');
     if (id === 'definition') assert.ok(!f.calls().slice(n).some(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')), 'Missing definitions are never created');
   }
   f.control({ enabled: '', variablesDenied: false, defined: [f.under, f.approved, f.changes] }); f.parent('late-opt-out'); const opted = f.start('late-opt-out').task;
-  f.control({ enabled: 'false' }); const at = f.writes().length; const optedResult = f.done(opted, 'APPROVE'); assert.equal(optedResult.code, 0); assert.equal(f.warnings(optedResult).length, 1); assert.equal(f.writes().length, at); assert.ok(f.control().labels.includes(f.under));
+  f.control({ enabled: 'false' }); const at = f.writes().length; const optedResult = f.done(opted, 'APPROVE'); assert.equal(optedResult.code, 0); assert.equal(f.warnings(optedResult).length, 0, 'Opt-out warning was already reported for this project'); assert.equal(f.writes().length, at); assert.ok(f.control().labels.includes(f.under));
   f.control({ enabled: '' }); f.parent('partial'); const t = f.start('partial').task;
-  f.control({ defined: [f.under] }); let n = f.calls().length, r = f.done(t, 'CHANGES NEEDED'); assert.equal(r.code, 0, r.out); assert.equal(f.warnings(r).length, 1);
+  f.control({ defined: [f.under] }); let n = f.calls().length, r = f.done(t, 'CHANGES NEEDED'); assert.equal(r.code, 0, r.out); assert.equal(f.warnings(r).length, 0, 'Missing-definition warning was already reported');
   assert.deepEqual(f.control().labels, ['unrelated'], 'Review is removed even if the verdict definition is missing');
   assert.deepEqual(f.calls().slice(n).filter(c => c.method === 'POST'), []);
   f.control({ defined: [f.under, f.approved, f.changes] }); f.parent('remove'); const review = f.start('remove').task;

@@ -73,6 +73,10 @@ than one candidate produce unavailable. A reused branch with several historical 
 not resolved by guessing the newest. No reports, transcripts, footer badges, other
 tasks' branches, repository-wide inventories, fetches or pushes are used.
 
+Discovery uses the project's pinned GitHub account, or its logged-in repository-owner
+account when available, never another project's pin. Tokens remain process-local and are
+not included in discovery JSON or saved facts.
+
 Discovery is read-only toward GitHub for owners and non-owners. It does not set the
 authoritative task `pr`, stages, report completion or landing, claim ownership, trigger
 recovery, or write Git state. It may save verified observations separately in `task.json`
@@ -129,6 +133,7 @@ not raw stderr, credentials, report text or paths:
 | `repository-mismatch` | Copy root, project Git directory or origins disagree |
 | `unsupported-remote` | No origin, unsupported origin, or unresolved non-GitHub SSH host |
 | `github-unavailable` | GitHub CLI, authentication or request failed |
+| `github-account-unavailable` | The project's pinned login is unavailable; stderr names the login and `gh auth login --hostname github.com` remedy |
 | `invalid-response` | Malformed, oversized or identity-mismatching response |
 | `ambiguous-pr` | More than one exact PR candidate exists |
 | `invalid-recorded-pr` | Recorded PR is not an accepted GitHub PR URL |
