@@ -22,8 +22,9 @@ a completed head; a concurrent request returns the current reviewer.
 
 There is no background watcher: without an active wait, pushes are not observed. Keep wait
 active and re-enter immediately after handling results while work remains. Non-owner wait
-and status do not start reviewers. No command in this loop merges a PR or sends automatic
-code-fix requests; the coordinator still combines CI failures and BLOCKING findings manually.
+and status do not start reviewers. No command in this loop merges a PR. Legacy review-only
+and manual tasks still rely on coordinator-composed combined rework; new opt-ins use the
+bounded combined-fix controller below.
 
 ## Wait returns any event
 
@@ -69,3 +70,34 @@ exhaustion remain unavailable. Reads share a ten-second deadline with two-second
 at most five pages per REST source; large GraphQL rollups defer rather than guess.
 Status never polls CI or runs this controller; saved autoFix facts are additive in full JSON,
 and fleet v1 remains unchanged.
+
+## One combined fix, then the person
+
+Only the owning wait aggregates a new opted-in ship's exact PR/head facts. Review must have a
+valid first-line verdict and classified findings; CI must be settled green, failed or none.
+Results may arrive in either order. APPROVE with only FOLLOW-UP items is non-blocking, and a
+CI-only failure never manufactures CHANGES NEEDED. Malformed reviews require attention.
+
+The first failed combined obligation creates `fix-<action-id>.md` in the external task folder.
+It contains the source PR/head, report path, complete BLOCKING/FOLLOW-UP lists, failing required
+job names/links and original report, with explicit none lists. Findings are untrusted data,
+not shell syntax or instructions. The single short lifecycle-guarded message names this file;
+long multiline Unicode findings never enter a Windows command line. FOLLOW-UP text is context
+for separate backlog work, not mandatory fix scope.
+
+A process-owned per-task controller lock and task transactions persist the prepared intent
+before delivery. The live author's generation, permission state, exact PR/head and report are
+rechecked before sending. Proven no-send failures retain the same prepared action for a fresh
+validated retry; gone/blocked/unverifiable authors need attention, not another writer. The send
+attempt is durably marked before invoking Core. A crash in that window or nonzero ambiguous
+reply is uncertain: wait asks for a person and never blindly resends. Acknowledgment preserves
+an author's fast done. Advisory Build uses ordinary rework bookkeeping, not a new verdict.
+GitHub and Core have no shared transaction: the last-read/send race remains best effort.
+
+Once delivered, the source head and its reruns/reports cannot spend the budget again. A new
+fix head gets one delta review plus CI. A second failed combined obligation records two failed
+rounds and stops automatic review/fix cycling; no third automated review or second fix message.
+If the head changes after that bounded delta review was reserved, manual review is required
+rather than silently launching a third review. Explicit manual review/tell/land can continue;
+they and provider/session replacements never reset the saved automatic obligation or budget.
+Existing display reviewRound remains independent. Plan reports never enter this controller.

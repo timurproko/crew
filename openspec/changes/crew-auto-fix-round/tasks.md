@@ -10,10 +10,10 @@ Implementation prerequisite: PR 40 must be merged and this draft plan approved. 
 
 ## 2. Settled review and required CI produce one combined fix request
 
-- [ ] 2.1 Add a head-bound aggregate obligation independent of display reviewRound and join both result orders; auto-combined-fix tests cover review-only/CI-only failures, repeated reports/jobs, replacement sessions, head churn and Plan exclusion.
-- [ ] 2.2 Create lossless durable packets containing report path, classified findings and failed required job names/links, delivered through one short lifecycle-guarded message; tests cover long Unicode/quotes, fast done, concurrent/restarted waits, ambiguous sends and unavailable/blocked authors without duplicate writers.
-- [ ] 2.3 Enforce one automatic fix then person escalation on a second failed round, preserving delta review and manual escape hatches; tests prove no third automated round, no fabricated CI review verdict and no FOLLOW-UP-only fix request.
-- [ ] 2.4 Document packet delivery, uncertain-send recovery and round boundaries in README/help/coordinator rules; focused template and message-contract tests pass. Commit this outcome separately.
+- [x] 2.1 Add a head-bound aggregate obligation independent of display reviewRound and join both result orders; auto-combined-fix tests cover review-only/CI-only failures, repeated reports/jobs, replacement sessions, head churn and Plan exclusion.
+- [x] 2.2 Create lossless durable packets containing report path, classified findings and failed required job names/links, delivered through one short lifecycle-guarded message; tests cover long Unicode/quotes, fast done, concurrent/restarted waits, ambiguous sends and unavailable/blocked authors without duplicate writers.
+- [x] 2.3 Enforce one automatic fix then person escalation on a second failed round, preserving delta review and manual escape hatches; tests prove no third automated round, no fabricated CI review verdict and no FOLLOW-UP-only fix request.
+- [x] 2.4 Document packet delivery, uncertain-send recovery and round boundaries in README/help/coordinator rules; focused template and message-contract tests pass. Commit this outcome separately.
 
 ## 3. Approval plus green required checks wakes wait without merging
 
