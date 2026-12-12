@@ -12,6 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { evaluateRequiredCi } from './required-ci.mjs';
+import { reviewFindings, fixPacket } from './auto-fix.mjs';
 
 export const VERSION = '0.12.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -947,7 +949,19 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
    One reviewer runs per task; newer pushes coalesce. No active wait means no automatic push detection.
    Wait returns on ANY selected task's report, failure, person-needed, review or observed CI result,
    naming which. \`--all\` preserves the old all-task report barrier. Automatic CI results are
-   observations, not proof of green required checks; combine fixes manually as below.
+   observations, not proof of green required checks. New opt-ins save automatic-fix consent and
+   evaluate effective required checks for the exact head; older auto-review tasks stay review-only.
+   Required CI distinguishes green, failed, pending, none configured and unavailable; unknown policy never means green.
+   For new opt-ins, settled review and required CI produce one combined fix packet in the external
+   task folder, delivered by one short message. FOLLOW-UP findings are separate backlog work.
+   Wait allows one fix push and delta review; a second failed round needs the person, with no
+   third automatic review. Uncertain sends require manual reconciliation, never blind resend.
+   Missing/blocked authors keep the prepared packet without starting a second writer.
+   Manual review/tell/land remain available and never reset this automatic budget.
+   Wait announces head-covered approval plus green required checks, or explicitly no required
+   checks configured. Pushes, reruns, explicit rework and lost evidence withdraw that notice.
+   FOLLOW-UP findings remain visible by report path for separate backlog work. These are not
+   full mergeability certificates: labels stay advisory, no Ready-label writer, and only the person merges.
 3. Tell the person the result in your own words. Do not paste the whole report unless asked.
 4. \`crew finish <id>\` stops the worker and removes its terminal and working copy.
    Finish only after the person has their answer; never finish a task that is still working
@@ -1943,7 +1957,7 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
   } catch { /* the backlog never stops the work */ }
 }
 
-export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null }) {
+export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null, autoFix = null }) {
   const skip = gateSkip.length ? ` --skip ${gateSkip.join(',')}` : '', watched = !gateSkip.includes('ci');
   const hints = TOOLS.filter(t => t.brief && tools.includes(t.id)).map(t => `- ${t.brief}`);
   return [
@@ -1972,6 +1986,7 @@ export function briefText({ id, kind, task, worktree, project, report, tools = [
       '- Put the pull request link the gate gives you in the first lines of your report. If the gate stops on something only a person can decide, say exactly what in the report.',
     ] : []),
     ...(kind === 'ship' ? [LOCAL_HANDOFF] : []),
+    ...(kind === 'ship' && autoFix?.enabled ? ['- Automatic combined fixes are enabled: owner wait evaluates effective required CI for the exact PR head, joins review and CI, and may send one fix packet; a second failure needs a person. Older review-only tasks are not opted in.'] : []),
     `- When you are finished, write your result to \`${report}\` in Markdown, with the answer in the first lines.`,
     `- Then run \`crew done ${id}\` and stop. Do not start any other work.`,
     '- If you cannot finish, write what blocked you to the same file and still run the command.', '',
@@ -2009,7 +2024,7 @@ function cmdSpawn(args) {
   const project = registeredProject(h, opts.project) ?? refuse(`Unknown project: ${opts.project}. See \`crew project list\`.`);
   if (fs.existsSync(taskDir(h, id))) refuse(`Task ${id} already exists.`);
   launchWorker(h, { id, opts, chosen: chooseWorker(h, opts.kind, flags, 'a1', opts.project), project, task,
-    extra: flags['auto-review'] ? { autoReview: true } : {} });
+    extra: flags['auto-review'] ? { autoReview: true, autoFix: { enabled: true, failedRounds: 0 } } : {} });
 }
 const PICK_USAGE = `[--agent ${Object.keys(AGENTS).join('|')}] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]`;
 
@@ -2436,7 +2451,7 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
     if (project.kind === 'plain' || (!project.kind && project.workflow === 'plain')) console.log(`project ${opts.project}: repository now looks like delivery; explicit plain selection retained, registration unchanged.`);
     else if (!project.kind && !project.workflow) console.log(`project ${opts.project}: repository now looks like delivery; ${workflow ? 'using delivery for this task' : 'current delivery selection retained'}, registration unchanged.`);
   }
-  fs.writeFileSync(brief, briefText({ id, kind: opts.kind, task, worktree, project: opts.project, report, tools: installedTools(), gate: intent, gateSkip: gateSkipOf(project), workflow, branch }));
+  fs.writeFileSync(brief, briefText({ id, kind: opts.kind, task, worktree, project: opts.project, report, tools: installedTools(), gate: intent, gateSkip: gateSkipOf(project), workflow, branch, autoFix: extra.autoFix }));
 
   withPlacementGate(h, () => {
     assertPreparing();
@@ -2688,7 +2703,7 @@ function reportText(task) {
   try { return fs.readFileSync(task.report, 'utf8').trim(); } catch { return ''; }
 }
 const eventLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
-// Observational only: part B owns effective required-check evaluation/rework.
+// Legacy review-only tasks retain observational CI rows.
 // A check result is not a readiness certificate, even when every observed row succeeds.
 function observeTaskCi(task) {
   try {
@@ -2724,6 +2739,162 @@ function observeTaskCi(task) {
   } catch (error) {
     return { unavailable: true, text: `CI unavailable - ${eventLine(redactGithub(error.message))}` };
   }
+}
+
+function observeRequiredCi(task, deadline = Date.now() + 10000) {
+  try {
+    const context = taskPullRequest({ ...task, pr: task.reviewWatch?.pr ?? task.pr, report: '' }, deadline);
+    if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('verified open PR unavailable');
+    const revalidate = () => {
+      const current = context.get(`pulls/${context.number}`);
+      if (current.state !== 'open' || current.merged_at || current.head?.sha !== context.pr.head.sha
+          || current.head?.ref !== context.pr.head.ref || current.head?.repo?.full_name !== context.pr.head.repo.full_name
+          || current.base?.ref !== context.pr.base?.ref) throw Error('PR head or identity changed during required CI observation');
+    };
+    const result = evaluateRequiredCi({ ...context, revalidate });
+    return { ...result, ...(result.reason ? { reason: redactGithub(result.reason) } : {}), pr: canonicalPrUrl(context.url), base: context.pr.base?.ref };
+  } catch (error) { return { state: 'unavailable', reason: redactGithub(error.message), rows: [], failed: [] }; }
+}
+function automaticReviewFact(h, task, snapshot) {
+  const reviewers = allTasks(h).filter(t => t.reviews === task.id && t.reviewHead === snapshot.head && ['reported', 'closed'].includes(t.state));
+  let reviewer = reviewers.find(t => t.id === task.reviewVerdict?.reviewer) ?? reviewers.at(-1);
+  if (!reviewer && task.reviewVerdict?.verdict === 'APPROVE' && !task.reviewVerdict.invalidated
+      && task.reviewVerdict.pr === snapshot.pr && approvalCovers(task, approvedHeadOf(task), snapshot.head).covered) {
+    try { reviewer = loadTask(h, task.reviewVerdict.reviewer); } catch { /* missing reports cannot approve */ }
+  }
+  if (!reviewer || task.reviewVerdict?.invalidated && task.reviewVerdict.reviewer === reviewer.id) return { state: 'pending' };
+  if (canonicalPrUrl(reviewer.pr) !== snapshot.pr) return { state: 'unavailable', reason: 'review PR identity mismatch' };
+  const report = reportText(reviewer), findings = reviewFindings(report);
+  return { ...findings, state: findings.valid ? 'settled' : 'unavailable', report, path: slash(reviewer.report), reviewer: reviewer.id,
+    fingerprint: eventFingerprint([reviewer.id, reviewer.reviewHead, report]) };
+}
+const ciFactKey = snapshot => eventFingerprint(snapshot ? [snapshot.pr, snapshot.head, snapshot.state, snapshot.rows] : null);
+function automaticFixRound(h, id, snapshot) {
+  if (!ownerState(h).mine) return null;
+  return withOwnedProcessLock(path.join(taskDir(h, id), 'auto-fix.lock'), () => {
+    let task = loadTask(h, id);
+    if (!task.autoFix?.enabled || !task.autoReview || task.kind !== 'ship' || task.selfFix
+        || !['working', 'reported'].includes(task.state) || task.stage === 'plan' && (!task.reportedHead || task.reportedHead === snapshot.head)
+        || /^Plan:/i.test(firstReportLine(task)) && task.state === 'reported') return null;
+    const attention = text => ({ text: `needs a person - ${text}`, attention: true });
+    const action = task.autoFix.action;
+    if (action && action.pr !== snapshot.pr && snapshot.pr) return attention('automatic fix PR identity changed; retained packet requires manual reconciliation');
+    if (action && ['sending', 'uncertain'].includes(action.status)) return attention(`automatic fix delivery uncertain; do not resend blindly; packet ${action.packet}`);
+    if (task.autoFix.escalated) return attention('second failed combined round; automatic review/fix cycling stopped; use manual commands');
+    if (action?.status === 'delivered' && action.head === snapshot.head) {
+      const notice = { text: `combined fix requested at ${action.head}; packet ${action.packet}; one delta review plus required CI remains` };
+      return task.waitSeen?.['auto-fix'] === eventFingerprint(notice) ? null : notice;
+    }
+    if (task.autoFix.fixHead && task.autoFix.fixHead !== snapshot.head && snapshot.head) return attention('head changed after the bounded delta review; manual review required');
+    const review = automaticReviewFact(h, task, snapshot);
+    const { report: originalReport, ...reviewFact } = review;
+    lockedTaskTransaction(h, id, current => {
+      writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, review: reviewFact }, updated: now() });
+    }, { observation: true });
+    if (review.state === 'unavailable') return attention(`review report malformed or unavailable: ${review.path ?? review.reason}`);
+    if (review.state !== 'settled' || !['green', 'none', 'failed'].includes(snapshot.state)) return null;
+    const failed = review.verdict === 'CHANGES NEEDED' || snapshot.state === 'failed';
+    if (!failed) return null; // readiness notices are separate from rework
+    if (action?.status === 'delivered') {
+      try {
+        const fresh = taskPullRequest({ ...task, pr: snapshot.pr, report: '' });
+        if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
+            || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base) return null;
+      } catch { return null; }
+      const escalated = lockedTaskTransaction(h, id, current => {
+        if (!sameWorker(current, task) || current.told !== task.told || current.autoFix?.action?.id !== action.id
+            || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) return false;
+        writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, failedRounds: 2, escalated: true,
+          secondFailure: { head: snapshot.head, review: review.fingerprint, ci: eventFingerprint(snapshot) } }, updated: now() });
+        return true;
+      }, { observation: true });
+      if (!escalated) return null;
+      return attention('second failed combined round; automatic review/fix cycling stopped; use manual commands');
+    }
+    if (action && action.head !== snapshot.head) return attention(`prepared fix is for an older head; reconcile packet ${action.packet} manually`);
+    const prepared = action ?? { id: randomUUID(), head: snapshot.head, pr: snapshot.pr, status: 'prepared' };
+    const packet = slash(path.join(taskDir(h, id), `fix-${prepared.id}.md`));
+    const payload = fixPacket({ id, action: prepared.id, head: snapshot.head, pr: snapshot.pr, review, ci: snapshot });
+    // The complete durable packet precedes its intent. Only this process-owned
+    // per-task controller lock is held, never the home-wide placement gate.
+    fs.writeFileSync(packet, payload, 'utf8');
+    const saved = lockedTaskTransaction(h, id, current => {
+      if (!sameWorker(current, task) || current.told !== task.told || current.autoFix?.action?.id !== action?.id
+          || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) return false;
+      writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, failedRounds: 1,
+        obligation: current.autoFix.obligation ?? { head: snapshot.head, pr: snapshot.pr, at: now() },
+        action: { ...prepared, packet, review: review.fingerprint, ci: eventFingerprint(snapshot) } }, updated: now() });
+      return true;
+    }, { observation: true });
+    if (!saved) return null;
+    let sent = false;
+    try {
+      withTaskLifecycle(h, id, () => {
+        const current = loadTask(h, id);
+        if (!sameWorker(current, task) || current.told !== task.told || current.reported !== task.reported
+            || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) throw Error('author generation/report or CI evidence changed; nothing was sent');
+        sendTaskTell(h, current, `Read the combined fix packet at \`${packet}\`. Address only its BLOCKING findings and failed required CI in one fix push; FOLLOW-UP items are separate backlog work.`, true, {
+          id: prepared.id, validate: () => {
+            const fresh = taskPullRequest({ ...current, pr: snapshot.pr, report: '' });
+            if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
+                || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base || automaticReviewFact(h, current, snapshot).fingerprint !== review.fingerprint) throw Error('PR head, identity or review changed; nothing was sent');
+          },
+        });
+        sent = true;
+      });
+    } catch (error) {
+      task = loadTask(h, id);
+      if (['sending', 'uncertain'].includes(task.autoFix?.action?.status)) return attention(`automatic fix delivery uncertain; do not resend blindly; packet ${packet}`);
+      return attention(`${eventLine(redactGithub(error.message))}; prepared packet ${packet} retained; no send attempted`);
+    }
+    if (sent) reviewLabels(h, id, 'rework');
+    return { text: `combined fix requested at ${snapshot.head}; packet ${packet}; one delta review plus required CI remains` };
+  }, { observation: true, busyCode: 6, busyMessage: `automatic fix busy: ${id}` });
+}
+
+function automaticReadiness(h, id, snapshot) {
+  if (!ownerState(h).mine) return null;
+  return withOwnedProcessLock(path.join(taskDir(h, id), 'auto-fix.lock'), () => {
+    const task = loadTask(h, id), state = task.autoFix;
+    if (!state?.enabled || !task.autoReview || task.kind !== 'ship' || task.selfFix || !['working', 'reported'].includes(task.state)) return null;
+    const previous = state.lastReadiness;
+    const review = automaticReviewFact(h, task, snapshot);
+    let eligible = ['green', 'none'].includes(snapshot.state) && review.state === 'settled' && review.verdict === 'APPROVE'
+      && !state.escalated && (!state.action || state.action.status === 'delivered' && state.action.head !== snapshot.head)
+      && (!state.fixHead || state.fixHead === snapshot.head)
+      && !(task.stage === 'plan' && (!task.reportedHead || task.reportedHead === snapshot.head))
+      && !(task.state === 'reported' && /^Plan:/i.test(firstReportLine(task)));
+    const fingerprint = eligible ? eventFingerprint([snapshot.pr, snapshot.head, snapshot.state, snapshot.rows, review.fingerprint]) : null;
+    const pendingNotice = () => state.readinessNotice && task.waitSeen?.readiness !== eventFingerprint(state.readinessNotice) ? state.readinessNotice : null;
+    if (fingerprint && previous?.fingerprint === fingerprint) return pendingNotice();
+    if (eligible) {
+      try {
+        // This is a notice publication, not a mergeability certificate. Recheck
+        // the locator/head immediately before publishing, never use a local ref.
+        const fresh = taskPullRequest({ ...task, pr: snapshot.pr, report: '' });
+        if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
+            || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base) eligible = false;
+      } catch { eligible = false; }
+    }
+    if (!eligible && !previous) return pendingNotice();
+    const revision = (state.readinessRevision ?? 0) + 1;
+    const notice = { text: eligible
+      ? `approval covers ${snapshot.head}; ${snapshot.state === 'none' ? 'no required checks configured' : 'required checks are green'}; merging is the person’s (not full mergeability proof). FOLLOW-UP backlog: ${review.followup.length} item(s), see ${review.path}`
+      : `approval/required-CI notice withdrawn for ${previous.head}; head, review or required evidence changed`, revision };
+    const saved = lockedTaskTransaction(h, id, current => {
+      if (!sameWorker(current, task) || current.told !== task.told || current.reported !== task.reported
+          || eventFingerprint(current.reviewVerdict ?? null) !== eventFingerprint(task.reviewVerdict ?? null)
+          || current.autoFix?.readinessRevision !== state.readinessRevision || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) return false;
+      writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, readinessRevision: revision, readinessNotice: notice,
+        lastReadiness: eligible ? { fingerprint, head: snapshot.head, pr: snapshot.pr, state: snapshot.state } : null }, updated: now() });
+      return true;
+    }, { observation: true });
+    return saved ? notice : null;
+  }, { observation: true, busyCode: 6, busyMessage: `automatic readiness busy: ${id}` });
+}
+
+function requiredCiText(snapshot) {
+  return `required CI ${snapshot.state}${snapshot.head ? ` at ${snapshot.head}` : ''}${snapshot.reason ? ` - ${eventLine(redactGithub(snapshot.reason))}` : ''}${snapshot.rows.length ? `: ${snapshot.rows.map(r => `${eventLine(r.name)}: ${r.state}`).join('; ')}` : ''}`;
 }
 
 function cmdWait(args) {
@@ -2859,13 +3030,38 @@ function cmdWait(args) {
       // A local result takes priority over slow observations of unrelated ships.
       const candidates = ids.filter(id => loadTask(h, id).autoReview && (!done() || settled.has(id)
         || [...settled.keys()].some(child => loadTask(h, child).reviews === id)));
+      const observationDeadline = Date.now() + 10000;
+      // Least recently admitted evidence first: a large/pending fleet cannot
+      // repeatedly strand the same tail when the shared budget is exhausted.
+      candidates.sort((a, b) => (loadTask(h, a).autoFix?.observedAt ?? '').localeCompare(loadTask(h, b).autoFix?.observedAt ?? ''));
       for (const id of candidates) {
+        if (Date.now() >= observationDeadline) break;
         autoReviewTasks(h, [id]);
         const task = loadTask(h, id);
         if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(firstReportLine(task))) || !['working', 'reported'].includes(task.state)) continue;
-        const snapshot = observeTaskCi(task);
+        const required = task.autoFix?.enabled === true;
+        const snapshot = required ? observeRequiredCi(task, observationDeadline) : observeTaskCi(task);
+        if (required && mine) lockedTaskTransaction(h, id, current => {
+          if (sameWorker(current, task) && current.autoFix?.enabled) writeJson(taskFile(h, id), { ...current,
+            autoFix: { ...current.autoFix, head: snapshot.head ?? null, pr: snapshot.pr ?? current.autoFix.pr, ci: snapshot, observedAt: now() }, updated: now() });
+        }, { observation: true });
         const receipt = { id, key: 'ci', value: eventFingerprint(snapshot) };
+        if (required) snapshot.text = requiredCiText(snapshot);
         if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
+        if (required && mine) {
+          const result = automaticFixRound(h, id, snapshot);
+          if (result) {
+            const fixReceipt = { id, key: 'auto-fix', value: eventFingerprint(result) };
+            if (!delivered(fixReceipt)) addEvent({ id, ...result, receipt: fixReceipt });
+          }
+        }
+        if (required && mine) {
+          const readiness = automaticReadiness(h, id, snapshot);
+          if (readiness) {
+            const readyReceipt = { id, key: 'readiness', value: eventFingerprint(readiness) };
+            if (!delivered(readyReceipt)) addEvent({ id, text: readiness.text, receipt: readyReceipt });
+          }
+        }
         if (task.reviewWatch?.error) {
           const reviewReceipt = { id, key: 'review-error', value: eventFingerprint(task.reviewWatch.error) };
           if (!delivered(reviewReceipt)) addEvent({ id, text: `review unavailable - ${task.reviewWatch.error}`, receipt: reviewReceipt });
@@ -2896,7 +3092,7 @@ function cmdWait(args) {
       consume(receiptFor(loadTask(h, id)));
     }
   }
-  for (const event of events) { console.log(`== ${event.id}: ${event.text}`); consume(event.receipt); }
+  for (const event of events) { console.log(`== ${event.id}: ${event.text}`); consume(event.receipt); if (event.attention) stuck++; }
   if (stuck) process.exitCode = 7; else if (pending) process.exitCode = 124;
 }
 
@@ -3788,7 +3984,7 @@ function cmdTell(args) {
   reviewLabels(h, id, rework ? 'rework' : 'followup');
   console.log(`told ${id}; next: crew wait ${id}`);
 }
-function sendTaskTell(h, task, message, rework = false) {
+function sendTaskTell(h, task, message, rework = false, automatic = null) {
   const id = task.id;
   const no = (reason, code = 4) => { throw Object.assign(Error(reason), { code }); };
   if (!['working', 'reported'].includes(task.state)) no(`Task ${id} is ${task.state}; there is no worker to tell. Spawn a new task instead.`, 2);
@@ -3799,16 +3995,23 @@ function sendTaskTell(h, task, message, rework = false) {
   const text = `Message from the coordinator about task ${id}: ${message}\nWhen you have dealt with it, rewrite ${task.report} so it holds the complete, current result, then run \`crew done ${id}\` again and stop.`;
   // The task is open again BEFORE the message goes out, so a fast worker's new report is
   // never overwritten by this command.
+  automatic?.validate(); // final exact PR/head read after the live/permission probe
   const told = now();
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker(current, task) || current.state !== task.state || current.reported !== task.reported || current.told !== task.told) no('worker or report changed; nothing was sent');
-    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1, updated: now() });
+    if (automatic && (current.autoFix?.action?.id !== automatic.id || current.autoFix.action.status !== 'prepared')) no('automatic action changed; nothing was sent');
+    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1, updated: now(),
+      ...(automatic ? { autoFix: { ...current.autoFix, action: { ...current.autoFix.action, status: 'sending', terminal: task.terminal, attempted: told } } } : {}) });
   }, { waitMs: 10000 });
   const sent = hc(['send', task.terminal, text]);
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker({ ...current, state: task.state }, task) || current.told !== told) return;
-    if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
-    if (sent.code === 0 && rework) writeJson(taskFile(h, id), { ...current, reworks: (current.reworks ?? 0) + 1, updated: now() });
+    if (automatic) writeJson(taskFile(h, id), { ...current, updated: now(), ...(sent.code === 0 && rework ? { reworks: (current.reworks ?? 0) + 1 } : {}),
+      autoFix: { ...current.autoFix, action: { ...current.autoFix.action, status: sent.code === 0 ? 'delivered' : 'uncertain', acknowledged: sent.code === 0 ? now() : null } } });
+    else {
+      if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
+      if (sent.code === 0 && rework) writeJson(taskFile(h, id), { ...current, reworks: (current.reworks ?? 0) + 1, updated: now() });
+    }
   }, { waitMs: 10000 });
   if (sent.code !== 0) no(`Core did not deliver the message to terminal ${task.terminal}: ${lastLine(sent.stderr || sent.stdout)}`, 4);
 }
@@ -3908,6 +4111,18 @@ function autoReviewTasks(h, ids) {
           return true;
         }, { observation: true });
         if (!saved || activeReview(h, id)) return;
+        const automatic = loadTask(h, id).autoFix;
+        if (automatic?.enabled && (automatic.escalated || ['sending', 'uncertain', 'prepared'].includes(automatic.action?.status))) return;
+        if (automatic?.enabled && automatic.action?.status === 'delivered') {
+          if (head === automatic.action.head || automatic.fixHead && head !== automatic.fixHead) return;
+          const allowed = lockedTaskTransaction(h, id, current => {
+            if (current.autoFix?.escalated || current.autoFix?.action?.id !== automatic.action.id
+                || current.autoFix.action.status !== 'delivered' || current.autoFix.fixHead && current.autoFix.fixHead !== head) return false;
+            writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, fixHead: head }, updated: now() });
+            return true;
+          }, { observation: true });
+          if (!allowed) return;
+        }
         // Approving a plan reopens the task before its first implementation push.
         // Do not mistake that unchanged plan head for a code checkpoint.
         if (task.stage === 'plan' && (!task.reportedHead || task.reportedHead === head)) return;
@@ -4027,7 +4242,7 @@ function pullRequestReviewHead(task, known) {
 }
 // Existing-PR publication must prove repository and branch identity; the report
 // link is only a locator. This helper does not gate review or poll CI.
-function taskPullRequest(task) {
+function taskPullRequest(task, deadline = Date.now() + 10000) {
   let url = reviewPrUrl(task);
   if (!url && task.workflow) {
     const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
@@ -4035,7 +4250,7 @@ function taskPullRequest(task) {
     url = found.stdout.trim();
   }
   if (!url) return null;
-  const api = reviewApi(url, task), pr = api.get(`pulls/${api.number}`);
+  const api = reviewApi(url, task, deadline), pr = api.get(`pulls/${api.number}`);
   const origin = run('git', ['-C', task.worktree, 'config', '--get', 'remote.origin.url'], { timeout: 2000 });
   const repository = /[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/.exec(origin.stdout.trim())?.[1];
   const current = run('git', ['-C', task.worktree, 'symbolic-ref', '--short', 'HEAD'], { timeout: 2000 });
@@ -4054,18 +4269,20 @@ function reviewPrUrl(task) {
   const report = task.gate ? text : text.trim().split(/\r?\n/)[0];
   return PR_LINK.exec(report)?.[0] ?? task.pr ?? task.prFacts?.url ?? task.reviewVerdict?.pr;
 }
-function reviewApi(url, task) {
+function reviewApi(url, task, deadline = Date.now() + 10000) {
   const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(url ?? '');
   if (!m) throw Error('implementation PR URL unavailable');
-  const repo = `repos/${m[2]}/${m[3]}`, deadline = Date.now() + 10000;
-  const get = endpoint => {
+  const repo = `repos/${m[2]}/${m[3]}`;
+  const request = args => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('GitHub evidence read budget exhausted');
-    const r = gh(['api', '--hostname', m[1], '--method', 'GET', `${repo}/${endpoint}`], { task, timeout: Math.min(2000, remaining) });
+    const r = gh(['api', '--hostname', m[1], ...args], { task, timeout: Math.min(2000, remaining) });
     if (r.code !== 0) throw Error((r.stderr || r.stdout).trim().replace(/\s+/g, ' ') || 'GitHub unavailable');
     try { return JSON.parse(r.stdout); } catch { throw Error('GitHub evidence unreadable'); }
   };
-  return { get, repo, number: Number(m[4]), repository: `${m[2]}/${m[3]}`, hostname: m[1] };
+  const get = endpoint => request(['--method', 'GET', `${repo}/${endpoint}`]);
+  const graph = query => request(['--method', 'POST', 'graphql', '-f', `query=${query}`]);
+  return { get, graph, repo, number: Number(m[4]), repository: `${m[2]}/${m[3]}`, hostname: m[1] };
 }
 // Classify only the task lineage: a proven clean base merge imports already-owned base
 // history, not new worker commits. Unknown evidence always remains in the review scope.
@@ -4555,7 +4772,7 @@ function cmdLand(args) {
 const TOOL_ROOT = slash(path.resolve(process.env.CREW_TOOL_ROOT || HERE));
 // The tool's own folder is the repository root; infrastructure is not a repair target.
 export function repairFile(file) {
-  return ['crew.mjs', 'crew.test.mjs', 'README.md'].includes(file) || /^(bin|docs)\/.+/.test(file);
+  return ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md'].includes(file) || /^(bin|docs)\/.+/.test(file);
 }
 // Update and crash records. Before 0.7 they sat directly in ~/.crew; one found there is moved
 // the first time a command uses it.
@@ -4652,9 +4869,9 @@ function cmdFix(args) {
     '', '## The problem, as the coordinator saw it', problem,
     ...(crashes.length ? ['', '## Crash records from this machine (read them)', ...crashes.map(f => `- \`${slash(f)}\``)] : []),
     '', '## What to do',
-    '1. Find the cause in `crew.mjs`. Say so in the report if the problem is not a defect in crew.',
+    '1. Find the cause in `crew.mjs`, `required-ci.mjs` or `auto-fix.mjs`. Say so in the report if the problem is not a defect in crew.',
     '2. Add a check to `crew.test.mjs` that fails because of the defect, then make the smallest change that fixes it.',
-    '3. Change only `crew.mjs`, `crew.test.mjs`, `README.md`, or files under `bin/` and `docs/`. Repository infrastructure is out of scope.',
+    '3. Change only `crew.mjs`, `crew.test.mjs`, `required-ci.mjs`, `required-ci.test.mjs`, `auto-fix.mjs`, `README.md`, or files under `bin/` and `docs/`. Repository infrastructure is out of scope.',
     '4. Run `node crew.test.mjs` and keep going until it exits 0. The fix is published only if the whole suite passes.',
     '5. Commit on this branch and stop. Do not push or open a pull request: after its checks, the coordinator opens the pull request with `crew selfrepair`. The person merges it.',
     '6. In the report give the cause, the change and the new check, each in a line or two.',
@@ -5040,6 +5257,7 @@ function cmdStatus(args) {
       ...(t.workflow ? { workflow: t.workflow, stage: t.stage ?? null } : {}),
       ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
       ...(t.autoReview ? { autoReview: true, reviewWatch: t.reviewWatch ?? null } : {}),
+      ...(t.autoFix ? { autoFix: t.autoFix } : {}),
       ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t) };
   });
   // A closed task whose copy still waits to be returned is not hidden: --all lists it with its
@@ -5087,7 +5305,9 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew config worker-space --set-local <mode> --home <absolute-home> --json   local worker-space-only preference; no ownership needed
       existing workers never move; reviews and replacements inherit their task's space; connected project names need compatible Herdr
   crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
-      --auto-review: owner wait reviews each observed pushed head, one reviewer, newest head wins; no daemon
+      --auto-review: owner wait reviews each observed pushed head and enables one combined fix; effective required CI, exact head; no daemon
+      packet in task folder, one short message; FOLLOW-UP is backlog-only; second failure/uncertain send needs a person
+      approval + green required checks (or none configured) wakes wait; stale evidence withdraws notice; person-only merge, labels advisory
       or --task-file <UTF-8 file> instead of positional task text (multiline safe)
       PowerShell: crew.ps1 forwards multiline task text without cmd.exe truncation
       who: ${PICK_USAGE}

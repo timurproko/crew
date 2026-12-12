@@ -8,6 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runGroups, suiteJobs } from './docs/suite-runner.mjs';
+import { requiredCiTests } from './required-ci.test.mjs';
 // Clear session policy before importing crew: it captures home/Core/tool defaults
 // at module evaluation, not only when the child CLI is launched.
 for (const key of Object.keys(process.env)) {
@@ -598,7 +599,7 @@ const parse = JSON.parse; JSON.parse = (...args) => {
   f.status(other); shown = JSON.parse(f.call(['agents', '--json']).out); assert.equal(shown.candidates[0].model, '123'); assert.equal(shown.candidates[0].floor, 50);
 });
 gapTests['repair-scope'] = () => {
-  for (const file of ['crew.mjs', 'crew.test.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
+  for (const file of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
   for (const file of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', 'package.json', 'scripts/build.mjs', 'LICENSE', '.gitignore', '.gitattributes', 'openspec/specs/tool-maintenance/spec.md', 'crew/crew.mjs', 'other.mjs', 'bin-other/file']) assert.ok(!repairFile(file), file);
 };
 function repairFixture(name, sharedOrigin) {
@@ -606,7 +607,7 @@ function repairFixture(name, sharedOrigin) {
   const owner = `repair-owner-${name}`;
   fs.mkdirSync(seed, { recursive: true }); git('-C', seed, 'init', '-q', '-b', 'main');
   // Copy only the tool, never checkout metadata, infrastructure or nested scratch clones.
-  for (const name of ['crew.mjs', 'crew.test.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
+  for (const name of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
   commit(seed, { 'package.json': '{"private":true}\n', 'docs/selftest.mjs': "import fs from 'node:fs'; process.exit(fs.existsSync(new URL('./broken', import.meta.url)) ? 1 : 0);\n" }, 'baseline');
   if (!sharedOrigin) git('clone', '-q', '--bare', seed, origin);
   git('clone', '-q', slash(origin), repo);
@@ -633,7 +634,8 @@ console.log('https://github.com/acme/crew/pull/' + log.filter(x => x.a[1] === 'c
   fs.writeFileSync(path.join(agents, WINDOWS ? 'pi.cmd' : 'pi'), 'fixture availability marker; never executed\n');
   const env = { CREW_CLAUDE_ACCOUNTS: '', CREW_GH: fakeGh, CREW_SELFTEST: 'node docs/selftest.mjs', CREW_WORKTREES: path.join(dir, 'copies'), CREW_AGENT_PATH: agents };
   const call = (args, extra = {}) => crew(args, { script, cwd: home, terminal: owner, env: { ...env, ...extra } });
-  assert.equal(call(['init', home]).code, 0); assert.equal(call(['start']).code, 0);
+  const initialized = call(['init', home]), started = call(['start']);
+  assert.equal(initialized.code, 0, initialized.out); assert.equal(started.code, 0, started.out);
   const task = id => JSON.parse(fs.readFileSync(path.join(home, 'tasks', id, 'task.json'), 'utf8'));
   const reported = t => { fs.writeFileSync(t.report, 'Repaired.'); const r = crew(['done', t.id], { script, cwd: home, terminal: t.terminal, env }); assert.equal(r.code, 0, r.out); };
   return { dir, repo, origin, home, call, task, reported, log, merged, down, delivery, deliveryLog, fakeGh, owner, env };
@@ -5651,7 +5653,7 @@ cp.spawnSync=(command,args,options)=>{
   fs.writeFileSync(fakeGh, `import fs from 'node:fs'; import {spawn,spawnSync} from 'node:child_process';
 const a=process.argv.slice(2), file=${JSON.stringify(state)}, s=JSON.parse(fs.readFileSync(file,'utf8')), log=${JSON.stringify(log)};
 let task; try { task=JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+s.watch+'/task.json','utf8')); } catch {}
-const method=a[a.indexOf('--method')+1], endpoint=a.find(x=>x.startsWith('repos/')), input=a.includes('--input') ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
+const method=a[a.indexOf('--method')+1], endpoint=a.find(x=>x.startsWith('repos/')||x==='graphql'), input=a.includes('--input') ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
 if(a[0]==='auth') { if(s.loggedIn && a.includes(s.loggedIn)) { console.log('project-secret'); process.exit(0); } process.exit(1); }
 fs.writeFileSync(log,JSON.stringify([...JSON.parse(fs.readFileSync(log,'utf8')),{a,method,endpoint,input,saved:task?.state,projectCredential:process.env.GH_TOKEN==='project-secret',host:process.env.GH_HOST}]));
 if(s.requireCredential && process.env.GH_TOKEN!=='project-secret') { console.error('wrong GitHub account'); process.exit(1); }
@@ -5677,7 +5679,17 @@ if((s.duringVerdict || s.duringFinish) && task?.state==='working' && endpoint.en
     if(done.status!==0) fail(done.stdout+done.stderr);
   }
 }
-if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
+if(endpoint==='graphql') {
+  if(s.requiredDenied) fail('required policy denied');
+  const checks=s.checks??[],statuses=s.statuses??[],requirements=s.requiredChecks??[];
+  const nodes=[...checks.map(c=>({__typename:'CheckRun',databaseId:c.id,name:c.name,status:c.status.toUpperCase(),conclusion:c.conclusion?.toUpperCase()??null,
+    isRequired:requirements.some(r=>r.context===c.name&&(r.app===null||r.app===c.app?.id)),checkSuite:{app:{databaseId:c.app?.id}}})),
+    ...statuses.map(c=>({__typename:'StatusContext',context:c.context,state:c.state.toUpperCase(),isRequired:requirements.some(r=>r.context===c.context&&r.app===null)}))];
+  console.log(JSON.stringify(s.graphResponse??{data:{repository:{nameWithOwner:'acme/demo',ref:{name:'main',branchProtectionRule:s.classicNone?null:{requiresStatusChecks:true,requiredStatusChecks:requirements.map(r=>({context:r.context,app:r.app===null?null:{databaseId:r.app}}))}},
+    pullRequest:{headRefOid:s.head,baseRefName:'main',commits:{nodes:[{commit:{oid:s.head,statusCheckRollup:{contexts:{pageInfo:{hasNextPage:false},nodes}}}}]}}}}}));
+}
+else if(endpoint.includes('/rules/branches/')) { if(s.rulesDenied)fail('rules unavailable'); console.log(JSON.stringify(s.rules??[])); }
+else if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
 else if(endpoint.endsWith('/contents/labels/base.json')) {
   if(s.manifestDenied) fail('manifest unavailable');
   if(s.manifestDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.manifestDelay);
@@ -5687,6 +5699,7 @@ else if(method==='GET' && endpoint.includes('/check-runs?')) {
   if(s.checksDenied) fail('checks unavailable');
   console.log(JSON.stringify({check_runs:(s.checks ?? [{id:1,name:'Readiness',status:'completed',conclusion:'success'}]).map(c=>({head_sha:s.head,html_url:'https://checks.test/'+c.id,...c}))}));
   if(s.moveAfterChecks) { s.head=s.moveAfterChecks; s.moveAfterChecks=null; fs.writeFileSync(file,JSON.stringify(s)); }
+  if(s.moveAtPublication) { s.readsAfterChecks=0; fs.writeFileSync(file,JSON.stringify(s)); }
 }
 else if(method==='GET' && endpoint.includes('/statuses?')) console.log(JSON.stringify(s.statuses ?? []));
 else if(method==='GET' && endpoint.includes('/commits/')) console.log(JSON.stringify(s.commits?.[endpoint.split('/').at(-1)] ?? {}));
@@ -5700,6 +5713,9 @@ else if(endpoint.endsWith('/pulls/42/reviews')) {
 }
 else if(method==='GET' && endpoint.includes('/pulls/')) {
   if(s.remote) { const head=spawnSync('git',['--git-dir',s.remote,'rev-parse',s.branch ?? 'feature/ship'],{encoding:'utf8'}); if(head.status===0)s.head=head.stdout.trim(); }
+  if(s.moveAtPublication && s.readsAfterChecks!==undefined) {
+    s.readsAfterChecks++; if(s.readsAfterChecks===2) {s.head=s.moveAtPublication;s.moveAtPublication=null;} fs.writeFileSync(file,JSON.stringify(s));
+  }
   if(s.prDenied) fail('PR state unavailable');
   if(s.prDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.prDelay);
   const recorded = ${JSON.stringify(recordedRestPr(42, 'feature/ship', 'pull-get-open.json'))};
@@ -5972,7 +5988,7 @@ gapTests['terminal-pr-discovery'] = () => {
 gapTests['coordinator-parallel-loop'] = () => {
   const f=gapFixture('parallel-coordinator'), file=path.join(f.home,'coordinator','AGENTS.md');
   const expected=fs.readFileSync(file,'utf8'), text=expected.replace(/\s+/g,' ');
-  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks']) assert.ok(text.includes(part),part);
+  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks','automatic-fix consent','one combined fix packet','Uncertain sends','no required checks configured','labels stay advisory','only the person merges']) assert.ok(text.includes(part),part);
   fs.writeFileSync(file,'old coordinator instructions');
   const r=f.call(['start']); assert.equal(r.code,0,r.out); assert.match(r.out,/coordinator rules changed/);
   assert.equal(fs.readFileSync(file,'utf8'),expected,'Existing homes receive the new baseline at crew start');
@@ -6623,6 +6639,170 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   } finally { waiter.child.kill(); await waiter.result; }
 };
 
+function autoFixFixture(name) {
+  const f = reviewLabelsFixture(`auto-fix-${name}`), ship = f.parent(); reviewRemote(f, ship);
+  f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
+  const ci = (state = 'success') => f.control({ requiredChecks: [{ context: 'suite', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: state === 'pending' ? 'in_progress' : 'completed', conclusion: state === 'pending' ? null : state }] });
+  ci();
+  const wait = () => f.call(['wait', ship.id, '--timeout', '0.01']);
+  const sends = () => readWorld().log.filter(a => a[0] === 'send' && a[1] === ship.terminal);
+  const push = name => { const head = commit(ship.worktree, { [`${name}.txt`]: name }, name); git('-C', ship.worktree, 'push', '-q', 'origin', ship.branch); f.control({ head }); return head; };
+  return { ...f, ship, ci, wait, sends, push };
+}
+
+gapTests['auto-combined-fix'] = () => {
+  // Review first: no split request while CI is pending; first failure is one obligation.
+  const f = autoFixFixture('review-first'), first = f.start().task; f.ci('pending');
+  assert.equal(f.done(first, 'CHANGES NEEDED\n\nBLOCKING code.js: broken behavior.\n  Multiline reproduction.\nFOLLOW-UP docs.md: polish later.').code, 0);
+  f.wait(); assert.equal(f.sends().length, 0);
+  f.ci(); let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /combined fix requested at/);
+  assert.equal(f.sends().length, 1); let saved = f.task('ship');
+  assert.equal(saved.autoFix.failedRounds, 1); assert.equal(saved.autoFix.action.status, 'delivered');
+  assert.equal(saved.reworks, 1); assert.equal(saved.reviewVerdict.verdict, 'CHANGES NEEDED');
+  const packet = fs.readFileSync(saved.autoFix.action.packet, 'utf8');
+  for (const part of [first.report.replaceAll('\\', '/'), 'BLOCKING code.js', 'Multiline reproduction.', 'FOLLOW-UP docs.md', '## Failed required CI\n\nnone']) assert.ok(packet.includes(part), part);
+  f.wait(); f.ci('failure'); f.wait(); assert.equal(f.sends().length, 1, 'same head/rerun does not spend another round');
+  r = f.call(['relaunch', 'ship', '--agent', 'a1', '--model', 'openai-codex/fake-fix']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task('ship').autoFix.action.id, saved.autoFix.action.id, 'provider/session replacement preserves the opaque obligation');
+  assert.equal(f.task('ship').autoFix.failedRounds, 1);
+  const head = f.push('fix'); f.ci(); f.wait(); const second = f.task('ship-review-2');
+  assert.equal(second.reviewHead, head); assert.equal(second.reviewMode, 'delta');
+  assert.equal(f.done(second, 'CHANGES NEEDED\nBLOCKING fix.txt: still broken.').code, 0);
+  r = f.wait(); assert.equal(r.code, 7, r.out); assert.match(r.out, /second failed combined round/);
+  saved = f.task('ship'); assert.equal(saved.autoFix.failedRounds, 2); assert.equal(saved.autoFix.escalated, true);
+  f.push('third'); f.wait(); assert.ok(!fs.existsSync(path.join(f.home, 'tasks', 'ship-review-3'))); assert.equal(f.sends().length, 1);
+  r = f.call(['tell', 'ship', '--rework', 'Manual escape after involving the person.']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task('ship').autoFix.failedRounds, 2, 'manual commands never reset the automatic budget');
+  // CI first, APPROVE plus FOLLOW-UP: only CI is mandatory, report is not falsified.
+  const g = autoFixFixture('ci-first'), review = g.start().task; g.ci('failure');
+  // Retain both required GraphQL/REST attempts: the cancelled predecessor must
+  // not prevent the newer failure from joining the review into one fix request.
+  g.control({ checks: [{ ...g.control().checks[0], id: 1, conclusion: 'cancelled' }, ...g.control().checks] });
+  g.wait(); assert.equal(g.sends().length, 0);
+  const long = 'FOLLOW-UP docs.md: "quoted" café 漢字 🛠\n  continuation with `$()`, apostrophe\'s.\n'.repeat(240);
+  assert.equal(g.done(review, `APPROVE\n\n## What I checked\nRead diff.\n${long}`).code, 0);
+  r = g.wait(); assert.equal(r.code, 0, r.out); assert.equal(g.sends().length, 1);
+  const combined = fs.readFileSync(g.task('ship').autoFix.action.packet, 'utf8');
+  assert.ok(combined.includes(long.trimEnd())); assert.match(combined, /## BLOCKING\n\nnone/); assert.match(combined, /suite: https:\/\/checks.test\/2/);
+  assert.ok(g.sends()[0][2].length < 1800, 'long findings never enter the Core command line');
+  assert.equal(g.task('ship').reviewVerdict.verdict, 'APPROVE', 'CI must not invent a negative review');
+  g.push('ci-fix'); g.wait(); const ciSecond = g.task('ship-review-2'); g.done(ciSecond, 'APPROVE\n## What I checked\nFix only.');
+  r = g.wait(); assert.equal(r.code, 7, r.out); assert.match(r.out, /second failed combined round/);
+  assert.equal(g.task('ship').reviewVerdict.verdict, 'APPROVE');
+  const green = autoFixFixture('followup'), approved = green.start().task;
+  green.done(approved, 'APPROVE\nFOLLOW-UP docs.md: backlog only.'); green.wait(); assert.equal(green.sends().length, 0);
+};
+
+gapTests['auto-fix-delivery'] = async () => {
+  const blocked = autoFixFixture('blocked'), reviewer = blocked.start().task;
+  blocked.done(reviewer, 'CHANGES NEEDED\nBLOCKING file.js: missing behavior.');
+  setTerminal(blocked.ship.terminal, { status: { state: 'blocked', msg: 'Need permission' } });
+  let r = blocked.wait(); assert.equal(r.code, 7, r.out); assert.equal(blocked.sends().length, 0); assert.equal(blocked.task('ship').autoFix.action.status, 'prepared');
+  const action = blocked.task('ship').autoFix.action.id;
+  setTerminal(blocked.ship.terminal, { status: { state: 'idle' }, reportOnSend: path.join(blocked.home, 'tasks', 'ship', 'task.json') });
+  r = blocked.wait(); assert.equal(r.code, 0, r.out); assert.equal(blocked.sends().length, 1);
+  assert.equal(blocked.task('ship').autoFix.action.id, action); assert.equal(blocked.task('ship').state, 'reported', 'fast done survives acknowledgment');
+  assert.equal(blocked.task('ship').autoFix.action.status, 'delivered');
+  const ambiguous = autoFixFixture('ambiguous'), next = ambiguous.start().task;
+  ambiguous.done(next, 'CHANGES NEEDED\nBLOCKING file.js: incorrect.'); setTerminal(ambiguous.ship.terminal, { sendError: true });
+  r = ambiguous.wait(); assert.equal(r.code, 7, r.out); assert.match(r.out, /delivery uncertain/);
+  assert.equal(ambiguous.task('ship').autoFix.action.status, 'uncertain');
+  setTerminal(ambiguous.ship.terminal, { sendError: false }); ambiguous.wait(); assert.equal(ambiguous.sends().length, 1, 'uncertain send is never retried automatically');
+  // Simulate process death in the send/receipt window.
+  ambiguous.save({ ...ambiguous.task('ship'), autoFix: { ...ambiguous.task('ship').autoFix, action: { ...ambiguous.task('ship').autoFix.action, status: 'sending' } } });
+  ambiguous.wait(); assert.equal(ambiguous.sends().length, 1);
+  const gone = autoFixFixture('gone'), goneReview = gone.start().task;
+  gone.done(goneReview, 'CHANGES NEEDED\nBLOCKING file.js: incorrect.'); setTerminal(gone.ship.terminal, { state: 'finished' });
+  r = gone.wait(); assert.equal(r.code, 7, r.out); assert.match(r.out, /gone/); assert.equal(gone.sends().length, 0);
+  const unavailable = autoFixFixture('unavailable'), unknownReview = unavailable.start().task;
+  unavailable.done(unknownReview, 'CHANGES NEEDED\nBLOCKING file.js: missing.'); fs.writeFileSync(world, JSON.stringify({ ...readWorld(), silent: true }));
+  r = unavailable.wait(); fs.writeFileSync(world, JSON.stringify({ ...readWorld(), silent: false })); assert.equal(r.code, 7, r.out); assert.equal(unavailable.sends().length, 0);
+  const changed = autoFixFixture('head-churn'), stale = changed.start().task;
+  changed.done(stale, 'CHANGES NEEDED\nBLOCKING file.js: stale.'); changed.control({ moveAfterChecks: 'b'.repeat(40) });
+  changed.wait(); assert.equal(changed.sends().length, 0, 'head revalidation suppresses old findings');
+  const concurrent = autoFixFixture('concurrent'), concurrentReview = concurrent.start().task;
+  concurrent.done(concurrentReview, 'CHANGES NEEDED\nBLOCKING file.js: incorrect.');
+  const launch = () => projectProcess(concurrent, ['wait', 'ship', '--timeout', '0.01'], { terminal: 'owner-labels-auto-fix-concurrent', env: concurrent.env });
+  const a = launch(), b = launch();
+  try { const results = await Promise.all([a.result, b.result]); for (const result of results) assert.equal(result.code, 0, result.out);
+    assert.equal(concurrent.sends().length, 1, 'concurrent waits share one durable intent');
+    concurrent.wait(); assert.equal(concurrent.sends().length, 1, 'restart preserves the same action');
+  } finally { a.child.kill(); b.child.kill(); await Promise.all([a.result, b.result]); }
+};
+
+gapTests['auto-fix-events'] = () => {
+  const f = autoFixFixture('events'), reviewer = f.start().task;
+  f.done(reviewer, 'APPROVE\n\n## What I checked\nRead diff.\nFOLLOW-UP docs.md: queue separately.');
+  // GitHub preserves historical required nodes when a same-head run is replaced.
+  // Only the verified current successful attempt should drive this ready notice.
+  f.control({ checks: [{ ...f.control().checks[0], id: 1, conclusion: 'cancelled' }, ...f.control().checks] });
+  let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /approval covers [a-f0-9]+; required checks are green/);
+  assert.match(r.out, /merging is the person/); assert.match(r.out, /FOLLOW-UP backlog: 1 item/);
+  const first = f.task('ship').autoFix.lastReadiness; assert.equal(first.head, f.control().head); assert.equal(f.sends().length, 0);
+  // Reproduce interruption after durable publication but before the wait receipt.
+  const savedNotice = f.task('ship'); delete savedNotice.waitSeen.readiness; f.save(savedNotice);
+  r = f.wait(); assert.match(r.out, /required checks are green/, 'unconsumed durable notice survives restart');
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /approval covers/);
+  f.ci('pending'); r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /notice withdrawn/); assert.equal(f.task('ship').autoFix.lastReadiness, null);
+  f.ci(); r = f.wait(); assert.match(r.out, /required checks are green/); assert.equal(f.task('ship').autoFix.readinessRevision, 3);
+  f.control({ requiredDenied: true }); r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.equal(f.task('ship').autoFix.lastReadiness, null);
+  f.control({ requiredDenied: false }); r = f.wait(); assert.match(r.out, /required checks are green/);
+  const before = f.task('ship').autoFix.readinessRevision;
+  // Optional failures are not required-CI transitions and do not request rework.
+  f.control({ checks: [...f.control().checks, { id: 8, name: 'optional', app: { id: 42 }, status: 'completed', conclusion: 'failure' }] });
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.equal(f.task('ship').autoFix.readinessRevision, before);
+  r = f.call(['tell', 'ship', 'Informational note only.']); assert.equal(r.code, 0, r.out);
+  f.wait(); assert.equal(f.task('ship').autoFix.lastReadiness.fingerprint, first.fingerprint);
+  r = f.call(['tell', 'ship', '--rework', 'Manual request for code changes.']); assert.equal(r.code, 0, r.out);
+  r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.equal(f.sends().length, 2, 'only the two explicit manual messages were sent');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  // A later explicit review can resolve manual rework without resetting budgets.
+  const manual = f.start('ship', '-2').task; f.done(manual, 'APPROVE\n## What I checked\nRequested changes.');
+  r = f.wait(); assert.match(r.out, /required checks are green/);
+  const next = f.push('new-head'); r = f.wait(); assert.match(r.out, /notice withdrawn/); assert.doesNotMatch(r.out, /approval covers/);
+  const current = f.task('ship-review-3'); assert.equal(current.reviewHead, next);
+  f.done(current, 'APPROVE\nFOLLOW-UP docs.md: separate task.'); r = f.wait(); assert.match(r.out, new RegExp(`approval covers ${next}`));
+  f.control({ requiredChecks: [], classicNone: true }); r = f.wait(); assert.match(r.out, /no required checks configured/);
+  assert.equal(f.task('ship').autoFix.lastReadiness.state, 'none');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  const calls = f.calls().length, saved = f.task('ship').autoFix;
+  const shown = JSON.parse(f.call(['status', '--json']).out); assert.deepEqual(shown.tasks.find(t => t.id === 'ship').autoFix, saved); assert.equal(f.calls().length, calls);
+  f.control({ requiredDenied: true }); r = f.call(['wait', 'ship', '--timeout', '0.01'], { CREW_TERMINAL: 'inspector' });
+  assert.equal(r.code, 0, r.out); assert.deepEqual(f.task('ship').autoFix, saved, 'inspectors cannot withdraw readiness or consume owner facts');
+  assert.equal(f.task('ship').autoFix.failedRounds, 0);
+  const publication = autoFixFixture('publication'), fixed = publication.start().task;
+  publication.done(fixed, 'APPROVE\n## What I checked\nRead diff.');
+  const moved = commit(publication.ship.worktree, { 'publication.txt': 'new head' }, 'head moves during publication');
+  publication.control({ moveAtPublication: moved }); r = publication.wait();
+  assert.doesNotMatch(r.out, /approval covers/); assert.equal(publication.task('ship').autoFix.lastReadiness, undefined, 'final publication read suppresses a stale notice');
+  const malformed = autoFixFixture('malformed'), bad = malformed.start().task;
+  malformed.done(bad, 'Not a valid review verdict.'); r = malformed.wait(); assert.equal(r.code, 7, r.out); assert.equal(malformed.sends().length, 0);
+  const plan = autoFixFixture('plan'); plan.save({ ...plan.task('ship'), stage: 'plan', workflow: true });
+  fs.writeFileSync(plan.ship.report, 'Plan: https://github.com/acme/demo/pull/42'); plan.ci('failure'); plan.wait();
+  assert.equal(plan.sends().length, 0); assert.ok(!fs.existsSync(path.join(plan.home, 'tasks', 'ship-review')));
+  assert.equal(plan.calls().filter(c => c.endpoint === 'graphql').length, 0, 'plan reports do not enter required-CI aggregation');
+};
+
+gapTests['required-ci'] = () => {
+  requiredCiTests();
+  const f = reviewLabelsFixture('required-ci'), ship = f.parent(); reviewRemote(f, ship);
+  f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
+  f.control({ loggedIn: 'writer', requireCredential: true });
+  assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
+  f.control({ requiredChecks: [{ context: 'suite', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'failure' }] });
+  let r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI failed at/);
+  assert.equal(f.task(ship.id).autoFix.ci.state, 'failed'); assert.equal(f.task(ship.id).tells, undefined);
+  assert.ok(f.calls().filter(c => c.endpoint === 'graphql' || c.endpoint?.includes('/rules/branches/')).every(c => c.projectCredential && c.host === 'github.com'), 'required evidence uses the project account');
+  const calls = f.calls().length;
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(r.out).tasks.find(t => t.id === ship.id).autoFix.ci.state, 'failed');
+  const fleet = JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out); assert.equal(fleet.tasks.find(t => t.id === ship.id).autoFix, undefined);
+  assert.equal(f.calls().length, calls, 'status/fleet never evaluate policy');
+  f.save({ ...f.task(ship.id), autoFix: undefined });
+  f.call(['wait', ship.id, '--timeout', '0.01']);
+  assert.equal(f.task(ship.id).tells, undefined, 'legacy auto-review is review-only');
+  assert.equal(f.calls().slice(calls).filter(c => c.endpoint === 'graphql').length, 0, 'legacy tasks never read required policy');
+};
+
 gapTests['wait-ci-events'] = () => {
   const f = reviewLabelsFixture('wait-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true });
@@ -6724,6 +6904,8 @@ gapTests['automatic-checkpoint-review'] = () => {
   assert.notEqual(implementation, planHead); git('-C', plan.worktree, 'push', '-q', 'origin', plan.branch); f.control({ head: implementation });
   f.call(['wait', plan.id, '--timeout', '0.01']); assert.equal(f.task('plan-review').reviewHead, implementation);
   const opted = f.spawn('opted', ['--kind', 'ship', '--auto-review', '--agent', 'pi']); assert.equal(opted.autoReview, true);
+  assert.equal(opted.autoFix.enabled, true);
+  assert.match(fs.readFileSync(opted.brief, 'utf8'), /Automatic combined fixes are enabled/);
 };
 
 gapTests['review-pull-request-head'] = () => {
