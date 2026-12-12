@@ -8,6 +8,8 @@ Source inspection: replaceWorker currently excludes tried candidates, kills/remo
 
 Concrete extension points: cmdConfig/registry transactions for the context limit; usableCandidates for saved context-renewal selection; cmdWait, stoppedOn, lastWords and recoverWorker for observations; launchTaskTerminal for context replacement; cmdStatus for passive full JSON. Outcome 2 was revised and approved by the coordinator: refusal escalation belongs to a person, with no new provider identity metadata or preference configuration. A adds implicit child-review recovery, any-event wait receipts and guarded cleanup independent of those receipts. Re-read A's README/docs/event-loop.md and specs when implementation starts; preserve its automatic-ship-finish and wait-deferred-review-cleanup fixes.
 
+Implementation reconciliation: main PR 43 (`dd8dc8d5`, automatic combined fixes) is now merged. Preserve its consent, exact-head CI/review evidence, prepared/sending/delivered/uncertain action state, packet references and two-round budget while adding canonical follow-up history. Refusals pause this controller and are rechecked before automatic delivery; context renewal cannot duplicate its messages. The delta specs retain main's current requirements and extend them with context/refusal facts. Cross-feature proof is `auto-fix-handovers` alongside both feature sets' named gaps and the complete Windows suite.
+
 ## Goals / Non-Goals
 
 Safe, same-copy fresh sessions with durable continuity and task-qualified events. No daemon, copy disposal, uncommitted-work loss, automatic merging, provider-policy bypass, permissions downgrade, implicit widening of saved dispatch or changes to ordinary network retry timing. This is not a transcript/memory reconstruction service.

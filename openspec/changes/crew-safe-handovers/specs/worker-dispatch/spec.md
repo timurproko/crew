@@ -95,6 +95,11 @@ Crew SHALL distinguish explicit current stopped policy/content refusals from tra
 - **WHEN** another wait observes the same worker/assignment after refusal escalation
 - **THEN** the durable person-needed fact prevents further notices or automatic quota/context replacement
 
+#### Scenario: Stale quota recovery races refusal escalation
+
+- **WHEN** one wait read quota or network evidence before another wait durably records an active refusal
+- **THEN** automatic relaunch revalidates the refusal under its replacement transaction and cannot stop or replace that worker; explicit manual relaunch remains unchanged
+
 #### Scenario: Error is ordinary or a person is needed
 
 - **WHEN** evidence is a transient network error, quota/login stop, genuine permission/question or old refusal text while working

@@ -507,7 +507,10 @@ Crew never automatically switches providers or relaunches because of a refusal. 
 coordinator must pass the refusal verbatim to the person and **must not relaunch on another
 provider on its own**. The person decides; existing explicit `crew relaunch <id> --agent ...`
 remains available. No provider preference-order setting is added. Task/copy/source state,
-saved dispatch, approval, reviewer head and fix budgets are unchanged by escalation.
+saved dispatch, approval, reviewer head and fix budgets are unchanged by escalation. Automatic
+combined fixes pause on unresolved refusals too; their delivery guard cannot turn a refusal
+into another automatic repair request. Context renewal retains already prepared/delivered fix
+packets, canonical messages and the existing failed-round budget without sending a duplicate.
 
 Full/plain status exposes passive `policyRefusal` and `needsPerson` facts; raw JSON preserves
 the exact diagnostic, while console control characters are visibly escaped rather than
@@ -726,8 +729,34 @@ Review fetches objects without changing the author's branch, index or FETCH_HEAD
 its own read-only copy. It never waits for passing checks or ticked outcomes.
 
 Opt in at admission with `crew spawn <id> --project <name> --kind ship --auto-review "<task>"`.
+New opt-ins save `autoFix.enabled=true`; historical `autoReview` tasks lacking that consent
+remain review-only. For opted-in ships, wait evaluates effective classic/ruleset required
+checks and GitHub requiredness for the exact PR head using the project's GitHub account.
+Required producer identities and latest attempts must agree. Optional failures do not count;
+unknown/denied/incomplete policy is unavailable, never an empty green allowlist. Proven zero
+requirements is `none`, not a green-CI claim. Reads share a ten-second budget, two seconds per
+request; status only shows saved facts and fleet v1 is unchanged.
 The owning `crew wait` observes reports and pushed PR heads, starts one reviewer per task,
-and coalesces newer pushes to the newest head while an earlier review finishes. Repeated
+and coalesces newer pushes to the newest head while an earlier review finishes.
+For new opt-ins, once review and required CI both settle, BLOCKING findings and/or failed
+required jobs produce one durable combined packet in the external task folder. The packet
+contains the head, PR, review report path, complete classified findings and failing-job links,
+including explicit empty lists. One short message points the author to it; long Unicode and
+quoted findings never travel on a command line. FOLLOW-UP findings are separate backlog work.
+One automatic fix is allowed, followed by one delta review plus CI. A second failed combined
+round needs the person and stops automated review/fix cycling; manual commands remain available
+without resetting that budget. Repeated polls, reruns and worker replacements do not spend
+another round. Missing or blocked authors retain a prepared packet, not a second writer.
+Delivery intent is saved before send; a crash or ambiguous acknowledgment requires manual
+reconciliation, never blind resend. A final live-generation/permission/head check narrows,
+but cannot eliminate, the last-read/send race between GitHub and Core.
+Head-covered approval plus green required checks wakes wait once with the exact SHA; proven
+zero requirements produces a distinct “no required checks configured” notice. New pushes,
+pending reruns, explicit rework or lost evidence withdraw the saved notice. Durable notices
+and owner receipts survive restarted waits. FOLLOW-UP counts and the report path stay visible
+for separate backlog work. These are not full mergeability certificates: drafts, review
+requirements and other policy remain GitHub's/person's. Labels remain advisory; Crew neither
+writes a Ready label nor merges or arms auto-merge. The person merges. Repeated
 observations do not duplicate reviews. Plan reports wait for approval rather than automatic
 implementation review. A failed/malformed reviewer needs attention, not an automatic retry loop.
 No daemon runs: keep wait active and immediately re-enter it while work remains; status does
