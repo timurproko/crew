@@ -25,6 +25,30 @@ export function requiredCiTests() {
   rerun.s.checks[1].status = 'completed'; rerun.s.checks[1].conclusion = 'failure'; rerun.s.nodes = [rerun.node(rerun.s.checks[1])];
   assert.equal(rerun.run().state, 'failed'); assert.equal(rerun.run().failed[0].id, 25);
   rerun.s.nodes = [rerun.node(rerun.s.checks[0])]; assert.equal(rerun.run().state, 'unavailable', 'stale convenient attempt cannot pass');
+  // GitHub retains required historical runs in the rollup after replacements.
+  // Neither array order nor an old success/failure may override the current run.
+  for (const oldConclusion of ['cancelled', 'failure', 'success']) for (const conclusion of ['success', 'failure', null]) for (const reverse of [false, true]) {
+    const retained = fixture();
+    const old = { ...retained.s.checks[0], conclusion: oldConclusion };
+    const current = { ...old, id: 25, status: conclusion ? 'completed' : 'in_progress', conclusion, html_url: 'https://checks/25' };
+    retained.s.checks = [old, current]; retained.s.nodes = retained.s.checks.map(retained.node);
+    if (reverse) { retained.s.checks.reverse(); retained.s.nodes.reverse(); }
+    const result = retained.run();
+    assert.equal(result.state, conclusion === null ? 'pending' : conclusion === 'success' ? 'green' : 'failed', `${oldConclusion} -> ${conclusion}, reversed=${reverse}`);
+    assert.equal(result.rows.length, 1); assert.equal(result.rows[0].id, current.id);
+    assert.deepEqual(result.failed.map(row => row.link), conclusion === 'failure' ? ['https://checks/25'] : []);
+    // Newer evidence from another producer, another head, or an optional/missing
+    // current GraphQL run must not borrow a convenient historical required result.
+    retained.s.nodes = [retained.node(old)]; assert.equal(retained.run().state, 'unavailable');
+    retained.s.nodes = [retained.node(old), { ...retained.node(current), isRequired: false }]; assert.equal(retained.run().state, 'unavailable');
+    retained.s.checks = [old]; assert.equal(retained.run().state, 'unavailable', 'missing current REST run cannot certify an older success');
+    retained.s.checks = [old, { ...current, head_sha: 'b'.repeat(40) }]; retained.s.nodes = [retained.node(old), retained.node(current)]; assert.equal(retained.run().state, 'unavailable');
+  }
+  const requiredProducers = fixture({ classic: { requiresStatusChecks: true, requiredStatusChecks: [{ context: 'suite', app: { databaseId: 42 } }, { context: 'suite', app: { databaseId: 99 } }] } });
+  requiredProducers.s.checks.push({ ...requiredProducers.s.checks[0], id: 25, app: { id: 99 }, conclusion: 'failure' });
+  requiredProducers.s.nodes = requiredProducers.s.checks.map(requiredProducers.node);
+  assert.equal(requiredProducers.run().state, 'failed', 'same-name runs from different required producers remain independent');
+  assert.equal(requiredProducers.run().rows.length, 2);
   const producer = fixture(); producer.s.checks[0].app.id = 99; producer.s.nodes = [producer.node(producer.s.checks[0])];
   assert.equal(producer.run().state, 'unavailable');
   const duplicate = fixture(); duplicate.s.checks.push({ ...duplicate.s.checks[0], id: 22, app: { id: 99 }, conclusion: 'failure' });

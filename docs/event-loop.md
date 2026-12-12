@@ -60,9 +60,12 @@ are observations, **not required-check readiness**: even all-success output is n
 New opt-ins additionally save `autoFix.enabled=true`; older auto-review records stay review-only
 without migration. Their required-CI reader uses project-account-aware GraphQL requiredness and
 classic producer bindings plus effective branch rules, exact-head check runs and legacy statuses.
-Latest attempts must agree across the snapshots; duplicate names from another producer cannot
-satisfy an app-bound requirement. Only required results affect this evaluation; GitHub's required
-check semantics accept completed skipped/neutral checks. Missing required contexts are pending.
+Latest attempts must agree across the snapshots. A rollup may retain superseded required
+CheckRuns: only the newest verified run within the same name/producer group is compared with
+REST, while the current GraphQL run must still be required and match its identity/result.
+A newer optional or missing attempt cannot borrow an older required success; duplicate names
+from another producer cannot satisfy an app-bound requirement. Only required results affect
+this evaluation; GitHub's required check semantics accept completed skipped/neutral checks. Missing required contexts are pending.
 States are `green`, `failed`, `pending`, `none` (positively zero requirements), or `unavailable`.
 Empty rollups alone do not prove zero policy. Denied evidence, producer/attempt mismatches,
 incomplete pagination, required-workflow rules without workflow identity evidence and budget

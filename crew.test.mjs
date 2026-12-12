@@ -607,7 +607,7 @@ function repairFixture(name, sharedOrigin) {
   const owner = `repair-owner-${name}`;
   fs.mkdirSync(seed, { recursive: true }); git('-C', seed, 'init', '-q', '-b', 'main');
   // Copy only the tool, never checkout metadata, infrastructure or nested scratch clones.
-  for (const name of ['crew.mjs', 'crew.test.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
+  for (const name of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
   commit(seed, { 'package.json': '{"private":true}\n', 'docs/selftest.mjs': "import fs from 'node:fs'; process.exit(fs.existsSync(new URL('./broken', import.meta.url)) ? 1 : 0);\n" }, 'baseline');
   if (!sharedOrigin) git('clone', '-q', '--bare', seed, origin);
   git('clone', '-q', slash(origin), repo);
@@ -634,7 +634,8 @@ console.log('https://github.com/acme/crew/pull/' + log.filter(x => x.a[1] === 'c
   fs.writeFileSync(path.join(agents, WINDOWS ? 'pi.cmd' : 'pi'), 'fixture availability marker; never executed\n');
   const env = { CREW_CLAUDE_ACCOUNTS: '', CREW_GH: fakeGh, CREW_SELFTEST: 'node docs/selftest.mjs', CREW_WORKTREES: path.join(dir, 'copies'), CREW_AGENT_PATH: agents };
   const call = (args, extra = {}) => crew(args, { script, cwd: home, terminal: owner, env: { ...env, ...extra } });
-  assert.equal(call(['init', home]).code, 0); assert.equal(call(['start']).code, 0);
+  const initialized = call(['init', home]), started = call(['start']);
+  assert.equal(initialized.code, 0, initialized.out); assert.equal(started.code, 0, started.out);
   const task = id => JSON.parse(fs.readFileSync(path.join(home, 'tasks', id, 'task.json'), 'utf8'));
   const reported = t => { fs.writeFileSync(t.report, 'Repaired.'); const r = crew(['done', t.id], { script, cwd: home, terminal: t.terminal, env }); assert.equal(r.code, 0, r.out); };
   return { dir, repo, origin, home, call, task, reported, log, merged, down, delivery, deliveryLog, fakeGh, owner, env };
@@ -6674,6 +6675,9 @@ gapTests['auto-combined-fix'] = () => {
   assert.equal(f.task('ship').autoFix.failedRounds, 2, 'manual commands never reset the automatic budget');
   // CI first, APPROVE plus FOLLOW-UP: only CI is mandatory, report is not falsified.
   const g = autoFixFixture('ci-first'), review = g.start().task; g.ci('failure');
+  // Retain both required GraphQL/REST attempts: the cancelled predecessor must
+  // not prevent the newer failure from joining the review into one fix request.
+  g.control({ checks: [{ ...g.control().checks[0], id: 1, conclusion: 'cancelled' }, ...g.control().checks] });
   g.wait(); assert.equal(g.sends().length, 0);
   const long = 'FOLLOW-UP docs.md: "quoted" café 漢字 🛠\n  continuation with `$()`, apostrophe\'s.\n'.repeat(240);
   assert.equal(g.done(review, `APPROVE\n\n## What I checked\nRead diff.\n${long}`).code, 0);
@@ -6729,6 +6733,9 @@ gapTests['auto-fix-delivery'] = async () => {
 gapTests['auto-fix-events'] = () => {
   const f = autoFixFixture('events'), reviewer = f.start().task;
   f.done(reviewer, 'APPROVE\n\n## What I checked\nRead diff.\nFOLLOW-UP docs.md: queue separately.');
+  // GitHub preserves historical required nodes when a same-head run is replaced.
+  // Only the verified current successful attempt should drive this ready notice.
+  f.control({ checks: [{ ...f.control().checks[0], id: 1, conclusion: 'cancelled' }, ...f.control().checks] });
   let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /approval covers [a-f0-9]+; required checks are green/);
   assert.match(r.out, /merging is the person/); assert.match(r.out, /FOLLOW-UP backlog: 1 item/);
   const first = f.task('ship').autoFix.lastReadiness; assert.equal(first.head, f.control().head); assert.equal(f.sends().length, 0);

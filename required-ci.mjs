@@ -90,8 +90,30 @@ export function evaluateRequiredCi(context) {
       const key = `status:${row.context}`;
       if (!latest.has(key) || latest.get(key).id < row.id) latest.set(key, row);
     }
+    // A rollup retains older isRequired runs after a same-head replacement.
+    // Normalize by check name AND producer before comparing attempts, not by
+    // conclusion or array order. A historical required node cannot authorize a
+    // newer optional run; the selected current node must itself be required.
+    const currentChecks = new Map(), requiredKeys = new Set();
+    const requiredNodes = nodes.filter(n => n.__typename === 'StatusContext' && n.isRequired);
+    for (const node of nodes.filter(n => n.__typename === 'CheckRun')) {
+      const app = node.checkSuite?.app?.databaseId;
+      if (!id(app) || !id(node.databaseId) || typeof node.name !== 'string') {
+        if (node.isRequired) fail('required producer/attempt unverified');
+        continue;
+      }
+      const key = `check:${app}:${node.name}`, previous = currentChecks.get(key);
+      if (node.isRequired) requiredKeys.add(key);
+      if (previous?.databaseId === node.databaseId && (previous.status !== node.status || previous.conclusion !== node.conclusion || previous.isRequired !== node.isRequired)) fail('conflicting required attempt evidence');
+      if (!previous || previous.databaseId < node.databaseId) currentChecks.set(key, node);
+    }
+    for (const key of requiredKeys) {
+      const node = currentChecks.get(key);
+      if (!node.isRequired) fail('current attempt requiredness unverified');
+      requiredNodes.push(node);
+    }
     const rows = [], covered = new Set();
-    for (const node of nodes.filter(n => n.isRequired)) {
+    for (const node of requiredNodes) {
       const check = node.__typename === 'CheckRun', name = check ? node.name : node.context;
       const app = check ? node.checkSuite?.app?.databaseId : null;
       if (check && !id(app)) fail('required producer unverified');
