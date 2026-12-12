@@ -58,3 +58,60 @@ pagination stops after five pages per source and reports unavailable if incomple
 are observations, **not required-check readiness**: even all-success output is not merge proof.
 Effective required-check evaluation and combined automatic fixes belong to follow-up part B.
 Status never polls CI or runs this controller; fleet v1 remains unchanged.
+
+## Context renewal
+
+`crew config context-limit [positive-percent]` shows or owner-sets the persistent threshold,
+using the existing metadata-preserving registry transaction. Absence means 100. Decimal
+percentages must be finite and positive; malformed, zero, signed and exponential inputs
+refuse without writes. The threshold is read when wait starts. Only usage **above** it
+triggers renewal of a task still marked working; reported tasks use normal cleanup.
+
+Evidence is deliberately conservative: the current live Core `status.msg`, a matching
+`status.app` and a working/idle/done state, never `hc read` transcript text. Supported
+synthetic wire fixtures live in `docs/fixtures/context-status.json`:
+
+| Worker / Core app | Entire status message |
+| --- | --- |
+| a1 / a1 | `Context: 101% used` |
+| pi / pi | `Context: 101% used` |
+| claude / claude or claude-code | `Context window: 101% used` |
+
+Decimals and SGR color codes are accepted. Quotes, extra prose, multiple lines, unsupported
+apps and other controls remain unknown. Optional `status.at` (ISO date or epoch milliseconds)
+must be within 60 seconds, at most five seconds in the future, and not predate the current
+session. An undated live status message is Core's current observation, not historical
+transcript evidence. Arbitrary custom footers and context error messages are not supported.
+These fixtures are synthetic, not a claim that all installed renderers emit these formats.
+
+Renewal is a separate lifecycle from quota failure/manual relaunch. Under the existing
+placement/task ordering it validates current generation and nonce launch authority, exclusive
+copy ownership, Git source/history/operations and locks. Dirty source requires positive
+idle/done evidence immediately before stop; clean/unpublished commits may transfer while
+busy. It rechecks Core and Git after installation/quota probes, cancels old launch authority,
+stops only the recorded worker, confirms it ended **before** removing its terminal, and
+rechecks source and ownership again. New commits during stop are included; new dirt after
+stopping a busy worker blocks. No reset, stash, clean or copy disposal occurs. An interrupted
+or unconfirmed stop/start is durably blocked for a person, not automatically retried.
+
+The durable takeover brief preserves the original task and canonical brief/report/task paths,
+recorded (not freshly verified) PR facts, immutable reviewer head, local branch/HEAD, recent
+commits and the full dirty-file inventory. A full saved task snapshot retains unknown optional
+review/fix metadata and packet references without truncating canonical inputs. Missing and
+potentially stale evidence is explicit. Long Unicode/quoted inputs stay in the packet;
+the short launch instruction uses the existing lossless prompt transport. Approval evidence,
+review target, placement, terminal history, pending obligations and round counters remain
+unchanged. Only the same saved profile is rechecked and renewed; no fallback is consumed.
+
+`contextRenewal` tracks whether the fresh session has since reported recognized usage at or
+below the threshold. Another overflow without that healthy evidence, a new local HEAD or an
+explicit assignment change needs a person, preventing immediate churn across wait restarts.
+`handover` stores cause, state, usage/limit, generation, reason and brief; `contextRenewals`
+records completed renewals separately from quota `fallbacks`. Default wait wakes once on
+pending/completed events and uses the existing owner receipts to suppress unchanged events.
+Blocked transitions return needs-a-person (exit 7). Child reviewer events name their parent,
+reviewer and fixed head. `--all` prints events without satisfying its report barrier.
+Non-owner inspection cannot consume owner receipts; no-fallback disables renewal and healthy
+recovery writes. Full status reads recognized usage and saved facts without controlling work;
+fleet adds no terminal reads or fields. Existing homes refresh the generated coordinator
+rules at start. Ordinary network retry timing and quota recovery remain unchanged.
