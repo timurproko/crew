@@ -3573,7 +3573,7 @@ gapTests['automatic-review-finish'] = () => {
 gapTests['automatic-ship-finish'] = () => {
   const f = leftoversFixture('automatic-ship'), backlogLog = path.join(f.dir, 'backlog-log.jsonl'), tasks = path.join(f.dir, 'tasks.mjs');
   fs.writeFileSync(tasks, `import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(backlogLog)},JSON.stringify(process.argv.slice(2))+'\\n');console.log('ok: moved to Done');`);
-  for (const [mode, command] of [['merge', 'status'], ['squash', 'start'], ['wait', 'wait'], ['busy', 'status'], ['working', 'status'], ['no-pr', 'status'], ['dirty', 'status'], ['closed', 'status'], ['keep', 'status']]) {
+  for (const [mode, command] of [['merge', 'status'], ['squash', 'start'], ['wait', 'wait'], ['wait-all', 'wait'], ['wait-any', 'wait'], ['busy', 'status'], ['working', 'status'], ['no-pr', 'status'], ['dirty', 'status'], ['closed', 'status'], ['keep', 'status']]) {
     const t = f.spawn(mode);
     if (mode === 'merge' || mode === 'squash') {
       git('-C', f.repo, 'merge', ...(mode === 'squash' ? ['--squash'] : ['--no-ff', '-m', 'merge']), t.branch);
@@ -3588,8 +3588,14 @@ gapTests['automatic-ship-finish'] = () => {
     if (mode === 'closed') f.pr({ state: 'CLOSED', mergedAt: null });
     if (mode === 'keep') { const r = f.call(['keep', mode]); assert.equal(r.code, 0, r.out); }
     fs.writeFileSync(path.join(f.home, 'backlog.md'), `- [ ] ${mode} Work\n`);
-    const r = f.call([command, ...(command === 'wait' ? [mode, '--timeout', '1'] : [])], { CREW_TOOL_TASKS_AXI: tasks }); assert.equal(r.code, 0, r.out);
-    const finished = ['merge', 'squash', 'wait'].includes(mode);
+    const waitIds = [mode];
+    if (mode === 'wait-any') {
+      const spawned = f.call(['spawn', 'waiting-peer', '--project', 'demo', '--agent', 'pi', 'Keep working.']);
+      assert.equal(spawned.code, 0, spawned.out); waitIds.push('waiting-peer');
+    }
+    const r = f.call([command, ...(command === 'wait' ? [...waitIds, ...(mode === 'wait-all' ? ['--all'] : []), '--timeout', '1'] : [])], { CREW_TOOL_TASKS_AXI: tasks }); assert.equal(r.code, 0, r.out);
+    if (mode === 'wait-any') { assert.equal(f.task('waiting-peer').state, 'working'); assert.doesNotMatch(r.out, /waiting-peer: still working/); }
+    const finished = ['merge', 'squash', 'wait', 'wait-all', 'wait-any'].includes(mode);
     assert.equal(f.task(mode).state === 'closed', finished, `${mode}: ${r.out}`);
     assert.equal(Boolean(readWorld().terminals[t.terminal]), !finished, r.out);
     assert.match(r.out, new RegExp(`auto-finish ${mode}: ${finished ? 'finished' : 'left'}`));
@@ -5683,7 +5689,7 @@ else fail('unexpected fake request');`);
   const done = (task, report) => { control({ watch: task.id }); if (report !== undefined) fs.writeFileSync(task.report, report); return crew(['done', task.id], { cwd: f.home, terminal: task.terminal, env }); };
   const writes = () => calls().filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
   const warnings = r => r.out.split(/\r?\n/).filter(line => /^crew: review labels (?:warning|are not being written):/.test(line));
-  return { ...f, under, approved, changes, oldUnder, oldChanges, manifest, control, calls, headReads, parent, start, done, writes, warnings, quotaReads, finishResult, cancelStart };
+  return { ...f, env, under, approved, changes, oldUnder, oldChanges, manifest, control, calls, headReads, parent, start, done, writes, warnings, quotaReads, finishResult, cancelStart };
 }
 function reviewRemote(f, task) {
   const remote = path.join(f.dir, 'remote.git');
@@ -6537,6 +6543,55 @@ gapTests['wait-child-review'] = () => {
   assert.equal(r.code, 7, r.out); assert.match(r.out, /question-ship: review question-ship-review.*needs a person.*Need reviewer permission/);
 };
 
+gapTests['wait-deferred-review-cleanup'] = async () => {
+  const f = reviewLabelsFixture('deferred-review'), ship = f.parent(); reviewRemote(f, ship);
+  const reviewer = f.start().task; f.save({ ...ship, state: 'working' });
+  const verdict = 'APPROVE\n\n## What I checked\nDeferred cleanup regression.';
+  assert.equal(f.done(reviewer, verdict).code, 0);
+  setTerminal(reviewer.terminal, { status: { state: 'working', app: 'pi' } });
+  let r = f.call(['wait', ship.id, '--timeout', '0.02']);
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /Deferred cleanup regression/);
+  assert.match(r.out, /left: worker is working/);
+  const receipt = f.task(ship.id).waitSeen['review:ship-review']; assert.ok(receipt);
+  assert.equal(f.task(reviewer.id).state, 'reported'); assert.ok(readWorld().terminals[reviewer.terminal]);
+  // Inspection cannot turn a delivery receipt into cleanup authority.
+  setTerminal(reviewer.terminal, { status: { state: 'idle', app: 'pi' } });
+  r = f.call(['wait', ship.id, '--timeout', '0.02'], { CREW_TERMINAL: 'inspector' });
+  assert.equal(r.code, 0, r.out); assert.equal(f.task(reviewer.id).state, 'reported');
+  assert.equal(f.task(ship.id).waitSeen['review:ship-review'], receipt);
+  // Blocked reviewers still need a person, even with an accepted verdict.
+  setTerminal(reviewer.terminal, { status: { state: 'blocked', app: 'pi', msg: 'Need permission' } });
+  r = f.call(['wait', ship.id, '--timeout', '0.02']);
+  assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /APPROVE|Deferred cleanup regression/);
+  assert.equal(f.task(reviewer.id).state, 'reported');
+  setTerminal(reviewer.terminal, { status: { state: 'idle', app: 'pi' } });
+  r = f.call(['wait', ship.id, '--timeout', '0.02']);
+  assert.equal(r.code, 124, r.out); assert.match(r.out, /auto-finish ship-review: finished/);
+  assert.doesNotMatch(r.out, /APPROVE|Deferred cleanup regression/);
+  assert.equal(f.task(reviewer.id).state, 'closed'); assert.ok(!readWorld().terminals[reviewer.terminal]);
+  assert.ok(!fs.existsSync(reviewer.worktree), 'The isolated copy is returned, not just its terminal removed');
+  assert.equal(f.task(ship.id).waitSeen['review:ship-review'], receipt);
+
+  // Retry inside one long-lived wait as well as on entry to a later command.
+  const next = f.start(ship.id, '-2').task; assert.equal(f.done(next, verdict).code, 0);
+  setTerminal(next.terminal, { status: { state: 'working', app: 'pi' } });
+  assert.equal(f.call(['wait', ship.id, '--timeout', '0.02']).code, 0);
+  const barrier = path.join(f.dir, 'cleanup-probe.ready'), script = path.join(f.dir, 'cleanup-probe.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs';
+const log=console.log; console.log=(...args)=>{if(args.join(' ').includes('left: worker is working'))fs.writeFileSync(${JSON.stringify(barrier)},'ready');log(...args)};
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
+  // f.call supplies the isolated GitHub fixture; the async process needs it explicitly.
+  const waiter = projectProcess(f, ['wait', ship.id, '--timeout', '6'], { script, terminal: 'owner-labels-deferred-review',
+    env: { ...f.env, CREW_RECOVERY_SECONDS: '0.01' } });
+  try {
+    await until(() => fs.existsSync(barrier));
+    setTerminal(next.terminal, { status: { state: 'idle', app: 'pi' } });
+    const result = await waiter.result; assert.equal(result.code, 124, result.out);
+    assert.match(result.out, /auto-finish ship-review-2: finished/); assert.doesNotMatch(result.out, /APPROVE|Deferred cleanup regression/);
+    assert.equal(f.task(next.id).state, 'closed'); assert.ok(!readWorld().terminals[next.terminal]); assert.ok(!fs.existsSync(next.worktree));
+  } finally { waiter.child.kill(); await waiter.result; }
+};
+
 gapTests['wait-ci-events'] = () => {
   const f = reviewLabelsFixture('wait-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true });
@@ -6927,7 +6982,7 @@ try {
 
   // Missing task ids give command-specific usage, including when only --force is passed.
   for (const [args, usage] of [
-    [['wait'], 'Usage: crew wait <id> [<id>...] [--timeout seconds]'],
+    [['wait'], 'Usage: crew wait <id> [<id>...] [--all] [--timeout seconds]'],
     [['finish'], 'Usage: crew finish <id> [--force]'],
     [['finish', '--force'], 'Usage: crew finish <id> [--force]'],
     [['stop'], 'Usage: crew stop <id> [--force]'],

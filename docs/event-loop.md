@@ -41,7 +41,12 @@ collapsed. The default timeout remains 30 minutes.
 
 Automatic reports and child-review results have per-source owner receipts, written after
 printing. Re-entering wait does not repeat those unchanged events, including after normal
-reviewer cleanup. Manual reported tasks remain immediately readable. Non-owner waits have
+reviewer cleanup. Consuming a verdict does not consume its cleanup obligation: owning waits
+retry guarded finish of delivered child reviewers on entry and periodic checks, even after
+their final busy turn ends. Busy, blocked or unverifiable reviewers stay protected; their
+verdict is not printed again merely to retry cleanup. Guarded merged-ship finish also runs
+for settled ships, including an already-satisfied default wait or --all, without waiting
+for unrelated tasks to report. Manual reported tasks remain immediately readable. Non-owner waits have
 independent ephemeral observations and cannot consume the owner's receipts, start reviewers
 or send recovery messages. A crash between printing and receipt publication may repeat an
 event, but does not repeat a reviewer launch. No append-only event history is introduced.

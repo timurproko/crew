@@ -2730,7 +2730,7 @@ function cmdWait(args) {
   let nextCheck = Date.now() + Math.min(4000, timing.check);
   ids.forEach(id => loadTask(h, id));
   const autoNotices = new Map();
-  const deadline = Date.now() + timeout * 1000, settled = new Map(), blocked = new Map(), events = [];
+  const settled = new Map(), blocked = new Map(), events = [];
   const inspectorSeen = new Map(), mine = ownerState(h).mine;
   let nextEventCheck = 0;
   const done = () => flags.all ? ids.every(id => settled.has(id)) : settled.size > 0 || events.length > 0;
@@ -2753,6 +2753,19 @@ function cmdWait(args) {
       writeJson(taskFile(h, receipt.id), { ...current, waitSeen: { ...current.waitSeen, [receipt.key]: receipt.value }, updated: now() });
     }, { observation: true });
   };
+  const cleanup = () => {
+    // Delivery receipts suppress output, not lifecycle maintenance. A verdict can
+    // be delivered in the reviewer's final busy turn and need a later safe stop.
+    const deliveredChildren = allTasks(h).filter(task => ids.includes(task.reviews)
+      && reviewVerdict(task) && delivered(receiptFor(task))).map(task => task.id);
+    // Explicit undelivered reviewers still print their verdict before cleanup.
+    const ships = ids.filter(id => loadTask(h, id).kind === 'ship');
+    autoFinishShips(h, [...ships, ...deliveredChildren], autoNotices, console.log, { reviewers: true });
+  };
+  // Preserve settled-ship merge cleanup even when default wait or --all is
+  // already satisfied. Neither cleanup nor receipt handling is a task barrier.
+  cleanup();
+  const deadline = Date.now() + timeout * 1000;
   while (!done() && Date.now() < deadline) {
     const check = Date.now() >= nextCheck;
     if (check) nextCheck = Date.now() + timing.check;
@@ -2831,7 +2844,7 @@ function cmdWait(args) {
         } else if (recovery.blocked) { blocked.set(id, recovery.blocked); settled.set(id, 'needs a person'); }
       }
     }
-    if (check && !done()) autoFinishShips(h, ids, autoNotices);
+    if (check) cleanup();
     const observe = Date.now() >= nextEventCheck;
     if (observe) {
       nextEventCheck = Date.now() + timing.check;
@@ -3822,9 +3835,11 @@ function startReview(h, id, flags = {}, expectedHead = null) {
   const task = loadTask(h, id);
   if (task.kind !== 'ship' || task.selfFix) refuse(`Task ${id} is not a ship task of a project; only those have a branch to review.`);
   if (!['working', 'reported'].includes(task.state)) refuse(`Task ${id} is ${task.state}; review working or reported ships.`);
+  const project = registeredProject(h, task.project) ?? refuse(`Unknown project: ${task.project}.`);
+  // A reused reviewer is not permission to ignore an unavailable explicit pin.
+  projectGithubEnvironment(project);
   const active = activeReview(h, id);
   if (active) { console.log(`review ${id}: already running as ${active.id} at ${active.reviewHead ?? 'its reserved head'}`); return active.id; }
-  const project = registeredProject(h, task.project) ?? refuse(`Unknown project: ${task.project}.`);
   const opts = { kind: 'scout', project: task.project }, workerSpace = resolveWorkerSpace(h, task);
   // Without a choice and without a review chain in the configuration: CREW_REVIEW_AGENT, else the author's agent.
   const legacy = process.env.CREW_REVIEW_AGENT ?? task.agent;

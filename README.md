@@ -123,6 +123,9 @@ The coordinator's rules are the home's `AGENTS.md` (`CLAUDE.md` points at it), w
   close reviewers whose `APPROVE`/`CHANGES NEEDED` report is already on disk (for example
   delivered in an earlier session, or whose terminal already ended); finish removes the
   ended terminal from Core so its space empties, and `crew wait` still prints the report.
+  Owning waits also retry guarded cleanup of child reviewers whose verdict was delivered
+  during their final busy turn; receipt consumption never suppresses that retry. Reported
+  merged ships still receive guarded cleanup even when default wait or `--all` is already satisfied.
   Each automatic finish prints one
   cleanup line (JSON status sends notices to stderr), and repeated finish is harmless.
   Read-only inspectors never stop workers.
