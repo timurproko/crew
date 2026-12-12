@@ -4,9 +4,9 @@ Implementation prerequisite: PR 40 must be merged and this draft plan approved. 
 
 ## 1. Automatic ships evaluate actual required CI for the exact current head
 
-- [ ] 1.1 Capture automatic-fix consent on new --auto-review admissions while preserving legacy/manual behavior; add focused required-ci fixtures proving older auto-review tasks do not send fixes.
-- [ ] 1.2 Implement bounded project-account-aware effective required-check evaluation with producer/head/attempt validation and green/failed/pending/none/unavailable states; required-ci tests cover optional failures, rules/classic requirements, denied/incomplete evidence, duplicate names, reruns and zero requirements.
-- [ ] 1.3 Document required-CI versus observational rows and saved consent in README, docs/event-loop.md, help and generated coordinator rules; focused tests assert help, valid full JSON, unchanged fleet v1 and existing-home rule refresh. Commit this outcome separately.
+- [x] 1.1 Capture automatic-fix consent on new --auto-review admissions while preserving legacy/manual behavior; add focused required-ci fixtures proving older auto-review tasks do not send fixes.
+- [x] 1.2 Implement bounded project-account-aware effective required-check evaluation with producer/head/attempt validation and green/failed/pending/none/unavailable states; required-ci tests cover optional failures, rules/classic requirements, denied/incomplete evidence, duplicate names, reruns and zero requirements.
+- [x] 1.3 Document required-CI versus observational rows and saved consent in README, docs/event-loop.md, help and generated coordinator rules; focused tests assert help, valid full JSON, unchanged fleet v1 and existing-home rule refresh. Commit this outcome separately.
 
 ## 2. Settled review and required CI produce one combined fix request
 

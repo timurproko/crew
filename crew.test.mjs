@@ -8,6 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runGroups, suiteJobs } from './docs/suite-runner.mjs';
+import { requiredCiTests } from './required-ci.test.mjs';
 // Clear session policy before importing crew: it captures home/Core/tool defaults
 // at module evaluation, not only when the child CLI is launched.
 for (const key of Object.keys(process.env)) {
@@ -5651,7 +5652,7 @@ cp.spawnSync=(command,args,options)=>{
   fs.writeFileSync(fakeGh, `import fs from 'node:fs'; import {spawn,spawnSync} from 'node:child_process';
 const a=process.argv.slice(2), file=${JSON.stringify(state)}, s=JSON.parse(fs.readFileSync(file,'utf8')), log=${JSON.stringify(log)};
 let task; try { task=JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+s.watch+'/task.json','utf8')); } catch {}
-const method=a[a.indexOf('--method')+1], endpoint=a.find(x=>x.startsWith('repos/')), input=a.includes('--input') ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
+const method=a[a.indexOf('--method')+1], endpoint=a.find(x=>x.startsWith('repos/')||x==='graphql'), input=a.includes('--input') ? JSON.parse(fs.readFileSync(0,'utf8')) : null;
 if(a[0]==='auth') { if(s.loggedIn && a.includes(s.loggedIn)) { console.log('project-secret'); process.exit(0); } process.exit(1); }
 fs.writeFileSync(log,JSON.stringify([...JSON.parse(fs.readFileSync(log,'utf8')),{a,method,endpoint,input,saved:task?.state,projectCredential:process.env.GH_TOKEN==='project-secret',host:process.env.GH_HOST}]));
 if(s.requireCredential && process.env.GH_TOKEN!=='project-secret') { console.error('wrong GitHub account'); process.exit(1); }
@@ -5677,7 +5678,17 @@ if((s.duringVerdict || s.duringFinish) && task?.state==='working' && endpoint.en
     if(done.status!==0) fail(done.stdout+done.stderr);
   }
 }
-if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
+if(endpoint==='graphql') {
+  if(s.requiredDenied) fail('required policy denied');
+  const checks=s.checks??[],statuses=s.statuses??[],requirements=s.requiredChecks??[];
+  const nodes=[...checks.map(c=>({__typename:'CheckRun',databaseId:c.id,name:c.name,status:c.status.toUpperCase(),conclusion:c.conclusion?.toUpperCase()??null,
+    isRequired:requirements.some(r=>r.context===c.name&&(r.app===null||r.app===c.app?.id)),checkSuite:{app:{databaseId:c.app?.id}}})),
+    ...statuses.map(c=>({__typename:'StatusContext',context:c.context,state:c.state.toUpperCase(),isRequired:requirements.some(r=>r.context===c.context&&r.app===null)}))];
+  console.log(JSON.stringify(s.graphResponse??{data:{repository:{nameWithOwner:'acme/demo',ref:{name:'main',branchProtectionRule:s.classicNone?null:{requiresStatusChecks:true,requiredStatusChecks:requirements.map(r=>({context:r.context,app:r.app===null?null:{databaseId:r.app}}))}},
+    pullRequest:{headRefOid:s.head,baseRefName:'main',commits:{nodes:[{commit:{oid:s.head,statusCheckRollup:{contexts:{pageInfo:{hasNextPage:false},nodes}}}}]}}}}}));
+}
+else if(endpoint.includes('/rules/branches/')) { if(s.rulesDenied)fail('rules unavailable'); console.log(JSON.stringify(s.rules??[])); }
+else if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
 else if(endpoint.endsWith('/contents/labels/base.json')) {
   if(s.manifestDenied) fail('manifest unavailable');
   if(s.manifestDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.manifestDelay);
@@ -6623,6 +6634,23 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   } finally { waiter.child.kill(); await waiter.result; }
 };
 
+gapTests['required-ci'] = () => {
+  requiredCiTests();
+  const f = reviewLabelsFixture('required-ci'), ship = f.parent(); reviewRemote(f, ship);
+  f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
+  f.control({ requiredChecks: [{ context: 'suite', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'failure' }] });
+  let r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI failed at/);
+  assert.equal(f.task(ship.id).autoFix.ci.state, 'failed'); assert.equal(f.task(ship.id).tells, undefined);
+  const calls = f.calls().length;
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(r.out).tasks.find(t => t.id === ship.id).autoFix.ci.state, 'failed');
+  const fleet = JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out); assert.equal(fleet.tasks.find(t => t.id === ship.id).autoFix, undefined);
+  assert.equal(f.calls().length, calls, 'status/fleet never evaluate policy');
+  f.save({ ...f.task(ship.id), autoFix: undefined });
+  f.call(['wait', ship.id, '--timeout', '0.01']);
+  assert.equal(f.task(ship.id).tells, undefined, 'legacy auto-review is review-only');
+  assert.equal(f.calls().slice(calls).filter(c => c.endpoint === 'graphql').length, 0, 'legacy tasks never read required policy');
+};
+
 gapTests['wait-ci-events'] = () => {
   const f = reviewLabelsFixture('wait-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true });
@@ -6724,6 +6752,8 @@ gapTests['automatic-checkpoint-review'] = () => {
   assert.notEqual(implementation, planHead); git('-C', plan.worktree, 'push', '-q', 'origin', plan.branch); f.control({ head: implementation });
   f.call(['wait', plan.id, '--timeout', '0.01']); assert.equal(f.task('plan-review').reviewHead, implementation);
   const opted = f.spawn('opted', ['--kind', 'ship', '--auto-review', '--agent', 'pi']); assert.equal(opted.autoReview, true);
+  assert.equal(opted.autoFix.enabled, true);
+  assert.match(fs.readFileSync(opted.brief, 'utf8'), /Automatic combined fixes are enabled/);
 };
 
 gapTests['review-pull-request-head'] = () => {

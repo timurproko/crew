@@ -663,6 +663,13 @@ Review fetches objects without changing the author's branch, index or FETCH_HEAD
 its own read-only copy. It never waits for passing checks or ticked outcomes.
 
 Opt in at admission with `crew spawn <id> --project <name> --kind ship --auto-review "<task>"`.
+New opt-ins save `autoFix.enabled=true`; historical `autoReview` tasks lacking that consent
+remain review-only. For opted-in ships, wait evaluates effective classic/ruleset required
+checks and GitHub requiredness for the exact PR head using the project's GitHub account.
+Required producer identities and latest attempts must agree. Optional failures do not count;
+unknown/denied/incomplete policy is unavailable, never an empty green allowlist. Proven zero
+requirements is `none`, not a green-CI claim. Reads share a ten-second budget, two seconds per
+request; status only shows saved facts and fleet v1 is unchanged.
 The owning `crew wait` observes reports and pushed PR heads, starts one reviewer per task,
 and coalesces newer pushes to the newest head while an earlier review finishes. Repeated
 observations do not duplicate reviews. Plan reports wait for approval rather than automatic

@@ -56,5 +56,16 @@ head, then rechecks the head. Changed names/results/links wake wait; unknown or 
 is unavailable. Reads allow two seconds per GitHub request inside a ten-second evidence budget;
 pagination stops after five pages per source and reports unavailable if incomplete. CI rows
 are observations, **not required-check readiness**: even all-success output is not merge proof.
-Effective required-check evaluation and combined automatic fixes belong to follow-up part B.
-Status never polls CI or runs this controller; fleet v1 remains unchanged.
+New opt-ins additionally save `autoFix.enabled=true`; older auto-review records stay review-only
+without migration. Their required-CI reader uses project-account-aware GraphQL requiredness and
+classic producer bindings plus effective branch rules, exact-head check runs and legacy statuses.
+Latest attempts must agree across the snapshots; duplicate names from another producer cannot
+satisfy an app-bound requirement. Only required results affect this evaluation; GitHub's required
+check semantics accept completed skipped/neutral checks. Missing required contexts are pending.
+States are `green`, `failed`, `pending`, `none` (positively zero requirements), or `unavailable`.
+Empty rollups alone do not prove zero policy. Denied evidence, producer/attempt mismatches,
+incomplete pagination, required-workflow rules without workflow identity evidence and budget
+exhaustion remain unavailable. Reads share a ten-second deadline with two-second requests and
+at most five pages per REST source; large GraphQL rollups defer rather than guess.
+Status never polls CI or runs this controller; saved autoFix facts are additive in full JSON,
+and fleet v1 remains unchanged.

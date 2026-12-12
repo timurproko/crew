@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { evaluateRequiredCi } from './required-ci.mjs';
 
 export const VERSION = '0.12.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -947,7 +948,9 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
    One reviewer runs per task; newer pushes coalesce. No active wait means no automatic push detection.
    Wait returns on ANY selected task's report, failure, person-needed, review or observed CI result,
    naming which. \`--all\` preserves the old all-task report barrier. Automatic CI results are
-   observations, not proof of green required checks; combine fixes manually as below.
+   observations, not proof of green required checks. New opt-ins save automatic-fix consent and
+   evaluate effective required checks for the exact head; older auto-review tasks stay review-only.
+   Required CI distinguishes green, failed, pending, none configured and unavailable; unknown policy never means green.
 3. Tell the person the result in your own words. Do not paste the whole report unless asked.
 4. \`crew finish <id>\` stops the worker and removes its terminal and working copy.
    Finish only after the person has their answer; never finish a task that is still working
@@ -1943,7 +1946,7 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
   } catch { /* the backlog never stops the work */ }
 }
 
-export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null }) {
+export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null, autoFix = null }) {
   const skip = gateSkip.length ? ` --skip ${gateSkip.join(',')}` : '', watched = !gateSkip.includes('ci');
   const hints = TOOLS.filter(t => t.brief && tools.includes(t.id)).map(t => `- ${t.brief}`);
   return [
@@ -1972,6 +1975,7 @@ export function briefText({ id, kind, task, worktree, project, report, tools = [
       '- Put the pull request link the gate gives you in the first lines of your report. If the gate stops on something only a person can decide, say exactly what in the report.',
     ] : []),
     ...(kind === 'ship' ? [LOCAL_HANDOFF] : []),
+    ...(kind === 'ship' && autoFix?.enabled ? ['- Automatic combined fixes are enabled: owner wait evaluates effective required CI for the exact PR head, joins review and CI, and may send one fix packet; a second failure needs a person. Older review-only tasks are not opted in.'] : []),
     `- When you are finished, write your result to \`${report}\` in Markdown, with the answer in the first lines.`,
     `- Then run \`crew done ${id}\` and stop. Do not start any other work.`,
     '- If you cannot finish, write what blocked you to the same file and still run the command.', '',
@@ -2009,7 +2013,7 @@ function cmdSpawn(args) {
   const project = registeredProject(h, opts.project) ?? refuse(`Unknown project: ${opts.project}. See \`crew project list\`.`);
   if (fs.existsSync(taskDir(h, id))) refuse(`Task ${id} already exists.`);
   launchWorker(h, { id, opts, chosen: chooseWorker(h, opts.kind, flags, 'a1', opts.project), project, task,
-    extra: flags['auto-review'] ? { autoReview: true } : {} });
+    extra: flags['auto-review'] ? { autoReview: true, autoFix: { enabled: true, failedRounds: 0 } } : {} });
 }
 const PICK_USAGE = `[--agent ${Object.keys(AGENTS).join('|')}] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]`;
 
@@ -2436,7 +2440,7 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
     if (project.kind === 'plain' || (!project.kind && project.workflow === 'plain')) console.log(`project ${opts.project}: repository now looks like delivery; explicit plain selection retained, registration unchanged.`);
     else if (!project.kind && !project.workflow) console.log(`project ${opts.project}: repository now looks like delivery; ${workflow ? 'using delivery for this task' : 'current delivery selection retained'}, registration unchanged.`);
   }
-  fs.writeFileSync(brief, briefText({ id, kind: opts.kind, task, worktree, project: opts.project, report, tools: installedTools(), gate: intent, gateSkip: gateSkipOf(project), workflow, branch }));
+  fs.writeFileSync(brief, briefText({ id, kind: opts.kind, task, worktree, project: opts.project, report, tools: installedTools(), gate: intent, gateSkip: gateSkipOf(project), workflow, branch, autoFix: extra.autoFix }));
 
   withPlacementGate(h, () => {
     assertPreparing();
@@ -2688,7 +2692,7 @@ function reportText(task) {
   try { return fs.readFileSync(task.report, 'utf8').trim(); } catch { return ''; }
 }
 const eventLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
-// Observational only: part B owns effective required-check evaluation/rework.
+// Legacy review-only tasks retain observational CI rows.
 // A check result is not a readiness certificate, even when every observed row succeeds.
 function observeTaskCi(task) {
   try {
@@ -2724,6 +2728,23 @@ function observeTaskCi(task) {
   } catch (error) {
     return { unavailable: true, text: `CI unavailable - ${eventLine(redactGithub(error.message))}` };
   }
+}
+
+function observeRequiredCi(task) {
+  try {
+    const context = taskPullRequest({ ...task, pr: task.reviewWatch?.pr ?? task.pr, report: '' });
+    if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('verified open PR unavailable');
+    const revalidate = () => {
+      const current = context.get(`pulls/${context.number}`);
+      if (current.state !== 'open' || current.merged_at || current.head?.sha !== context.pr.head.sha
+          || current.head?.ref !== context.pr.head.ref || current.head?.repo?.full_name !== context.pr.head.repo.full_name
+          || current.base?.ref !== context.pr.base?.ref) throw Error('PR head or identity changed during required CI observation');
+    };
+    return { ...evaluateRequiredCi({ ...context, revalidate }), pr: canonicalPrUrl(context.url) };
+  } catch (error) { return { state: 'unavailable', reason: redactGithub(error.message), rows: [], failed: [] }; }
+}
+function requiredCiText(snapshot) {
+  return `required CI ${snapshot.state}${snapshot.head ? ` at ${snapshot.head}` : ''}${snapshot.reason ? ` - ${eventLine(redactGithub(snapshot.reason))}` : ''}${snapshot.rows.length ? `: ${snapshot.rows.map(r => `${eventLine(r.name)}: ${r.state}`).join('; ')}` : ''}`;
 }
 
 function cmdWait(args) {
@@ -2863,8 +2884,14 @@ function cmdWait(args) {
         autoReviewTasks(h, [id]);
         const task = loadTask(h, id);
         if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(firstReportLine(task))) || !['working', 'reported'].includes(task.state)) continue;
-        const snapshot = observeTaskCi(task);
+        const required = task.autoFix?.enabled === true;
+        const snapshot = required ? observeRequiredCi(task) : observeTaskCi(task);
+        if (required && mine) lockedTaskTransaction(h, id, current => {
+          if (sameWorker(current, task) && current.autoFix?.enabled) writeJson(taskFile(h, id), { ...current,
+            autoFix: { ...current.autoFix, head: snapshot.head ?? null, pr: snapshot.pr ?? current.autoFix.pr, ci: snapshot }, updated: now() });
+        }, { observation: true });
         const receipt = { id, key: 'ci', value: eventFingerprint(snapshot) };
+        if (required) snapshot.text = requiredCiText(snapshot);
         if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
         if (task.reviewWatch?.error) {
           const reviewReceipt = { id, key: 'review-error', value: eventFingerprint(task.reviewWatch.error) };
@@ -4058,14 +4085,16 @@ function reviewApi(url, task) {
   const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(url ?? '');
   if (!m) throw Error('implementation PR URL unavailable');
   const repo = `repos/${m[2]}/${m[3]}`, deadline = Date.now() + 10000;
-  const get = endpoint => {
+  const request = args => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('GitHub evidence read budget exhausted');
-    const r = gh(['api', '--hostname', m[1], '--method', 'GET', `${repo}/${endpoint}`], { task, timeout: Math.min(2000, remaining) });
+    const r = gh(['api', '--hostname', m[1], ...args], { task, timeout: Math.min(2000, remaining) });
     if (r.code !== 0) throw Error((r.stderr || r.stdout).trim().replace(/\s+/g, ' ') || 'GitHub unavailable');
     try { return JSON.parse(r.stdout); } catch { throw Error('GitHub evidence unreadable'); }
   };
-  return { get, repo, number: Number(m[4]), repository: `${m[2]}/${m[3]}`, hostname: m[1] };
+  const get = endpoint => request(['--method', 'GET', `${repo}/${endpoint}`]);
+  const graph = query => request(['--method', 'POST', 'graphql', '-f', `query=${query}`]);
+  return { get, graph, repo, number: Number(m[4]), repository: `${m[2]}/${m[3]}`, hostname: m[1] };
 }
 // Classify only the task lineage: a proven clean base merge imports already-owned base
 // history, not new worker commits. Unknown evidence always remains in the review scope.
@@ -5040,6 +5069,7 @@ function cmdStatus(args) {
       ...(t.workflow ? { workflow: t.workflow, stage: t.stage ?? null } : {}),
       ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
       ...(t.autoReview ? { autoReview: true, reviewWatch: t.reviewWatch ?? null } : {}),
+      ...(t.autoFix ? { autoFix: t.autoFix } : {}),
       ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t) };
   });
   // A closed task whose copy still waits to be returned is not hidden: --all lists it with its
@@ -5087,7 +5117,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew config worker-space --set-local <mode> --home <absolute-home> --json   local worker-space-only preference; no ownership needed
       existing workers never move; reviews and replacements inherit their task's space; connected project names need compatible Herdr
   crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
-      --auto-review: owner wait reviews each observed pushed head, one reviewer, newest head wins; no daemon
+      --auto-review: owner wait reviews each observed pushed head and enables one combined fix; effective required CI, exact head; no daemon
       or --task-file <UTF-8 file> instead of positional task text (multiline safe)
       PowerShell: crew.ps1 forwards multiline task text without cmd.exe truncation
       who: ${PICK_USAGE}
