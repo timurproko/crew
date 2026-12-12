@@ -18,7 +18,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crew-test-'));
 const fakeUser = path.join(root, 'user'); fs.mkdirSync(fakeUser);
 process.env.HOME = fakeUser; process.env.USERPROFILE = fakeUser;
-const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState } = await import('./crew.mjs');
+const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState, contextUsage } = await import('./crew.mjs');
 const slash = p => p.replace(/\\/g, '/');
 const WINDOWS = process.platform === 'win32';
 const githubFixture = name => JSON.parse(fs.readFileSync(path.join(here, 'docs', 'fixtures', 'github', name), 'utf8'));
@@ -4403,6 +4403,207 @@ gapTests.finish = () => {
   f.save({ ...shell, state: 'closed', closed: new Date().toISOString(), copyToReturn: { since: new Date().toISOString(), left: snapshotCopy(shell.worktree), cleanupTerminal: true } });
   r = f.call(['finish', shell.id]); assert.equal(r.code, 0, r.out); assert.ok(!fs.existsSync(shell.worktree), r.out);
   assert.ok(!readWorld().terminals[shell.terminal]);
+};
+
+function contextFixture(name) {
+  const f = gapFixture(name, { CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' });
+  const bin = path.join(f.dir, 'agents'); fs.mkdirSync(bin);
+  for (const agent of ['pi', 'a1']) fs.writeFileSync(path.join(bin, agent), ''); // stat-only; never executed
+  const call = (args, env = {}, script) => f.call(args, { CREW_AGENT_PATH: bin, ...env }, script);
+  const high = (task, state = 'working', usage = 101) => setTerminal(task.terminal, { status: { state, app: task.agent, msg: `Context: ${usage}% used` } });
+  const spawn = (id, flags = []) => { const result = call(['spawn', id, '--project', 'demo', ...flags, 'Count lines.']); assert.equal(result.code, 0, result.out); return f.task(id); };
+  return { ...f, call, high, bin, spawn };
+}
+
+gapTests['context-renewal'] = () => {
+  const fixtures = JSON.parse(fs.readFileSync(path.join(here, 'docs/fixtures/context-status.json'), 'utf8'));
+  for (const { agent, app, msg, usage } of fixtures.supported) {
+    const task = { agent }, core = { state: 'live', status: { state: 'working', app, msg } };
+    assert.equal(contextUsage(task, core), usage);
+    assert.equal(contextUsage(task, { ...core, status: { ...core.status, msg: `\x1b[32m${msg}\x1b[0m` } }), usage);
+    for (const patch of [{ app: 'unknown' }, { state: 'blocked' }, { at: 'invalid' }, { at: Date.now() - 61000 }, { at: Date.now() + 10000 }]) {
+      assert.equal(contextUsage(task, { ...core, status: { ...core.status, ...patch } }), null);
+    }
+    assert.equal(contextUsage({ ...task, relaunched: new Date().toISOString() }, { ...core, status: { ...core.status, at: Date.now() - 1000 } }), null);
+  }
+  for (const msg of fixtures.unsupported) assert.equal(contextUsage({ agent: 'pi' }, { state: 'live', status: { state: 'working', app: 'pi', msg } }), null, msg);
+  const f = contextFixture('context-renewal'), file = path.join(f.home, 'crew.json');
+  assert.match(f.call(['config', 'context-limit']).out, /100%/);
+  const original = fs.readFileSync(file, 'utf8');
+  for (const value of ['0', '-1', 'Infinity', 'NaN', '1e2', '1x', ' 50', '1,5', '0x10', '1'.repeat(400)]) {
+    assert.equal(f.call(['config', 'context-limit', value]).code, 2, value);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  }
+  assert.equal(f.call(['config', 'context-limit', '75'], { CREW_TERMINAL: 'inspector' }).code, 3);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  const config = JSON.parse(original); config.unknown = { preserved: true }; fs.writeFileSync(file, JSON.stringify(config));
+  assert.equal(f.call(['config', 'context-limit', '100.5']).code, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).unknown, { preserved: true });
+  const task = f.spawn('threshold', ['--agent', 'pi']); f.high(task, 'working', 100.5);
+  assert.equal(f.call(['wait', task.id, '--timeout', '0.1']).code, 124, 'Equality does not renew');
+  assert.equal(f.task(task.id).terminal, task.terminal);
+  // Transcript percentages cannot override the current status line.
+  setTerminal(task.terminal, { status: { state: 'working', app: 'pi', msg: 'Doing work' }, screen: 'Context: 180% used' });
+  assert.equal(f.call(['wait', task.id, '--timeout', '0.1']).code, 124);
+  assert.equal(f.task(task.id).terminal, task.terminal);
+  f.high(task, 'working', 100.51);
+  const result = f.call(['wait', task.id, '--timeout', '2']); assert.equal(result.code, 0, result.out);
+  const renewed = f.task(task.id);
+  assert.notEqual(renewed.terminal, task.terminal);
+  assert.match(result.out, /context handover completed/);
+  for (const key of ['candidates', 'chain', 'tried', 'dispatch', 'fallbacks', 'workerSpace']) assert.deepEqual(renewed[key], task[key], `${key} unchanged`);
+  assert.equal(renewed.launch.source, 'context-renewal');
+  assert.equal(renewed.contextRenewals.length, 1);
+  assert.ok(renewed.terminals.some(t => t.address === task.terminal));
+  assert.ok(!readWorld().terminals[task.terminal]);
+  assert.equal(f.call(['_launch-check', task.id, task.terminalLaunches.at(-1).nonce], {}, undefined).code, 6, 'Old launch generation is fenced');
+  let r = f.call(['wait', task.id, '--timeout', '0.1']); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /context handover completed/);
+  f.high(renewed);
+  r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, /fresh session exceeded/);
+  assert.equal(f.task(task.id).terminal, renewed.terminal, 'Immediate repeat cannot churn');
+};
+
+gapTests['context-takeover-race'] = () => {
+  const f = contextFixture('context-takeover-race');
+  const pending = (task, reason) => {
+    f.high(task); const r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 0, r.out);
+    assert.match(r.out, reason); assert.equal(f.task(task.id).terminal, task.terminal); assert.ok(readWorld().terminals[task.terminal]);
+    const again = f.call(['wait', task.id, '--timeout', '0.1']); assert.equal(again.code, 124, again.out); assert.doesNotMatch(again.out, /context handover pending/);
+  };
+  const dirty = f.spawn('busy-dirty', ['--agent', 'pi']); fs.writeFileSync(path.join(dirty.worktree, 'dirty.txt'), 'retain me');
+  pending(dirty, /busy worker has uncommitted source/);
+  f.high(dirty, 'idle'); let r = f.call(['wait', dirty.id, '--timeout', '2']); assert.equal(r.code, 0, r.out);
+  assert.equal(fs.readFileSync(path.join(dirty.worktree, 'dirty.txt'), 'utf8'), 'retain me');
+  assert.match(fs.readFileSync(f.task(dirty.id).handover.brief, 'utf8'), /dirty.txt/);
+  const locked = f.spawn('locked', ['--agent', 'pi']);
+  const gitdir = git('-C', locked.worktree, 'rev-parse', '--absolute-git-dir').trim();
+  fs.writeFileSync(path.join(gitdir, 'index.lock'), 'protected'); pending(locked, /index.lock/); fs.rmSync(path.join(gitdir, 'index.lock'));
+  fs.writeFileSync(path.join(gitdir, 'MERGE_HEAD'), 'protected');
+  r = f.call(['wait', locked.id, '--timeout', '2']); assert.equal(r.code, 0, r.out); assert.match(r.out, /protected Git operation/); fs.rmSync(path.join(gitdir, 'MERGE_HEAD'));
+  const authority = f.spawn('authority', ['--agent', 'pi']); const labels = readWorld().terminals[authority.terminal].labels;
+  setTerminal(authority.terminal, { labels: { ...labels, 'crew.launch': 'foreign' } }); pending(authority, /launch authority/);
+  const inventory = f.spawn('inventory', ['--agent', 'pi']); f.guest(inventory); pending(inventory, /another terminal holds/); f.leave();
+  const uncertain = f.spawn('uncertain', ['--agent', 'pi']);
+  let w = readWorld(); w.silentLs = true; fs.writeFileSync(world, JSON.stringify(w)); pending(uncertain, /Core inventory is unavailable/);
+  w = readWorld(); delete w.silentLs; fs.writeFileSync(world, JSON.stringify(w));
+  const gitUnknown = f.spawn('git-unknown', ['--agent', 'pi']); f.high(gitUnknown);
+  const noGit = path.join(f.dir, 'no-git.mjs');
+  fs.writeFileSync(noGit, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync; cp.spawnSync=function(command,args,options){
+if(command==='git'&&args.includes('status'))return {status:1,stdout:'',stderr:'unavailable'};
+return original(command,args,options);}; syncBuiltinESMExports();
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)}); await main(process.argv.slice(2));`);
+  r = f.call(['wait', gitUnknown.id, '--timeout', '2'], {}, noGit); assert.equal(r.code, 0, r.out); assert.match(r.out, /Git source\/history inspection is unavailable/);
+  assert.equal(f.task(gitUnknown.id).terminal, gitUnknown.terminal);
+  const committed = f.spawn('commit-on-stop', ['--agent', 'pi']); f.high(committed);
+  const onStop = path.join(f.dir, 'commit-on-stop.mjs');
+  fs.writeFileSync(onStop, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync; cp.spawnSync=function(command,args,options){const result=original(command,args,options);
+if(command===process.execPath&&args[0]===${JSON.stringify(fake)}&&args[1]==='kill'&&args[2]===${JSON.stringify(committed.terminal)}){
+fs.writeFileSync(${JSON.stringify(path.join(committed.worktree, 'late-commit.txt'))},'committed during stop');
+for(const a of [['add','-A'],[...${JSON.stringify(who)},'commit','-q','-m','late committed progress']]){const r=original('git',['-C',${JSON.stringify(committed.worktree)},...a],{encoding:'utf8'});if(r.status!==0)throw Error(r.stderr);}}
+return result;};syncBuiltinESMExports();
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)}); await main(process.argv.slice(2));`);
+  r = f.call(['wait', committed.id, '--timeout', '2'], {}, onStop); assert.equal(r.code, 0, r.out);
+  assert.match(fs.readFileSync(f.task(committed.id).handover.brief, 'utf8'), /late committed progress/);
+  for (const [id, worldFlag, reason] of [['write-race', 'writeOnKill', /became dirty while a busy worker stopped/], ['stop-unknown', 'silentAfterKill', /did not confirm the prior worker stopped/], ['stop-live', 'unkillable', /did not confirm the prior worker stopped/], ['remove-failed', 'failRm', /did not confirm the prior terminal was removed/]]) {
+    const task = f.spawn(id, ['--agent', 'pi']); f.high(task);
+    const before = readWorld().log.filter(a => a[0] === 'run').length;
+    w = readWorld(); w[worldFlag] = worldFlag === 'writeOnKill' ? path.join(task.worktree, 'raced.txt') : true; fs.writeFileSync(world, JSON.stringify(w));
+    r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, reason);
+    assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before, 'Unsafe stop never launches another writer');
+    assert.ok(fs.existsSync(task.worktree));
+    w = readWorld(); delete w[worldFlag]; delete w.silent; fs.writeFileSync(world, JSON.stringify(w));
+    r = f.call(['wait', task.id, '--timeout', '0.1']); assert.equal(r.code, 7, r.out);
+    assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before, 'Blocked transition remains blocked across waits');
+  }
+};
+
+gapTests['context-takeover-continuity'] = () => {
+  const f = contextFixture('context-takeover-continuity'), task = f.spawn('reviewer', ['--agent', 'pi']);
+  const head = commit(task.worktree, { 'unpublished.txt': 'committed but unpublished' }, 'unpublished progress');
+  const long = `Unicode Привіт 日本語 'quoted' $HOME; & ${'🛟'.repeat(12000)}\nsecond line`;
+  const saved = { ...task, task: long, reviews: 'missing-parent', reviewHead: head, pr: 'https://github.com/acme/demo/pull/12', reviewVerdict: { head, verdict: 'APPROVE' }, autoFix: { pending: 'packet.md', failedRounds: 2 }, reviewRound: 2, unknownFuture: ['retained'] };
+  f.save(saved); fs.appendFileSync(task.brief, `\n${long}\n`);
+  fs.mkdirSync(path.join(task.worktree, 'scratch')); fs.writeFileSync(path.join(task.worktree, 'scratch', 'ignored.txt'), 'ignored output');
+  f.high(task); const r = f.call(['wait', task.id, '--timeout', '2']); assert.equal(r.code, 0, r.out);
+  const next = f.task(task.id), packet = fs.readFileSync(next.handover.brief, 'utf8');
+  for (const key of ['reviewHead', 'reviews', 'pr', 'reviewVerdict', 'autoFix', 'reviewRound', 'unknownFuture', 'workerSpace', 'candidates', 'chain', 'dispatch']) assert.deepEqual(next[key], saved[key], key);
+  assert.ok(packet.includes(long)); assert.ok(packet.includes(head)); assert.match(packet, /not freshly verified/); assert.match(packet, /unpublished progress/); assert.match(packet, /Latest report:.*missing/);
+  assert.equal(fs.readFileSync(path.join(task.worktree, 'scratch', 'ignored.txt'), 'utf8'), 'ignored output');
+  assert.equal(git('-C', task.worktree, 'rev-parse', 'HEAD').trim(), head);
+  const command = readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
+  assert.ok(command.includes(next.handover.brief)); assert.ok(!command.includes(long), 'Long canonical prose stays in the packet, outside Core transport');
+  assert.ok(command.length < 4000);
+  const capture = path.join(f.dir, 'capture.mjs'), output = path.join(f.dir, 'captured.json'), script = path.join(f.dir, 'execute.sh');
+  fs.writeFileSync(capture, `import fs from 'node:fs'; const args=process.argv.slice(2); const brief=/^Read the takeover brief at (.+) and carry it out exactly\\.$/.exec(args[0])[1]; fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({args,packet:fs.readFileSync(brief,'utf8')}));`);
+  const nonce = next.terminalLaunches.at(-1).nonce;
+  const check = `${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(here, 'crew.mjs')))} _launch-check ${shq(task.id)} ${shq(nonce)}`;
+  fs.writeFileSync(script, command.replace(check, ':').replaceAll(shq('pi'), `${shq(bashPath(process.execPath))} ${shq(slash(capture))}`).replace('exec bash --login -i', ':'));
+  const bash = WINDOWS ? 'C:/Program Files/Git/bin/bash.exe' : 'bash';
+  const executed = spawnSync(bash, ['--noprofile', '--norc', bashPath(script)], { encoding: 'utf8', env: { ...process.env, MSYS_NO_PATHCONV: '1' } });
+  assert.equal(executed.status, 0, executed.stderr);
+  const received = JSON.parse(fs.readFileSync(output, 'utf8'));
+  assert.deepEqual(received.args, [`Read the takeover brief at ${next.handover.brief} and carry it out exactly.`]);
+  assert.equal(received.packet, packet, 'Fake agent receives all long Unicode canonical inputs without shell interpretation');
+};
+
+gapTests['context-saved-policy'] = () => {
+  const f = contextFixture('context-saved-policy');
+  const task = f.spawn('saved-policy', ['--agent', 'pi', '--model', 'openai-codex/saved']);
+  const dispatch = { coordinator: { section: 'coordinators.saved@example.test', account: 'saved@example.test' }, source: 'saved section', sharedQuota: true };
+  f.save({ ...task, dispatch });
+  fs.mkdirSync(path.join(f.home, 'config'));
+  fs.writeFileSync(path.join(f.home, 'config', 'crew-dispatch.json'), JSON.stringify({ default: [{ harness: 'a1', model: 'wrong/current-policy' }] }));
+  const quota = path.join(f.dir, 'quota.mjs'), log = path.join(f.dir, 'quota.log');
+  fs.writeFileSync(quota, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(log)}, 'unexpected probe'); console.log('{"providers":[]}');`);
+  const env = { CREW_NO_QUOTA: '0', CREW_TOOL_QUOTA_AXI: quota };
+  f.high(task); let r = f.call(['wait', task.id, '--all', '--timeout', '0.1'], env);
+  assert.equal(r.code, 124, r.out); assert.match(r.out, /context handover completed/); assert.match(r.out, /still working/);
+  let next = f.task(task.id); assert.deepEqual(next.dispatch, dispatch); assert.deepEqual(next.candidates, task.candidates);
+  assert.equal(next.launch.model, 'openai-codex/saved'); assert.equal(fs.existsSync(log), false, 'Saved shared-quota policy suppresses probes even after dispatch config changes');
+  f.high(next, 'working', 50); r = f.call(['wait', task.id, '--timeout', '0.1'], env); assert.equal(r.code, 124, r.out);
+  assert.equal(f.task(task.id).contextRenewal.healthy, true);
+  f.high(next); r = f.call(['wait', task.id, '--timeout', '2'], env); assert.equal(r.code, 0, r.out);
+  next = f.task(task.id); assert.equal(next.contextRenewals.length, 2, 'Observed healthy context allows a later renewal');
+  commit(next.worktree, { 'progress.txt': 'new task progress' }, 'progress since renewal');
+  f.high(next); r = f.call(['wait', task.id, '--timeout', '2'], env); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(task.id).contextRenewals.length, 3, 'A new commit also permits a later renewal');
+  const unavailable = f.spawn('missing-program', ['--agent', 'pi']); f.high(unavailable); fs.rmSync(path.join(f.bin, 'pi'));
+  r = f.call(['wait', unavailable.id, '--timeout', '2']); assert.equal(r.code, 7, r.out); assert.match(r.out, /not installed/);
+  assert.equal(f.task(unavailable.id).terminal, unavailable.terminal);
+};
+
+gapTests['context-concurrent-waits'] = async () => {
+  const f = contextFixture('context-concurrent-waits'), task = f.spawn('concurrent', ['--agent', 'pi']); f.high(task);
+  const before = readWorld().log.filter(a => a[0] === 'run').length;
+  const options = { terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
+  const one = projectProcess(f, ['wait', task.id, '--timeout', '3'], options), two = projectProcess(f, ['wait', task.id, '--timeout', '3'], options);
+  const results = await Promise.all([one.result, two.result]);
+  for (const result of results) assert.ok([0, 124].includes(result.code), result.out);
+  assert.equal(f.task(task.id).contextRenewals.length, 1);
+  assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before + 1, 'Concurrent owners never launch two replacement writers');
+};
+
+gapTests['context-authority'] = () => {
+  const f = contextFixture('context-authority'), task = f.spawn('protected', ['--agent', 'pi']); f.high(task);
+  const before = readWorld().log.filter(a => a[0] === 'run').length;
+  for (const env of [{ CREW_TERMINAL: 'inspector' }, { CREW_NO_FALLBACK: '1' }]) {
+    const r = f.call(['wait', task.id, '--timeout', '0.1'], env); assert.equal(r.code, 124, r.out);
+  }
+  assert.equal(f.call(['wait', task.id, '--no-fallback', '--timeout', '0.1']).code, 124);
+  let shown = JSON.parse(f.call(['status', '--json']).out).tasks.find(t => t.id === task.id);
+  assert.deepEqual(shown.context, { usage: 101, limit: 100 }); assert.equal(shown.handover, null);
+  const from = readWorld().log.length;
+  shown = JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out).tasks.find(t => t.id === task.id);
+  assert.ok(!Object.hasOwn(shown, 'context'));
+  assert.ok(!readWorld().log.slice(from).some(a => ['read', 'send', 'kill', 'run'].includes(a[0])));
+  assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before, 'Inspection and disabled recovery never renew');
+  f.save({ ...task, state: 'reported' }); assert.equal(f.call(['wait', task.id, '--timeout', '0.1']).code, 0);
+  assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before);
+  const rules = path.join(f.home, 'coordinator', 'AGENTS.md'); fs.writeFileSync(rules, '# older rules');
+  assert.equal(f.call(['start']).code, 0); assert.match(fs.readFileSync(rules, 'utf8'), /context-limit/);
+  assert.match(f.call(['--help']).out, /context-limit/);
 };
 
 gapTests.chain = () => {

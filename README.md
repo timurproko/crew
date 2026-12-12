@@ -58,6 +58,7 @@ crew project add <name> <git folder> [--gate-skip <steps>|none] [--workflow deli
 crew project set <name> --github-account <login>   pin GitHub credentials without changing other settings
 crew project remove <name>               forget a project with no unfinished tasks
 crew start | crew end                    take or release the home for this session
+crew config context-limit [positive-percent]   show/change owner-set context renewal limit (default 100)
 crew config worker-space [combined|per-project]   show/change new-task space grouping (default combined)
 crew config worker-space --capabilities --json   discover local worker-space-only setter v1
 crew config worker-space --set-local <mode> --home <absolute-home> --json   set only this preference without terminal ownership
@@ -491,6 +492,37 @@ Claude profile.
   Neither status form sends recovery messages. Owning status may perform the guarded
   merged-task automatic finish described above. Only explicit PR discovery may publish
   the verified PR URL as terminal metadata (see below).
+
+### Fresh context, same task
+
+`crew config context-limit` shows the limit (default **100%**); the owner can set a finite
+positive decimal percentage, for example `crew config context-limit 85`. Equality does not
+trigger renewal. The owning recovery-enabled wait can renew an unfinished working task's
+session of the **same saved profile**, even a singleton, after checking installation/quota.
+It does not consume quota fallback or borrow a new coordinator policy. `--no-fallback`,
+`CREW_NO_FALLBACK=1`, non-owner waits and reported tasks never initiate renewal.
+
+Only recognized, current harness-owned Core status messages count, not transcript prose,
+quoted examples or quota percentages. Unsupported formats remain unknown, not exhausted.
+The currently supported synthetic wire formats and timestamp constraints are documented in
+[the event-loop contract](docs/event-loop.md#context-renewal). This is not a general parser
+for arbitrary customized agent footers; a renderer that does not publish that evidence will
+not renew automatically.
+
+Renewal retains the exact copy, unpublished commits, ignored output and all task metadata.
+Busy uncommitted source defers until positive idle/done evidence. Git operations/locks,
+unknown ownership or an unconfirmed stop never authorize another writer. Dirt appearing
+while a busy clean worker stops needs a person. A durable `tasks/<id>/takeover-<nonce>.md`
+links the original brief, latest report, canonical task/packet references and recorded PR
+facts, and contains branch/HEAD, commits and dirty-file inventory. The replacement receives
+only a short read-the-brief instruction, preserving long Unicode inputs outside Core's
+command transport. Immediate repeated overflow without healthy context or a new commit
+needs a person rather than a renewal loop.
+
+Default wait returns one pending/completed/blocked context event; unchanged events are
+receipt-deduplicated. `--all` prints events but keeps its report barrier. Full status adds
+`context` (usage or null, limit), `handover` and `contextRenewals`, plus one plain-status
+line; it never replaces a worker. Fleet v1 adds no context fields or terminal reads.
 
 ### Coordinator-specific worker lists
 
