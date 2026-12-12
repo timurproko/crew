@@ -65,7 +65,7 @@ crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-rev
     who: [--agent a1|pi|claude] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]
 crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   candidates and quota now, next choice marked
 crew relaunch <id> [who] ["<why>"]       end the current session and hand over working, stopped or failed work; copy stays
-crew wait <id>... [--timeout seconds] [--no-fallback]   wait for reports; recover stopped or idle workers
+crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
 crew status [--all] [--json]             tasks, terminals and elapsed time; JSON also shows delivery kind, standby eligibility and recovery
 crew status --json --discover-prs       opt-in, versioned GitHub read-only PR discovery before workers report
 crew status --json --view fleet         minimal v1 fleet and PR-lifetime history; optional --discover-prs
@@ -666,8 +666,21 @@ observations do not duplicate reviews. Plan reports wait for approval rather tha
 implementation review. A failed/malformed reviewer needs attention, not an automatic retry loop.
 No daemon runs: keep wait active and immediately re-enter it while work remains; status does
 not schedule reviews. Manual commands remain available; merging remains the person's.
-`crew wait` returns at the report as before; it does not read checks, send failed-check tells
-or hold a reported ship for CI. Existing provider/quota/idle recovery is unchanged.
+`crew wait a b` now returns when **any** selected task reports, fails, needs a person, or has
+a child review/CI result; it names the task and head. Previously it waited for every ID to
+settle, then printed reports; `crew wait a b --all` preserves that barrier. Unrelated working
+tasks are not described as timed out on a successful first-event return. Actual timeout stays
+exit 124; needing a person stays exit 7. Duplicate task IDs are harmless.
+
+Owner wait remembers consumed automatic reports and child-review results across invocations,
+so re-entering wait can reach later results instead of repeating an old automatic report.
+Manual reported tasks remain immediately readable without CI reads. Inspectors do not consume
+the owner's receipts or launch reviewers. Explicit reviewer IDs still work. Automatic ships
+also observe exact-head check-run/status changes; names, results and available job links appear
+on wait, but these observations do **not** certify required checks green or trigger rework.
+No-check, failed-read and moving-head evidence is unavailable, not green CI. `--all` continues
+observation while waiting for the original task-report barrier. Existing provider/quota/idle
+recovery is unchanged. See [event-loop details](docs/event-loop.md).
 
 The coordinator gathers CI failures and review findings, then sends both in one `crew tell --rework`
 so one fix push covers them. Every finding is **BLOCKING** (the change does not do what it

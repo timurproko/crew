@@ -945,6 +945,9 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
    Add \`--auto-review\` to ship spawn to review each observed pushed head while its author
    continues. \`crew review <id>\` also explicitly reviews a working task's pushed PR head.
    One reviewer runs per task; newer pushes coalesce. No active wait means no automatic push detection.
+   Wait returns on ANY selected task's report, failure, person-needed, review or observed CI result,
+   naming which. \`--all\` preserves the old all-task report barrier. Automatic CI results are
+   observations, not proof of green required checks; combine fixes manually as below.
 3. Tell the person the result in your own words. Do not paste the whole report unless asked.
 4. \`crew finish <id>\` stops the worker and removes its terminal and working copy.
    Finish only after the person has their answer; never finish a task that is still working
@@ -2644,7 +2647,8 @@ function cmdDone(args) {
       if (task.terminal && mine && task.terminal !== mine) refuse(`Task ${id} belongs to terminal ${task.terminal}, not this one.`, 3);
       if (!fs.existsSync(task.report) || !fs.readFileSync(task.report, 'utf8').trim()) refuse(`Write your result to ${task.report} first.`);
       if (task.state === 'closed') refuse(`Task ${id} is already closed.`);
-      writeJson(taskFile(h, id), { ...task, state: 'reported', reported: now(), updated: now(), ...(task.workflow ? reportedStage(task.report) : {}) });
+      writeJson(taskFile(h, id), { ...task, state: 'reported', reported: now(), updated: now(),
+        ...(task.kind === 'ship' ? { reportedHead: reviewHeadOf(task) } : {}), ...(task.workflow ? reportedStage(task.report) : {}) });
       return task;
     }, { waitMs: 30000 });
   }, { waitMs: 30000 }); // a worker can report before its creator publishes the address
@@ -2671,11 +2675,54 @@ function reportedStage(report) {
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
   copySweepDeadline === null ? ms : Math.max(0, Math.min(ms, copySweepDeadline - Date.now())));
 
+const eventFingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function reportText(task) {
+  try { return fs.readFileSync(task.report, 'utf8').trim(); } catch { return ''; }
+}
+const eventLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
+// Observational only: part B owns effective required-check evaluation/rework.
+// A check result is not a readiness certificate, even when every observed row succeeds.
+function observeTaskCi(task) {
+  try {
+    const context = taskPullRequest({ ...task, pr: task.reviewWatch?.pr ?? task.pr, report: '' });
+    if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('verified open PR unavailable');
+    const head = context.pr.head.sha, rows = [];
+    for (const kind of ['check-runs', 'statuses']) {
+      let complete = false;
+      for (let page = 1; page <= 5; page++) {
+        const result = context.get(`commits/${head}/${kind}?per_page=100&page=${page}`);
+        const items = kind === 'check-runs' ? result?.check_runs : result;
+        if (!Array.isArray(items)) throw Error(`${kind} unreadable`);
+        for (const row of items) {
+          if (kind === 'check-runs') {
+            if (row.head_sha !== head || typeof row.name !== 'string' || typeof row.status !== 'string') throw Error('check head or result unverified');
+            rows.push({ id: row.id, name: eventLine(row.name), state: eventLine(row.conclusion ?? row.status), link: eventLine(row.html_url) });
+          } else {
+            if (row.sha && row.sha !== head || typeof row.context !== 'string' || typeof row.state !== 'string') throw Error('status head or result unverified');
+            // Commit statuses are newest first; show one attempt per context.
+            if (!rows.some(item => item.context === row.context)) rows.push({ id: row.id, context: row.context, name: eventLine(row.context), state: eventLine(row.state), link: eventLine(row.target_url) });
+          }
+        }
+        if (items.length < 100) { complete = true; break; }
+      }
+      if (!complete) throw Error(`${kind} exceeded bounded observation budget`);
+    }
+    const current = context.get(`pulls/${context.number}`);
+    if (current.state !== 'open' || current.merged_at || current.head?.sha !== head || current.head?.ref !== context.pr.head.ref
+        || current.head?.repo?.full_name !== context.pr.head.repo.full_name) throw Error('PR head or identity changed during CI observation');
+    if (!rows.length) throw Error('no check runs or statuses; required-check readiness unknown');
+    rows.sort((a, b) => a.name.localeCompare(b.name) || String(a.id).localeCompare(String(b.id)));
+    return { head, rows, text: `CI results at ${head}: ${rows.map(row => `${row.name}: ${row.state}${row.link ? ` (${row.link})` : ''}`).join('; ')} (observations, not required-check readiness)` };
+  } catch (error) {
+    return { unavailable: true, text: `CI unavailable - ${eventLine(redactGithub(error.message))}` };
+  }
+}
+
 function cmdWait(args) {
   const h = home();
-  const { flags, rest: ids } = takeFlags(args, ['timeout'], ['no-fallback']);
-  const timeout = Number(flags.timeout) || 1800;
-  if (!ids.length) refuse('Usage: crew wait <id> [<id>...] [--timeout seconds] [--no-fallback]');
+  const { flags, rest } = takeFlags(args, ['timeout'], ['no-fallback', 'all']);
+  const ids = [...new Set(rest)], timeout = Number(flags.timeout) || 1800;
+  if (!ids.length) refuse('Usage: crew wait <id> [<id>...] [--all] [--timeout seconds] [--no-fallback]');
   // Handing a stopped worker's task to the next candidate changes the home, so only its owner does it.
   const handover = !flags['no-fallback'] && process.env.CREW_NO_FALLBACK !== '1' && ownerState(h).mine;
   const quiet = new Map(); // how many checks in a row found no agent in a worker's terminal
@@ -2683,16 +2730,47 @@ function cmdWait(args) {
   let nextCheck = Date.now() + Math.min(4000, timing.check);
   ids.forEach(id => loadTask(h, id));
   const autoNotices = new Map();
-  autoFinishShips(h, ids, autoNotices);
-  autoReviewTasks(h, ids);
-  const deadline = Date.now() + timeout * 1000, settled = new Map(), blocked = new Map();
-  while (settled.size < ids.length && Date.now() < deadline) {
+  const deadline = Date.now() + timeout * 1000, settled = new Map(), blocked = new Map(), events = [];
+  const inspectorSeen = new Map(), mine = ownerState(h).mine;
+  let nextEventCheck = 0;
+  const done = () => flags.all ? ids.every(id => settled.has(id)) : settled.size > 0 || events.length > 0;
+  const receiptFor = task => {
+    const implicit = !ids.includes(task.id) && ids.includes(task.reviews);
+    if (!implicit && (!task.autoReview || task.state !== 'reported' || flags.all)) return null;
+    return { id: implicit ? task.reviews : task.id, key: implicit ? `review:${task.id}` : 'report',
+      value: eventFingerprint([task.reported ? 'reported' : task.state, task.reported, task.error, implicit ? task.reviewVerdict : null, reportText(task)]) };
+  };
+  const delivered = receipt => receipt && ((mine ? loadTask(h, receipt.id).waitSeen?.[receipt.key] : inspectorSeen.get(`${receipt.id}:${receipt.key}`)) === receipt.value
+    || events.some(event => event.receipt.id === receipt.id && event.receipt.key === receipt.key && event.receipt.value === receipt.value));
+  const addEvent = event => {
+    const index = events.findIndex(item => item.id === event.id && item.receipt.key === event.receipt.key);
+    if (index < 0) events.push(event); else events[index] = event;
+  };
+  const consume = receipt => {
+    if (!receipt) return;
+    if (!mine) { inspectorSeen.set(`${receipt.id}:${receipt.key}`, receipt.value); return; }
+    lockedTaskTransaction(h, receipt.id, current => {
+      writeJson(taskFile(h, receipt.id), { ...current, waitSeen: { ...current.waitSeen, [receipt.key]: receipt.value }, updated: now() });
+    }, { observation: true });
+  };
+  while (!done() && Date.now() < deadline) {
     const check = Date.now() >= nextCheck;
-    if (check) { nextCheck = Date.now() + timing.check; autoFinishShips(h, ids, autoNotices); autoReviewTasks(h, ids); }
-    for (const id of ids) {
+    if (check) nextCheck = Date.now() + timing.check;
+    // Child reviewers participate in the same recovery path as explicit wait IDs,
+    // but their events never satisfy --all's parent report/terminal barrier.
+    const children = allTasks(h).filter(t => ids.includes(t.reviews));
+    const watching = [...new Set([...ids, ...children.map(t => t.id)])];
+    for (const id of watching) {
       if (settled.has(id)) continue;
       const task = loadTask(h, id);
-      if (['reported', 'stopped', 'closed', 'failed'].includes(task.state)) { settled.set(id, task.state); continue; }
+      if (['reported', 'stopped', 'closed', 'failed'].includes(task.state)) {
+        if (!delivered(receiptFor(task))) {
+          if (!ids.includes(id) && task.reviews && task.state === 'reported' && !/^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task))) {
+            blocked.set(id, `review report needs attention: ${task.report}`); settled.set(id, 'needs a person');
+          } else settled.set(id, task.state);
+        }
+        continue;
+      }
       // Every few seconds ask Core whether the terminal still exists; a worker that is gone
       // without a report has failed, whatever the reason.
       if (!check || !task.terminal) continue;
@@ -2713,12 +2791,12 @@ function cmdWait(args) {
       }
       if (t?.status?.state) quiet.delete(id);
       if (seen !== 'live') {
-        const failed = taskTransaction(h, id, current => {
+        const failed = !mine ? sameWorker(loadTask(h, id), task) : taskTransaction(h, id, current => {
           if (!sameWorker(current, task)) return false;
           writeJson(taskFile(h, id), { ...current, state: 'failed', error: ENDED_WITHOUT_REPORT, updated: now() });
           return true;
         }, { observation: true });
-        if (failed) { settled.set(id, 'failed'); reviewLabels(h, id, 'abandon'); }
+        if (failed) { settled.set(id, 'failed'); if (mine) reviewLabels(h, id, 'abandon'); }
       } else if (handover && AGENTS[task.agent]?.seen && !t.status?.state && startedLongAgo(task) && quiet.set(id, (quiet.get(id) ?? 0) + 1).get(id) >= 2) {
         // The agent is gone and left no report: the next candidate takes the task over.
         quiet.delete(id);
@@ -2753,20 +2831,52 @@ function cmdWait(args) {
         } else if (recovery.blocked) { blocked.set(id, recovery.blocked); settled.set(id, 'needs a person'); }
       }
     }
-    if (settled.size < ids.length) sleep(Math.min(1000, timing.check));
+    if (check && !done()) autoFinishShips(h, ids, autoNotices);
+    const observe = Date.now() >= nextEventCheck;
+    if (observe) {
+      nextEventCheck = Date.now() + timing.check;
+      // A local result takes priority over slow observations of unrelated ships.
+      const candidates = ids.filter(id => loadTask(h, id).autoReview && (!done() || settled.has(id)
+        || [...settled.keys()].some(child => loadTask(h, child).reviews === id)));
+      for (const id of candidates) {
+        autoReviewTasks(h, [id]);
+        const task = loadTask(h, id);
+        if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(firstReportLine(task))) || !['working', 'reported'].includes(task.state)) continue;
+        const snapshot = observeTaskCi(task);
+        const receipt = { id, key: 'ci', value: eventFingerprint(snapshot) };
+        if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
+        if (task.reviewWatch?.error) {
+          const reviewReceipt = { id, key: 'review-error', value: eventFingerprint(task.reviewWatch.error) };
+          if (!delivered(reviewReceipt)) addEvent({ id, text: `review unavailable - ${task.reviewWatch.error}`, receipt: reviewReceipt });
+        }
+        if (!flags.all && events.length) break;
+      }
+    }
+    if (!done()) sleep(Math.max(1, Math.min(1000, timing.check, deadline - Date.now())));
   }
   let pending = 0, stuck = 0;
-  for (const id of ids) {
+  const timedOut = !done();
+  for (const id of [...new Set([...ids, ...settled.keys()])]) {
     const task = loadTask(h, id), state = settled.get(id);
-    if (!state) { pending++; console.log(`== ${id}: still working after ${timeout}s (terminal ${task.terminal})`); continue; }
-    if (blocked.has(id)) { stuck++; console.log(`== ${id}: needs a person - ${blocked.get(id)} (terminal ${task.terminal}); it is still running`); continue; }
-    console.log(`== ${id}: ${state}${task.error ? ` - ${task.error}` : ''}`);
-    if (fs.existsSync(task.report)) console.log(fs.readFileSync(task.report, 'utf8').trim().split(/\r?\n/).slice(0, 60).join('\n'));
-    // Deliver the verdict first. Questions/malformed reports and blocked workers stay open.
-    if (task.reviews && task.state === 'reported' && ownerState(h).mine && /^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task)))
+    if (!state) {
+      if (timedOut && ids.includes(id)) { pending++; console.log(`== ${id}: still working after ${timeout}s (terminal ${task.terminal})`); }
+      continue;
+    }
+    const name = !ids.includes(id) && task.reviews ? `${task.reviews}: review ${id}${task.reviewHead ? ` at ${task.reviewHead}` : ''}` : id;
+    if (blocked.has(id)) { stuck++; console.log(`== ${name}: needs a person - ${blocked.get(id)} (terminal ${task.terminal}); it is still running`); continue; }
+    console.log(`== ${name}: ${state}${task.error ? ` - ${task.error}` : ''}`);
+    const text = reportText(task);
+    if (text) console.log(text.split(/\r?\n/).slice(0, 60).join('\n'));
+    consume(receiptFor(task));
+    // Consume the verdict before cleanup changes state, avoiding a second event
+    // for the same report solely because its reviewer was automatically closed.
+    if (task.reviews && task.state === 'reported' && mine && /^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(task))) {
       autoFinishTask(h, task);
+      consume(receiptFor(loadTask(h, id)));
+    }
   }
-  if (pending) process.exitCode = 124; else if (stuck) process.exitCode = 7;
+  for (const event of events) { console.log(`== ${event.id}: ${event.text}`); consume(event.receipt); }
+  if (stuck) process.exitCode = 7; else if (pending) process.exitCode = 124;
 }
 
 // A1's public integration API: exact session and runtime, admitted only when idle.
@@ -3697,7 +3807,15 @@ function withReviewLock(h, id, action, observation = false) {
     busyMessage: `review-busy: ${id}; another command is scheduling its reviewer.`, busyCode: 6 });
 }
 function activeReview(h, id) {
-  return allTasks(h).find(t => t.reviews === id && ['preparing', 'working'].includes(t.state));
+  return allTasks(h).find(t => {
+    if (t.reviews !== id) return false;
+    if (['preparing', 'working'].includes(t.state)) return true;
+    if (t.state !== 'reported') return false;
+    if (!/^(APPROVE|CHANGES NEEDED)$/.test(firstReportLine(t))) return true;
+    // done can run inside the reviewer's final turn; do not overlap that turn.
+    const { state, t: core } = probe(t.terminal);
+    return state === 'unknown' || state === 'live' && core.status?.state != null && !['idle', 'done'].includes(core.status.state);
+  });
 }
 function startReview(h, id, flags = {}, expectedHead = null) {
   if (flags.agent !== undefined && !AGENTS[flags.agent]) refuse(`Unknown agent: ${flags.agent}. Known: ${Object.keys(AGENTS).join(', ')}`);
@@ -3733,7 +3851,8 @@ function startReview(h, id, flags = {}, expectedHead = null) {
       `- Unapproved task commits (review each with \`git show --format=fuller --first-parent <sha>\`): ${coverage.commits.join(', ') || 'none; approval still covers this head'}.`,
       `- Excluded verified delivery commits: ${coverage.excluded.join(', ') || 'none'}. Do not exclude other spec changes or rely on a blanket path filter.`,
     ] : ['- This is a FULL review; no ancestral approval supplies a safe delta basis.']),
-    `- What it was asked to do is in \`${task.brief}\`; what its author says it did is in \`${task.report}\`.`,
+    `- What it was asked to do is in \`${task.brief}\`; its author's report is in \`${task.report}\` if already written.`,
+    ...(task.state === 'working' ? ['- The author is still working on later checkpoints. Review only behavior implemented or claimed at this fixed pushed head; unfinished later checkpoints are not blockers by themselves.'] : []),
     '- Look for defects: wrong behaviour, missed cases, broken or missing tests, changes beyond the task. Ignore style.',
     `- Check out the fixed head with \`git checkout --detach ${target}\` in your isolated copy before building or testing. Do not change the ship copy.`,
     '- Read the diff and changed files, and run targeted tests where useful. Do not run the full local test suite; CI runs in parallel. List the commands/results, or say no targeted test was useful.',
@@ -3760,10 +3879,15 @@ function autoReviewTasks(h, ids) {
         const known = {}, head = pullRequestReviewHead({ ...task, state: 'working' }, known);
         const saved = lockedTaskTransaction(h, id, current => {
           if (!sameWorker(current, task) || current.told !== task.told) return false;
-          writeJson(taskFile(h, id), { ...current, reviewWatch: { head, pr: known.pr, error: null }, updated: now() });
+          if (current.reviewWatch?.head !== head || current.reviewWatch?.pr !== known.pr || current.reviewWatch?.error) {
+            writeJson(taskFile(h, id), { ...current, reviewWatch: { ...current.reviewWatch, head, pr: known.pr, error: null }, updated: now() });
+          }
           return true;
         }, { observation: true });
         if (!saved || activeReview(h, id)) return;
+        // Approving a plan reopens the task before its first implementation push.
+        // Do not mistake that unchanged plan head for a code checkpoint.
+        if (task.stage === 'plan' && (!task.reportedHead || task.reportedHead === head)) return;
         // A terminal/report failure needs attention, not an automatic launch loop.
         if (allTasks(h).some(t => t.reviews === id && t.reviewHead === head)) return;
         startReview(h, id, {}, head);
@@ -3771,10 +3895,9 @@ function autoReviewTasks(h, ids) {
         if (!(error instanceof Refusal)) throw error;
         lockedTaskTransaction(h, id, current => {
           if (!sameWorker(current, task)) return;
-          const reason = error.message.replace(/\s+/g, ' ');
+          const reason = eventLine(redactGithub(error.message));
           if (current.reviewWatch?.error === reason) return;
           writeJson(taskFile(h, id), { ...current, reviewWatch: { ...current.reviewWatch, error: reason }, updated: now() });
-          console.log(`== ${id}: automatic review unavailable - ${reason}`);
         }, { observation: true });
       }
     }, true);
@@ -3867,15 +3990,15 @@ function pullRequestReviewHead(task, known) {
     const git = (...args) => run('git', ['-C', task.worktree, ...args], { githubProject: githubProjectForTask(task), timeout: 10000,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
     if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-      git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', `refs/pull/${context.number}/head`);
+      git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', `refs/pull/${context.number}/head`);
       if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-        git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', head);
+        git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', head);
         if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) throw Error('exact published head could not be fetched');
       }
     }
     return head;
   } catch (error) {
-    if (task.state === 'reported') return local;
+    if (task.state === 'reported' && !known.head) return local;
     refuse(`Task ${task.id}: cannot review its pushed head (${error.message}); nothing was reviewed.`, 6);
   }
 }
@@ -3929,7 +4052,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
   if (!reviewSha(approvedHead) || !reviewSha(head)) return result;
   if (approvedHead === head) return { ...result, covered: true, verified: true, mode: 'delta', reason: 'approved head' };
   if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task), task); run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
+    try { const api = evidence.api ?? reviewApi(reviewPrUrl(task), task); run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', `refs/pull/${api.number}/head`], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); } catch { /* unknown remains unverified */ }
   }
   const ancestor = git('merge-base', '--is-ancestor', approvedHead, head);
   if (ancestor.code !== 0) return { ...result, verified: ancestor.code === 1, reason: ancestor.code === 1 ? 'approved head is not an ancestor; full review required' : result.reason };
@@ -3969,7 +4092,7 @@ export function approvalCovers(task, approvedHead, head, evidence = {}) {
           if (changed.code === 0 && paths.length && paths.every(p => prefixes.some(prefix => p.startsWith(prefix)))) result.excluded.push(sha);
         } else if (parents.length === 2 && reviewSha(pr.base?.sha)) {
           if (git('cat-file', '-e', `${pr.base.sha}^{commit}`).code !== 0) {
-            run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', pr.base.sha], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+            run('git', ['-C', task.worktree, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', pr.base.sha], { timeout: 2000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
           }
           if (git('merge-base', '--is-ancestor', parents[1], pr.base.sha).code !== 0) continue;
           const merged = git('merge-tree', '--write-tree', ...parents);
@@ -4052,7 +4175,7 @@ function reviewLabels(h, id, action = 'start') {
     if (task.kind !== 'ship' || task.selfFix) return;
     const first = fs.existsSync(task.report) ? fs.readFileSync(task.report, 'utf8').split(/\r?\n/)[0].trim() : '';
     if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(first))) return;
-    if (completed) recordReviewVerdict(h, task, reviewer, verdict, reviewHeadOf(task));
+    if (completed) recordReviewVerdict(h, task, reviewer, verdict, reviewPrUrl(task) || reviewer.pr ? null : reviewHeadOf(task));
     if (check && !task.reviewVerdict) return;
     if (rework && task.reviewVerdict) lockedTaskTransaction(h, id, current => {
       if (current.reviewVerdict) writeJson(taskFile(h, id), { ...current, reviewVerdict: { ...current.reviewVerdict, needsReview: true, invalidated: true } });
@@ -4893,6 +5016,7 @@ function cmdStatus(args) {
       deliveryKind: t.kind === 'ship' ? t.gate ? 'gate' : t.workflow ? 'workflow' : 'plain' : null,
       ...(t.workflow ? { workflow: t.workflow, stage: t.stage ?? null } : {}),
       ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
+      ...(t.autoReview ? { autoReview: true, reviewWatch: t.reviewWatch ?? null } : {}),
       ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t) };
   });
   // A closed task whose copy still waits to be returned is not hidden: --all lists it with its
@@ -4947,7 +5071,8 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   original rows and quota now, next choice marked
   crew relaunch <id> [who] ["<why>"]       end the current session, even busy; hand over working, stopped or failed work; copy stays
       no choice: reread all untried saved candidates, including earlier skips; a choice rebuilds the list and excludes only the current worker
-  crew wait <id>... [--timeout seconds] [--no-fallback]   wait for reports; recover stopped or idle workers
+  crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
+      re-enter wait while work remains; automatic ships observe CI results, not required-check readiness
       CREW_NO_FALLBACK=1 also disables recovery and hand-over; questions/permissions need a person even with candidates left; ended terminals fail without hand-over
   crew status [--all] [--json]             tasks, terminals, PR links and elapsed time; --all also shows why finished copies wait
   crew status --json --discover-prs       versioned GitHub read-only PR lookup; caches verified lifecycle facts

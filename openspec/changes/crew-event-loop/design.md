@@ -36,7 +36,7 @@ Avoid an unbounded event log: keep latest per-source facts and consumed fingerpr
 - PR moves during observation: revalidate exact head, never claim stale approval or CI readiness.
 - Lost launch acknowledgment: existing persisted preparation/launch authority prevents a second reviewer; ambiguous work requires ordinary guarded cleanup.
 - Old tests expect author fast-forward or overlapping reviewers: replace those assertions with exact-head isolation and deduplication, preserving relevant label and verdict checks.
-- PR 39 remains open: do not merge it; this part uses short launches. B/C must depend on its safe spooling before long takeover prompts.
+- PR 39 merged on 2026-12-12 while A was implemented: its safe spooling is available on the default branch for B/C. A uses short launches and does not merge or copy that independent repair.
 
 ## Migration Plan
 

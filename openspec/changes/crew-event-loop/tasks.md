@@ -8,6 +8,6 @@
 
 ## 2. Wait wakes on each result while --all preserves the old barrier
 
-- [ ] 2.1 Return first report/failure/person-needed and child review events by ship ID, with non-starving durable owner receipts; focused tests cover two-task wakeup, restart, inspector isolation and unchanged manual reports.
-- [ ] 2.2 Observe exact-head CI result changes for automatic ships without claiming required-check readiness or sending rework; focused fake-GitHub tests cover result changes, unavailable evidence and moving heads.
-- [ ] 2.3 Add --all, actual-timeout/person-needed exit semantics and immediate coordinator re-entry guidance in README/docs/help/generated rules; focused tests cover the old barrier, timeout and template refresh. Land as the second implementation commit.
+- [x] 2.1 Return first report/failure/person-needed and child review events by ship ID, with non-starving durable owner receipts; focused tests cover two-task wakeup, restart, inspector isolation and unchanged manual reports.
+- [x] 2.2 Observe exact-head CI result changes for automatic ships without claiming required-check readiness or sending rework; focused fake-GitHub tests cover result changes, unavailable evidence and moving heads.
+- [x] 2.3 Add --all, actual-timeout/person-needed exit semantics and immediate coordinator re-entry guidance in README/docs/help/generated rules; focused tests cover the old barrier, timeout and template refresh. Land as the second implementation commit.
