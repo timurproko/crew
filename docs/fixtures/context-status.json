@@ -1,0 +1,20 @@
+{
+  "source": "Synthetic current Core status.msg wire fixtures, not terminal transcripts",
+  "supported": [
+    { "agent": "a1", "app": "a1", "msg": "Context: 100.01% used", "usage": 100.01 },
+    { "agent": "pi", "app": "pi", "msg": "Context: 81% used", "usage": 81 },
+    { "agent": "claude", "app": "claude-code", "msg": "Context window: 105% used", "usage": 105 }
+  ],
+  "unsupported": [
+    "Quota: 180% used",
+    "We discussed Context: 180% used",
+    "> Context: 180% used",
+    "Context: 180% used\nold example",
+    "Context: 180% used\n",
+    "Context: 180% used\u001b[2J",
+    "Context: NaN% used",
+    "Context: -1% used",
+    "12% of context remaining",
+    "Context: 180% used (quoted)"
+  ]
+}

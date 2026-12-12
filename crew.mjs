@@ -262,11 +262,27 @@ function validateRegistry(dir, config) {
   if (Object.hasOwn(config, 'workerSpaceMode') && !WORKER_SPACE_MODES.includes(config.workerSpaceMode)) {
     refuse(`Crew home ${slash(dir)}: workerSpaceMode must be combined or per-project; nothing was changed.`);
   }
+  if (Object.hasOwn(config, 'contextLimit') && (typeof config.contextLimit !== 'number' || !Number.isFinite(config.contextLimit) || config.contextLimit <= 0)) {
+    refuse(`Crew home ${slash(dir)}: contextLimit must be a finite positive percentage; nothing was changed.`);
+  }
   return config;
 }
 
 const WORKER_SPACE_MODES = ['combined', 'per-project'];
 function cmdConfig(args) {
+  if (args[0] === 'context-limit') {
+    const value = args[1];
+    if (args.length > 2 || value !== undefined && (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) || !Number.isFinite(Number(value)) || Number(value) <= 0)) {
+      refuse('Usage: crew config context-limit [positive-percent]; use a finite positive decimal percentage.');
+    }
+    const h = home();
+    if (value !== undefined) {
+      requireOwner(h, 'change context limit');
+      withRegistry(h, () => { h.config.contextLimit = Number(value); writeJson(path.join(h.dir, 'crew.json'), h.config); });
+    }
+    console.log(`context-limit: ${h.config.contextLimit ?? 100}%`);
+    return;
+  }
   // Local authority is deliberately confined to this key and these opt-in forms.
   if (args[0] === 'worker-space' && args.some(a => ['--set-local', '--capabilities', '--home', '--json'].includes(a))) {
     cmdLocalWorkerSpace(args.slice(1)); return;
@@ -1016,6 +1032,18 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   line; pass that on to the person. \`crew relaunch <id> [--agent ...]\` does the same by hand.
 - \`crew wait\` tells a worker stopped on a provider or network error to continue, then hands the task over if that does not help.
   It reports each action in a line; pass it on to the person afterwards rather than asking them to resume the worker.
+- A policy/content refusal is not a transient network error. Crew may send at most one notice
+  to preserve/report work, then marks continued refusal as needing a person. Pass the task,
+  provider and verbatim refusal to the person; never relaunch on another provider on your own.
+  The person decides whether to use \`crew relaunch <id> --agent ...\`. Do not rephrase a refused
+  request to evade policy, and do not answer genuine permission/trust questions automatically.
+- The owner can set \`crew config context-limit <positive-percent>\` (default 100). Recovery-enabled
+  wait renews strictly over-limit sessions of the same saved profile in the same copy, without
+  consuming quota fallback. Only recognized current harness status lines count; unknown is not full.
+  Busy dirty source defers; idle dirty files and unpublished commits are retained in a durable
+  takeover brief. Pass the single pending/completed/blocked event to the person. Repeated immediate
+  overflow, uncertain stop or new dirty work while stopping needs a person, not a retry loop.
+  Status only inspects; fleet stays minimal. No-fallback and non-owner waits never renew workers.
 - "Nobody can take this work now" lists why for each candidate. Tell the person exactly that;
   do not retry in a loop.
 - Claude workers run in Claude Code's auto permission mode, so they do not stop for a person at
@@ -2488,7 +2516,13 @@ function relaunch(h, task, reason, flags = null) {
   try {
     moved = taskTransaction(h, task.id, current => {
       current = reviveRelaunchedTask(h, current);
-      if (!sameWorker(current, task)) return;
+      if (!sameWorker(current, task) || flags === null && current.told !== task.told) return;
+      // A stale wait may have read quota/network evidence before another wait
+      // durably escalated a refusal. Worker identity alone does not detect it.
+      // Revalidate under the replacement writer lock; explicit manual relaunch
+      // still represents the person's decision and keeps its existing semantics.
+      const refusal = flags === null ? activePolicyRefusal(current) : null;
+      if (refusal) return { pick: null, blockedByRefusal: true, why: refusalLine(refusal) };
       return replaceWorker(h, current, reason, flags);
     }, { observation: flags === null }) ?? { superseded: true };
   } catch (error) {
@@ -2496,7 +2530,7 @@ function relaunch(h, task, reason, flags = null) {
     throw error;
   }
   if (moved.pick) publishTaskTerminal(loadTask(h, task.id), reviewPrUrl(task));
-  if (!moved.pick && !moved.superseded) reviewLabels(h, task.id, 'abandon');
+  if (!moved.pick && !moved.superseded && !moved.blockedByRefusal) reviewLabels(h, task.id, 'abandon');
   if (moved.pick && task.reviews && task.reviewLabelEnded) {
     taskTransaction(h, task.id, latest => {
       const { reviewLabelEnded, ...kept } = latest;
@@ -2591,6 +2625,222 @@ function recoveryTimings() {
   if (!Number.isFinite(seconds) || seconds < 0) refuse('CREW_RECOVERY_SECONDS must be a non-negative number of seconds.');
   const unit = seconds * 1000;
   return { error: [unit, 4 * unit, 10 * unit], idle: 4 * unit, working: unit, check: Math.max(10, Math.min(5000, unit)) };
+}
+
+// Only Core's current, harness-owned status message is evidence, never transcript
+// text from `hc read`. Unsupported renderers remain unknown (synthetic wire fixtures
+// document the deliberately narrow formats). ANSI SGR is harmless; other controls,
+// quoted/multiline messages, mismatched apps and stale timestamps are not evidence.
+export function contextUsage(task, core, time = Date.now()) {
+  const status = core?.status;
+  if (core?.state !== 'live' || !['working', 'idle', 'done'].includes(status?.state)) return null;
+  const apps = { a1: ['a1'], pi: ['pi'], claude: ['claude', 'claude-code'] };
+  if (!apps[task.agent]?.includes(status.app) || typeof status.msg !== 'string') return null;
+  if (status.at !== undefined) {
+    const at = typeof status.at === 'number' ? status.at : Date.parse(status.at);
+    if (!Number.isFinite(at) || time - at > 60000 || at > time + 5000 || at < Date.parse(task.relaunched ?? task.spawned ?? task.created)) return null;
+  }
+  const text = status.msg.replace(/\x1b\[[0-9;]*m/g, '');
+  if (/[\p{Cc}\p{Cf}]/u.test(text)) return null;
+  const pattern = task.agent === 'claude' ? /^Context window: (\d+(?:\.\d+)?)% used$/i : /^Context: (\d+(?:\.\d+)?)% used$/i;
+  const match = pattern.exec(text);
+  return match && Number.isFinite(Number(match[1])) ? Number(match[1]) : null;
+}
+
+// Source-only inspection: no ignored inventory, checkout mutation or publication
+// requirement. Unpublished commits are valid continuity, not discarded work.
+function takeoverGit(folder) {
+  const lock = indexLockReason(folder);
+  if (lock) return { error: lock };
+  const history = historyOf(folder), files = gitStatus(folder, '--untracked-files=all');
+  if (!history.head || history.incomplete || files === null) return { error: 'Git source/history inspection is unavailable' };
+  if (history.operations.length) return { error: `protected Git operation: ${history.operations.join(', ')}` };
+  const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 10000 });
+  // Git common-dir locks protect shared metadata as well as this linked index.
+  for (const name of ['index.lock', 'HEAD.lock', 'config.lock', 'packed-refs.lock', 'shallow.lock']) {
+    const result = git('rev-parse', '--git-path', name);
+    if (result.code !== 0) return { error: 'Git lock inspection is unavailable' };
+    if (fs.existsSync(path.resolve(folder, result.stdout.trim()))) return { error: `protected Git lock: ${name}` };
+  }
+  const commits = git('log', '-8', '--format=%H %s');
+  if (commits.code !== 0) return { error: 'recent Git commits are unavailable' };
+  return { ...history, files, commits: commits.stdout };
+}
+
+function takeoverBrief(h, task, facts, brief) {
+  const available = file => typeof file === 'string' && fs.existsSync(file) ? `${file} (available; read the canonical file)` : `${file ?? 'not recorded'} (missing)`;
+  fs.writeFileSync(brief, `# Context takeover: ${task.id}\n\nContinue the unchanged assignment in the same working copy; do not start over.\nRead the original brief and latest report first. Keep all safety, tool and permission settings.\n\nOriginal brief: ${available(task.brief)}\nLatest report: ${available(task.report)}\nCanonical task record (all review/rework packet references and optional obligations): ${slash(taskFile(h, task.id))}\n\n## Coordinator follow-ups (canonical, chronological)\n\nApply these instructions in order; later approvals, requirements and rework can supersede the original task. Delivery receipts distinguish sent from pending/unconfirmed messages; ask a person if an unconfirmed instruction is ambiguous.\n\n${(task.coordinatorMessages ?? []).map(item => `### ${item.at} — ${item.delivery}\n${item.text}`).join('\n\n') || 'No coordinator follow-ups recorded.'}\n\n## Original task\n\n${task.task}\n\n## Continuity\n\nRecorded PR: ${task.pr ?? 'missing'} (recorded only; not freshly verified)\nSaved PR facts: ${JSON.stringify(task.prFacts ?? null)} (may be stale)\nFixed review head: ${task.reviewHead ?? 'not a reviewer / not recorded'}\nReview target: ${task.reviews ?? 'not recorded'}\nLocal branch: ${facts.branch ?? 'detached'}\nLocal HEAD: ${facts.head}\n\n## Recent commits (includes unpublished work)\n\n${facts.commits}\n## Git status and dirty-file inventory\n\n${JSON.stringify(facts.files, null, 2)}\n\nIgnored output is retained, not inventoried or removed. Missing evidence is unknown, not permission to change scope.\n\n## Saved assignment and obligations at takeover\n\nThe full record below preserves canonical references, approval and optional future metadata without truncation.\n\n${JSON.stringify(task, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+}
+
+// Context renewal is intentionally independent of quota fallback/manual relaunch.
+// All stop/start decisions are serialized with launch publication and task writes.
+function renewContext(h, observedTask, limit) {
+  return taskTransaction(h, observedTask.id, current => {
+    if (!sameWorker(current, observedTask) || current.state !== 'working' || !ownerState(h).mine || activePolicyRefusal(current)) return null;
+    let task = current;
+    const store = value => { task = value; writeJson(taskFile(h, task.id), { ...task, updated: now() }); };
+    const previous = task.handover;
+    const record = (state, reason, extra = {}) => {
+      const fact = { cause: 'context', state, reason, usage, limit, generation: task.terminal, ...extra };
+      if (eventFingerprint(fact) !== eventFingerprint(previous ? (({ at, ...rest }) => rest)(previous) : null)) store({ ...task, handover: { ...fact, at: now() } });
+      return task.handover;
+    };
+    const live = probe(task.terminal);
+    let usage = contextUsage(task, live.t);
+    if (live.state !== 'live' || usage === null || usage <= limit) return null;
+    if (previous?.state === 'blocked' && previous.generation === task.terminal) return previous;
+    const intent = task.terminalLaunches?.find(item => item.address === task.terminal && !item.cancelled);
+    const labels = live.t.labels ?? {};
+    if (!intent || intent.nonce !== labels['crew.launch'] || intent.home !== h.config.tag || intent.task !== task.id
+        || labels['crew.home'] !== h.config.tag || labels['crew.task'] !== task.id || !sameLaunchDirectory(live.t.cwd, task.worktree)
+        || task.terminalLaunches.some(item => !item.address && !item.cancelled)) return record('pending', 'current launch authority is unavailable or ambiguous');
+    const holders = otherTerminalsIn(task.worktree, task.terminal);
+    if (holders === null || holders.length) return record('pending', 'another terminal holds the copy or Core inventory is unavailable');
+    if ((task.tells ?? 0) > (task.coordinatorMessages?.length ?? 0)) return record('blocked', 'legacy coordinator follow-up text is unavailable; a person must supply canonical instructions');
+    const before = takeoverGit(task.worktree);
+    if (before.error) return record('pending', before.error);
+    const idle = ['idle', 'done'].includes(live.t.status.state);
+    if (before.files.length && !idle) return record('pending', 'busy worker has uncommitted source; waiting for positive idle/done evidence');
+    const renewal = task.contextRenewal;
+    if (renewal?.terminal === task.terminal && !renewal.healthy && renewal.head === before.head && renewal.told === task.told) {
+      return record('blocked', 'fresh session exceeded the limit again without healthy context or committed task progress');
+    }
+    const saved = task.candidates?.find(candidate => pickKey(candidate) === pickKey(task.launch ?? { harness: task.agent }));
+    if (!saved) return record('blocked', 'current profile is not present in the saved authorized task policy');
+    const { rows, usable } = usableCandidates([saved], { shared: task.dispatch?.sharedQuota ?? false, always: true });
+    if (!usable.length) return record('blocked', `saved profile cannot renew: ${candidateLines(rows)}`);
+    // Quota/installation probes can be slow. Refresh state, identity and source
+    // immediately before cancellation; never apply an earlier idle exception.
+    const confirmed = probe(task.terminal);
+    const confirmedUsage = contextUsage(task, confirmed.t);
+    if (confirmed.state !== 'live' || confirmedUsage === null || confirmedUsage <= limit) return record('pending', 'current Core context evidence changed before stop');
+    usage = confirmedUsage;
+    if (confirmed.t.labels?.['crew.launch'] !== intent.nonce || !sameLaunchDirectory(confirmed.t.cwd, task.worktree)) return record('pending', 'current launch identity changed before stop');
+    const preStop = takeoverGit(task.worktree);
+    if (preStop.error) return record('pending', preStop.error);
+    // Git inspection can take tens of seconds. The dirty-work exception must
+    // use a fresh Core observation AFTER it, not the idle state from before it.
+    const atStop = probe(task.terminal);
+    const atStopUsage = contextUsage(task, atStop.t);
+    if (atStop.state !== 'live' || atStopUsage === null || atStopUsage <= limit) return record('pending', 'current Core state/context changed during Git inspection; nothing was stopped');
+    if (atStop.t.labels?.['crew.launch'] !== intent.nonce || atStop.t.labels?.['crew.task'] !== task.id
+        || atStop.t.labels?.['crew.home'] !== h.config.tag || !sameLaunchDirectory(atStop.t.cwd, task.worktree)) return record('pending', 'current launch identity changed during Git inspection');
+    usage = atStopUsage;
+    const idleAtStop = ['idle', 'done'].includes(atStop.t.status.state);
+    if (preStop.files.length && !idleAtStop) return record('pending', 'busy worker has uncommitted source; waiting for positive idle/done evidence');
+    if (!ownerState(h).mine) return null;
+    const brief = slash(path.join(taskDir(h, task.id), `takeover-${randomUUID()}.md`));
+    // Publish the stopped generation's intent before touching Core. If interrupted,
+    // a later wait requires a person rather than retrying an ambiguous transition.
+    record('blocked', 'context stop/start interrupted or unconfirmed; inspect retained copy before recovery', { brief });
+    store({ ...task, terminalLaunches: task.terminalLaunches.map(item => ({ ...item, cancelled: item.cancelled ?? now() })) });
+    hc(['kill', task.terminal]);
+    const stopped = probe(task.terminal).state;
+    if (!['finished', 'absent'].includes(stopped)) return record('blocked', 'Core did not confirm the prior worker stopped', { brief });
+    if (stopped !== 'absent') hc(['rm', task.terminal]);
+    if (probe(task.terminal).state !== 'absent') return record('blocked', 'Core did not confirm the prior terminal was removed', { brief });
+    const after = takeoverGit(task.worktree);
+    if (after.error || !idleAtStop && after.files.length) return record('blocked', after.error ?? 'source became dirty while a busy worker stopped; a person must inspect it', { brief });
+    const remaining = otherTerminalsIn(task.worktree, task.terminal);
+    if (remaining === null || remaining.length) return record('blocked', 'Core cannot prove exclusive copy ownership after stopping', { brief });
+    takeoverBrief(h, task, after, brief);
+    const launch = launchTaskTerminal(h, task, saved, `Read the takeover brief at ${brief} and carry it out exactly.`, store);
+    task = launch.task;
+    if (launch.started.code !== 0 || !launch.address) {
+      store({ ...task, state: 'failed', error: 'Core did not acknowledge the context replacement; copy and launch ledger retained' });
+      return record('blocked', task.error, { brief });
+    }
+    const at = now();
+    const fact = { cause: 'context', state: 'completed', reason: 'fresh session continues in the same copy', usage, limit,
+      generation: launch.address, from: observedTask.terminal, to: launch.address, brief, at };
+    store({ ...task, launch: { ...saved, source: 'context-renewal' }, relaunched: at, handover: fact,
+      contextRenewal: { terminal: launch.address, head: after.head, told: task.told, healthy: false },
+      contextRenewals: [...(task.contextRenewals ?? []), fact] });
+    publishTaskTerminal(task, reviewPrUrl(task));
+    return fact;
+  }, { observation: true });
+}
+
+function rememberHealthyContext(h, task, usage, limit) {
+  if (usage === null || usage > limit || task.contextRenewal?.terminal !== task.terminal || task.contextRenewal.healthy || !ownerState(h).mine) return;
+  lockedTaskTransaction(h, task.id, latest => {
+    if (sameWorker(latest, task)) writeJson(taskFile(h, task.id), { ...latest, contextRenewal: { ...latest.contextRenewal, healthy: true }, updated: now() });
+  }, { observation: true });
+}
+
+// A refusal is a human decision, never a fallback-selection signal. Keep the
+// exact terminal diagnostic as evidence; strip SGR only for classification.
+const POLICY_REFUSAL = /this content was flagged for possible cybersecurity risk|\b(?:content_policy_violation|content_filter|policy_violation)\b|\b(?:safety|content) policy (?:refusal|violation)\b|\brequest (?:was |is )?(?:blocked|rejected) (?:by|due to) (?:the )?(?:safety|content) (?:policy|filter)\b|\b(?:cannot|can['’]t|will not|won['’]t) (?:assist|help|comply)\b.{0,200}\b(?:policy|safety)\b/i;
+const PERSON_PROMPT = /^(?:allow (?:this|the)\b.*\?|(?:do you |would you like to )?trust (?:this|the|these)\b.*\?|permission (?:required|requested)\b)/i;
+const DIAGNOSTIC = /^(?:codex error:|api error:|(?:(?:provider|anthropic|openai|claude) )?error:|this content was flagged for possible cybersecurity risk|i (?:cannot|can['’]t|will not|won['’]t) (?:assist|help|comply)\b)/i;
+export function policyDiagnostic(task, screen) {
+  let fenced = false;
+  const lines = String(screen).split(/\r?\n/).map(text => {
+    const plain = text.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (/^(?:```|~~~)/.test(plain)) { fenced = !fenced; return null; }
+    return fenced ? null : { text, plain };
+  });
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i]) continue;
+    const { text, plain } = lines[i];
+    if (PERSON_PROMPT.test(plain)) return { kind: 'person', text };
+    if (!DIAGNOSTIC.test(plain)) continue;
+    if (!POLICY_REFUSAL.test(plain)) return null; // newer network error beats old refusal
+    const prefix = task.launch?.model?.includes('/') ? task.launch.model.split('/')[0] : null;
+    const providers = { 'openai-codex': 'openai', openai: 'openai', anthropic: 'anthropic', 'github-copilot': 'github-copilot', xai: 'xai', zai: 'zai' };
+    const provider = /^codex error:/i.test(plain) ? 'openai' : providers[prefix] ?? (!prefix && task.agent === 'claude' ? 'anthropic' : 'unknown');
+    return { kind: 'refusal', provider, text };
+  }
+  return null;
+}
+function stoppedPolicyDiagnostic(task, core) {
+  if (core?.state !== 'live' || !['idle', 'done', 'error', 'blocked'].includes(core.status?.state)) return null;
+  if (/permission|question|trust/i.test(core.status.kind ?? '') || PERSON_PROMPT.test(core.status.msg ?? '')) {
+    return { kind: 'person', text: core.status.msg ?? core.status.kind };
+  }
+  const read = hc(['read', task.terminal, '--lines', '40']);
+  const diagnostic = read.code === 0 ? policyDiagnostic(task, read.stdout) : null;
+  return diagnostic && core.status.state === 'blocked' ? { ...diagnostic, noNotice: true } : diagnostic;
+}
+const activePolicyRefusal = task => task.state === 'working' && task.policyRefusal?.terminal === task.terminal
+  && task.policyRefusal.relaunched === task.relaunched && task.policyRefusal.told === task.told ? task.policyRefusal : null;
+// One console line without truncating/rewriting printable refusal prose. Raw JSON
+// retains controls verbatim; console rendering must not execute terminal escapes.
+const literalLine = text => String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+  character => `\\u${character.codePointAt(0).toString(16).padStart(4, '0')}`);
+const refusalLine = fact => `policy/content refusal [provider ${literalLine(fact.provider)}]: ${literalLine(fact.text)}`;
+
+function observePolicyRefusal(h, task, diagnostic, observed, enabled) {
+  if (!enabled) return { blocked: refusalLine(diagnostic) };
+  // Hold this task's writer through the one send, excluding manual replacement
+  // and concurrent waits. Reserve the allowance BEFORE Core: lost acknowledgements
+  // and interrupted writers cannot grant a second notice.
+  return lockedTaskTransaction(h, task.id, current => {
+    if (!sameWorker(current, task) || current.told !== task.told || !ownerState(h).mine) return { superseded: true };
+    const previous = activePolicyRefusal(current);
+    if (previous?.state === 'needs-person') return { blocked: refusalLine(previous) };
+    if (previous && observed.checks < 2) return {};
+    const recovery = current.recovery?.terminal === task.terminal ? current.recovery : null;
+    const used = previous || recovery?.errors > 0 || recovery?.idleNudged || diagnostic.noNotice;
+    const at = now();
+    const fact = { cause: 'policy-refusal', terminal: task.terminal, relaunched: task.relaunched, told: task.told,
+      provider: diagnostic.provider, text: diagnostic.text, firstText: previous?.firstText ?? diagnostic.text, firstAt: previous?.firstAt ?? at,
+      at, state: used ? 'needs-person' : 'notified',
+      noticeAttempted: Boolean(previous?.noticeAttempted || !used), priorContinuation: Boolean(recovery?.errors > 0 || recovery?.idleNudged) };
+    const history = !previous && current.policyRefusal ? [...(current.policyRefusals ?? []), current.policyRefusal] : current.policyRefusals;
+    const persist = latest => writeJson(taskFile(h, task.id), { ...latest, ...(history ? { policyRefusals: history } : {}), policyRefusal: fact, updated: now() });
+    if (used) { persist(current); return { blocked: refusalLine(fact) }; }
+    persist({ ...current, nudges: [...(current.nudges ?? []), { at, kind: 'policy', why: diagnostic.text, terminal: task.terminal, attempt: 1 }] });
+    const sent = hc(['send', task.terminal, `A policy/content refusal was observed. Do not retry or reformulate the request to bypass it, or switch providers. Preserve your work and report the refusal for the person in ${task.report}; run crew done ${task.id} if your report is complete.`]);
+    observed.checks = 0;
+    const latest = loadTask(h, task.id);
+    if (!sameWorker(latest, task) || latest.told !== task.told) return { superseded: true };
+    if (sent.code !== 0) {
+      fact.state = 'needs-person'; fact.delivery = 'unconfirmed'; persist(latest);
+      return { blocked: refusalLine(fact) };
+    }
+    return {};
+  }, { observation: true }) ?? { superseded: true };
 }
 
 // Recovery is separate from a coordinator follow-up: no task state, report stage or tells
@@ -2769,7 +3019,7 @@ function automaticReviewFact(h, task, snapshot) {
     fingerprint: eventFingerprint([reviewer.id, reviewer.reviewHead, report]) };
 }
 const ciFactKey = snapshot => eventFingerprint(snapshot ? [snapshot.pr, snapshot.head, snapshot.state, snapshot.rows] : null);
-function automaticFixRound(h, id, snapshot) {
+function automaticFixRound(h, id, snapshot, recoveryEnabled) {
   if (!ownerState(h).mine) return null;
   return withOwnedProcessLock(path.join(taskDir(h, id), 'auto-fix.lock'), () => {
     let task = loadTask(h, id);
@@ -2777,6 +3027,7 @@ function automaticFixRound(h, id, snapshot) {
         || !['working', 'reported'].includes(task.state) || task.stage === 'plan' && (!task.reportedHead || task.reportedHead === snapshot.head)
         || /^Plan:/i.test(firstReportLine(task)) && task.state === 'reported') return null;
     const attention = text => ({ text: `needs a person - ${text}`, attention: true });
+    if (activePolicyRefusal(task)) return null; // refusal escalation owns this obligation; do not spend a fix round
     const action = task.autoFix.action;
     if (action && action.pr !== snapshot.pr && snapshot.pr) return attention('automatic fix PR identity changed; retained packet requires manual reconciliation');
     if (action && ['sending', 'uncertain'].includes(action.status)) return attention(`automatic fix delivery uncertain; do not resend blindly; packet ${action.packet}`);
@@ -2834,7 +3085,7 @@ function automaticFixRound(h, id, snapshot) {
         if (!sameWorker(current, task) || current.told !== task.told || current.reported !== task.reported
             || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) throw Error('author generation/report or CI evidence changed; nothing was sent');
         sendTaskTell(h, current, `Read the combined fix packet at \`${packet}\`. Address only its BLOCKING findings and failed required CI in one fix push; FOLLOW-UP items are separate backlog work.`, true, {
-          id: prepared.id, validate: () => {
+          id: prepared.id, recoveryEnabled, validate: () => {
             const fresh = taskPullRequest({ ...current, pr: snapshot.pr, report: '' });
             if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
                 || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base || automaticReviewFact(h, current, snapshot).fingerprint !== review.fingerprint) throw Error('PR head, identity or review changed; nothing was sent');
@@ -2844,6 +3095,7 @@ function automaticFixRound(h, id, snapshot) {
       });
     } catch (error) {
       task = loadTask(h, id);
+      if (error.policyRefusal) return attention(refusalLine(error.policyRefusal));
       if (['sending', 'uncertain'].includes(task.autoFix?.action?.status)) return attention(`automatic fix delivery uncertain; do not resend blindly; packet ${packet}`);
       return attention(`${eventLine(redactGithub(error.message))}; prepared packet ${packet} retained; no send attempted`);
     }
@@ -2860,7 +3112,7 @@ function automaticReadiness(h, id, snapshot) {
     const previous = state.lastReadiness;
     const review = automaticReviewFact(h, task, snapshot);
     let eligible = ['green', 'none'].includes(snapshot.state) && review.state === 'settled' && review.verdict === 'APPROVE'
-      && !state.escalated && (!state.action || state.action.status === 'delivered' && state.action.head !== snapshot.head)
+      && !activePolicyRefusal(task) && !state.escalated && (!state.action || state.action.status === 'delivered' && state.action.head !== snapshot.head)
       && (!state.fixHead || state.fixHead === snapshot.head)
       && !(task.stage === 'plan' && (!task.reportedHead || task.reportedHead === snapshot.head))
       && !(task.state === 'reported' && /^Plan:/i.test(firstReportLine(task)));
@@ -2932,6 +3184,24 @@ function cmdWait(args) {
       writeJson(taskFile(h, receipt.id), { ...current, waitSeen: { ...current.waitSeen, [receipt.key]: receipt.value }, updated: now() });
     }, { observation: true });
   };
+  const contextLimit = h.config.contextLimit ?? 100;
+  const handoverEvent = task => {
+    // A concurrent wait must not publish the crash-safe intermediate blocked
+    // marker while its owning transition is still completing successfully.
+    if (fs.existsSync(`${taskFile(h, task.id)}.lock`) || fs.existsSync(`${taskFile(h, task.id)}.lifecycle.lock`)) return;
+    const fact = task.handover;
+    if (!fact || fact.generation !== task.terminal || task.state !== 'working') return;
+    const name = task.reviews ? `review ${task.id}${task.reviewHead ? ` at ${task.reviewHead}` : ''}: ` : '';
+    if (fact.state === 'blocked') {
+      blocked.set(task.id, `context handover blocked: ${eventLine(fact.reason)}`); settled.set(task.id, 'needs a person');
+      return;
+    }
+    const receipt = { id: task.reviews && ids.includes(task.reviews) ? task.reviews : task.id, key: `handover:${task.id}`, value: eventFingerprint(fact) };
+    if (delivered(receipt)) return;
+    const text = `${name}context handover ${fact.state} (${fact.usage}% > ${fact.limit}%): ${eventLine(fact.reason)}${fact.to ? `; terminal ${fact.to}` : ''}`;
+    if (flags.all) { console.log(`== ${receipt.id}: ${text}`); consume(receipt); }
+    else addEvent({ id: receipt.id, text, receipt });
+  };
   const cleanup = () => {
     // Delivery receipts suppress output, not lifecycle maintenance. A verdict can
     // be delivered in the reviewer's final busy turn and need a later safe stop.
@@ -2963,6 +3233,12 @@ function cmdWait(args) {
         }
         continue;
       }
+      const refusal = activePolicyRefusal(task);
+      if (refusal?.state === 'needs-person' && !fs.existsSync(`${taskFile(h, id)}.lock`) && !fs.existsSync(`${taskFile(h, id)}.lifecycle.lock`)) {
+        blocked.set(id, refusalLine(refusal)); settled.set(id, 'needs a person'); continue;
+      }
+      handoverEvent(task);
+      if (settled.has(id) || !flags.all && events.length) continue;
       // Every few seconds ask Core whether the terminal still exists; a worker that is gone
       // without a report has failed, whatever the reason.
       if (!check || !task.terminal) continue;
@@ -2976,6 +3252,23 @@ function cmdWait(args) {
       const observed = previous?.terminal === task.terminal && previous.state === state
         ? { ...previous, checks: previous.checks + 1 } : { terminal: task.terminal, state, since: Date.now(), checks: 1 };
       observations.set(id, observed);
+      const diagnostic = stoppedPolicyDiagnostic(task, t);
+      // A slow screen read can span done/tell/relaunch just like a Core probe.
+      const latest = loadTask(h, id);
+      if (!sameWorker(latest, task) || latest.told !== task.told || fs.existsSync(`${taskFile(h, id)}.lock`)) continue;
+      if (diagnostic?.kind === 'person') {
+        blocked.set(id, literalLine(diagnostic.text)); settled.set(id, 'needs a person'); continue;
+      }
+      if (diagnostic?.kind === 'refusal' || refusal) {
+        // Unresolved refusal cannot fall into quota, context, crash or network
+        // handover merely because its screen/state later changes.
+        if (refusal && (seen === 'unknown' || state === 'working')) continue;
+        const result = observePolicyRefusal(h, task, diagnostic?.kind === 'refusal' ? diagnostic : refusal, observed, handover);
+        if (result.blocked) { blocked.set(id, result.blocked); settled.set(id, 'needs a person'); }
+        continue;
+      }
+      const usage = contextUsage(task, t);
+      if (handover) rememberHealthyContext(h, task, usage, contextLimit);
       if (seen === 'unknown') {
         quiet.delete(id);
         if (handover) recoverWorker(h, task, 'unknown', observed, timing);
@@ -3005,6 +3298,9 @@ function cmdWait(args) {
         if (moved.superseded) continue;
         if (moved.pick) console.log(`== ${id}: ${from} stopped (${reason}); ${pickLabel(moved.pick)} continues it in terminal ${moved.address}${moved.note ?? ''}`);
         else { blocked.set(id, `${from} stopped (${reason}) and ${moved.why}`); settled.set(id, 'needs a person'); }
+      } else if (handover && usage !== null && usage > contextLimit) {
+        renewContext(h, task, contextLimit);
+        handoverEvent(loadTask(h, id));
       } else if (t.status?.state === 'blocked') {
         // The agent itself says it is waiting for a person (a permission or a question).
         // Waiting longer cannot help; hand that back so somebody looks at the terminal.
@@ -3049,7 +3345,7 @@ function cmdWait(args) {
         if (required) snapshot.text = requiredCiText(snapshot);
         if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
         if (required && mine) {
-          const result = automaticFixRound(h, id, snapshot);
+          const result = automaticFixRound(h, id, snapshot, handover);
           if (result) {
             const fixReceipt = { id, key: 'auto-fix', value: eventFingerprint(result) };
             if (!delivered(fixReceipt)) addEvent({ id, ...result, receipt: fixReceipt });
@@ -3968,7 +4264,8 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
 }
 
 // --- follow-ups, review and delivery ------------------------------------------------
-// tell: one more round with the same worker, which still has everything in its head.
+// tell: persist canonical follow-ups before delivery; a later fresh session must
+// not rely on messages that existed only in the previous worker's context.
 function cmdTell(args) {
   const h = home();
   requireOwner(h);
@@ -3992,26 +4289,36 @@ function sendTaskTell(h, task, message, rework = false, automatic = null) {
   if (seen === 'unknown') no(`${CORE_SILENT} terminal ${task.terminal}; nothing was sent. Try again.`, 4);
   if (seen !== 'live') no(`The worker terminal of ${id} is gone; spawn a new task instead.`, 6);
   if (t.status?.state === 'blocked') no(`The worker of ${id} is waiting for a person (terminal ${task.terminal}); nothing was sent.`, 7);
+  if (automatic) {
+    const currentRefusal = activePolicyRefusal(task), diagnostic = currentRefusal ?? stoppedPolicyDiagnostic(task, t);
+    if (currentRefusal || diagnostic?.kind === 'refusal') {
+      // A prepared combined fix is not permission to retry a refused request.
+      // Recheck at delivery as well as controller admission to cover screen races.
+      if (!currentRefusal && task.state === 'working') observePolicyRefusal(h, task, { ...diagnostic, noNotice: true }, { checks: 2 }, automatic.recoveryEnabled);
+      throw Object.assign(Error(refusalLine(diagnostic)), { code: 7, policyRefusal: diagnostic });
+    }
+  }
   const text = `Message from the coordinator about task ${id}: ${message}\nWhen you have dealt with it, rewrite ${task.report} so it holds the complete, current result, then run \`crew done ${id}\` again and stop.`;
   // The task is open again BEFORE the message goes out, so a fast worker's new report is
   // never overwritten by this command.
   automatic?.validate(); // final exact PR/head read after the live/permission probe
-  const told = now();
+  const told = now(), entry = { id: randomUUID(), at: now(), terminal: task.terminal, message, text, rework: Boolean(rework), delivery: 'pending',
+    ...(automatic ? { automaticAction: automatic.id } : {}) };
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker(current, task) || current.state !== task.state || current.reported !== task.reported || current.told !== task.told) no('worker or report changed; nothing was sent');
     if (automatic && (current.autoFix?.action?.id !== automatic.id || current.autoFix.action.status !== 'prepared')) no('automatic action changed; nothing was sent');
-    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1, updated: now(),
+    writeJson(taskFile(h, id), { ...current, state: 'working', told, tells: (current.tells ?? 0) + 1,
+      coordinatorMessages: [...(current.coordinatorMessages ?? []), entry], updated: now(),
       ...(automatic ? { autoFix: { ...current.autoFix, action: { ...current.autoFix.action, status: 'sending', terminal: task.terminal, attempted: told } } } : {}) });
   }, { waitMs: 10000 });
   const sent = hc(['send', task.terminal, text]);
   lockedTaskTransaction(h, id, current => {
     if (!sameWorker({ ...current, state: task.state }, task) || current.told !== told) return;
-    if (automatic) writeJson(taskFile(h, id), { ...current, updated: now(), ...(sent.code === 0 && rework ? { reworks: (current.reworks ?? 0) + 1 } : {}),
-      autoFix: { ...current.autoFix, action: { ...current.autoFix.action, status: sent.code === 0 ? 'delivered' : 'uncertain', acknowledged: sent.code === 0 ? now() : null } } });
-    else {
-      if (sent.code !== 0 && current.state === 'working') writeJson(taskFile(h, id), { ...current, state: task.state, updated: now() });
-      if (sent.code === 0 && rework) writeJson(taskFile(h, id), { ...current, reworks: (current.reworks ?? 0) + 1, updated: now() });
-    }
+    writeJson(taskFile(h, id), { ...current,
+      ...(!automatic && sent.code !== 0 && current.state === 'working' ? { state: task.state } : {}),
+      ...(sent.code === 0 && rework ? { reworks: (current.reworks ?? 0) + 1 } : {}),
+      coordinatorMessages: (current.coordinatorMessages ?? []).map(item => item.id === entry.id ? { ...item, delivery: sent.code === 0 ? 'sent' : 'unconfirmed' } : item), updated: now(),
+      ...(automatic ? { autoFix: { ...current.autoFix, action: { ...current.autoFix.action, status: sent.code === 0 ? 'delivered' : 'uncertain', acknowledged: sent.code === 0 ? now() : null } } } : {}) });
   }, { waitMs: 10000 });
   if (sent.code !== 0) no(`Core did not deliver the message to terminal ${task.terminal}: ${lastLine(sent.stderr || sent.stdout)}`, 4);
 }
@@ -5247,11 +5554,18 @@ function cmdStatus(args) {
   const records = known.filter(t => (all || t.state !== 'closed') && !(t.copyToReturn && slotReuser(known, t)));
   const tasks = records.map(t => {
     const core = ['closed', 'failed'].includes(t.state) ? null : terminal(t.terminal);
+    const active = activePolicyRefusal(t);
+    const diagnostic = !active && t.state === 'working' ? stoppedPolicyDiagnostic(t, core) : null;
+    const refusal = active ?? (diagnostic?.kind === 'refusal' ? { ...diagnostic, terminal: t.terminal, state: 'observed' } : null);
     return { id: t.id, state: t.state, kind: t.kind, agent: t.agent, launch: t.launch ? { ...t.launch, label: pickLabel(t.launch) } : null, standby: (t.chain ?? []).map(pickLabel),
       standbyStatus: (t.chain ?? []).map(c => { const fact = t.candidateChecks?.facts?.[pickKey(c)]; return { ...c, label: pickLabel(c), status: fact?.status ?? 'unknown', note: fact?.note ?? 'no recorded reading', remaining: fact?.remaining ?? null, passedOver: Boolean(fact && !['ok', 'unknown'].includes(fact.status)), checkedAt: t.candidateChecks?.checkedAt ?? null }; }), fallbacks: t.fallbacks ?? [], project: t.project, terminal: t.terminal,
       core: core ? { state: core.state, agent: core.status?.app ?? null, status: core.status?.state ?? null } : null,
       nudges: t.nudges ?? [], continuations: (t.nudges ?? []).filter(n => n.kind === 'error' && n.terminal === t.terminal).length,
       recovery: t.recovery?.terminal === t.terminal ? t.recovery : null,
+      context: { usage: contextUsage(t, core), limit: h.config.contextLimit ?? 100 },
+      handover: t.handover ?? null, contextRenewals: t.contextRenewals ?? [],
+      policyRefusal: refusal ? { ...refusal, active: true } : t.policyRefusal ? { ...t.policyRefusal, active: false } : null, policyRefusals: t.policyRefusals ?? [],
+      needsPerson: Boolean(refusal && refusal.state !== 'notified'),
       report: fs.existsSync(t.report) ? t.report : null, pr: t.pr ?? null, error: t.error ?? null, elapsedSeconds: taskElapsedSeconds(t, currentTime),
       deliveryKind: t.kind === 'ship' ? t.gate ? 'gate' : t.workflow ? 'workflow' : 'plain' : null,
       ...(t.workflow ? { workflow: t.workflow, stage: t.stage ?? null } : {}),
@@ -5274,6 +5588,8 @@ function cmdStatus(args) {
   // A workflow task's stage is what its last report said it is; GitHub is not asked here.
   const stageOf = t => (!t.stage ? '' : t.stage === 'plan' && t.state === 'reported' ? ' (plan awaiting approval)' : ` (${t.stage})`);
   for (const t of tasks) console.log(`${t.id}\t${t.state}${stageOf(t)}\t${t.kind}/${t.launch?.label ?? t.agent}${t.fallbacks.length ? ` (after ${t.fallbacks.map(f => f.from).join(', ')})` : ''}\t${t.project}\t${t.terminal ?? '-'}${t.core ? ` (${t.core.status ?? t.core.state}${t.core.status === 'error' ? `; told to continue ${t.continuations} ${t.continuations === 1 ? 'time' : 'times'}` : ''})` : ''}\t${formatDuration(t.elapsedSeconds)}${t.pr ? `\t${t.pr}` : ''}${t.error ? `\t${t.error}` : ''}${t.reviewVerdict?.needsReview ? '\tneeds another review' : ''}${t.copyToReturn ? `\tworking copy still to be returned, ${t.copyToReturn.pending ? `waits: ${t.copyToReturn.pending}${t.copyToReturn.heldBy ? `; held by ${t.copyToReturn.heldBy}` : ''}` : t.copyToReturn.heldBy ? `held by ${t.copyToReturn.heldBy}` : t.copyToReturn.kept ? `waits: ${t.copyToReturn.kept} (crew finish ${t.id} --force discards it)` : t.copyToReturn.free ? 'free now (returned at the next crew start or finish)' : 'Core did not say who holds it'}` : ''}`);
+  for (const t of tasks) if (t.policyRefusal?.active) console.log(`${t.id}: ${t.needsPerson ? 'needs a person' : 'notice sent; awaiting report'} - ${refusalLine(t.policyRefusal)}`);
+  for (const t of tasks) if (t.context.usage !== null || t.handover) console.log(`${t.id}: context ${t.context.usage === null ? 'unknown' : `${t.context.usage}%`}, limit ${t.context.limit}%${t.handover ? `; handover ${t.handover.state}: ${eventLine(t.handover.reason)}` : ''}`);
   if (waiting) console.log(`${waiting} working ${waiting === 1 ? 'copy' : 'copies'} of finished tasks still to be returned (crew status --all)`);
 }
 // Where a postponed copy stands now, asked of Core: { worktree, since, heldBy, free }.
@@ -5300,6 +5616,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       re-adding replaces the registration: omitted workflow and gate-skip choices are dropped
   crew project remove <name>               forget a project with no unfinished tasks
   crew start | crew end                    take or release the home for this session
+  crew config context-limit [positive-percent]   show/change owner-set context renewal limit (default 100)
   crew config worker-space [combined|per-project]   show/change new-task grouping (default combined)
   crew config worker-space --capabilities --json   discover worker-space-local-set v1 (no home needed)
   crew config worker-space --set-local <mode> --home <absolute-home> --json   local worker-space-only preference; no ownership needed
@@ -5317,11 +5634,16 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
       re-enter wait while work remains; automatic ships observe CI results, not required-check readiness
       CREW_NO_FALLBACK=1 also disables recovery and hand-over; questions/permissions need a person even with candidates left; ended terminals fail without hand-over
+      policy/content refusal: at most one preserve/report notice, then needs a person with task, provider and verbatim diagnostic; never automatic provider switching
+      only the person decides on explicit crew relaunch <id> --agent ...; task/copy/refusal context stay retained
   crew status [--all] [--json]             tasks, terminals, PR links and elapsed time; --all also shows why finished copies wait
   crew status --json --discover-prs       versioned GitHub read-only PR lookup; caches verified lifecycle facts
   crew status --json --view fleet         minimal v1 fleet, PR-lifetime history; optional --discover-prs
       JSON: elapsedSeconds, recorded deliveryKind (gate/workflow/plain, null for non-ships), standby labels and standbyStatus with recorded skip reasons; no quota refresh
       recovery: current Core errors and continuation counts; JSON includes nudges history and the active recovery record; no messages sent
+      context: recognized current status usage/limit and handover facts; fleet stays minimal; status never renews workers
+      policyRefusal/needsPerson: passive exact refusal facts; console escapes controls, JSON retains raw text; status never sends notices
+      owner wait renews strictly above context-limit in the same copy; busy dirty work defers, unknown evidence never launches a writer
   crew stop <id> [--force]                 ask the worker to leave
   crew keep <id>                          opt this task out of automatic finish
   crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later

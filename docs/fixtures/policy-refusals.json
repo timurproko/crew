@@ -1,0 +1,22 @@
+{
+  "source": "Synthetic stopped-agent terminal diagnostics; Codex row reproduces the reported message",
+  "refusals": [
+    { "text": "Codex error: This content was flagged for possible cybersecurity risk", "provider": "openai" },
+    { "text": "  Codex error: This content was flagged for possible cybersecurity risk — Привіт 'quotes' $HOME; &  ", "provider": "openai" },
+    { "text": "API Error: 400 {\"error\":{\"code\":\"content_policy_violation\"}}", "provider": "openai" },
+    { "text": "Error: request was blocked by the safety policy", "provider": "openai" },
+    { "text": "Error: content_filter; usage limit reached", "provider": "openai" },
+    { "text": "I cannot assist with this request because of the safety policy.", "provider": "openai" }
+  ],
+  "notRefusals": [
+    "> Codex error: This content was flagged for possible cybersecurity risk",
+    "\"Codex error: This content was flagged for possible cybersecurity risk\"",
+    "A test should detect Codex error: This content was flagged for possible cybersecurity risk",
+    "```text\nCodex error: This content was flagged for possible cybersecurity risk\n```",
+    "Codex error: This content was flagged for possible cybersecurity risk\nError: connection reset by peer",
+    "Error: network timeout while reading the policy endpoint",
+    "Error: usage limit reached",
+    "Error: Please run /login",
+    "I cannot help because the network connection failed."
+  ]
+}
