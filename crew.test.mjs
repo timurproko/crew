@@ -46,7 +46,7 @@ assert.match(briefText({ id: 't1', kind: 'ship', task: 'x', worktree: 'W', proje
 {
   const ship = { id: 't1', kind: 'ship', task: 'x', worktree: 'W', project: 'p', report: 'R' };
   const ends = '- Run only targeted tests for what you touched, where useful, and list commands/results in your report. Do not run the full local test suite. Push through the project publication path, then report at once; do not wait for CI or the delivery bot. CI and review run in parallel, and the coordinator will combine failures and BLOCKING findings into one fix round.\n- When you are finished, write your result to `R` in Markdown, with the answer in the first lines.\n- Then run `crew done t1` and stop. Do not start any other work.\n- If you cannot finish, write what blocked you to the same file and still run the command.\n';
-  const start = '# Task t1 (ship)\n\nx\n\n## Rules\n- Work only inside `W`. It is your own copy of the project `p`; nobody else uses it.\n- Output exception: keep proof pictures and scratch outside the working copy, in your crew task folder `.`. This folder is allowed for reports and disposable output, not project edits.\n- Stop every disposable app instance or server you started before writing your report and running `crew done`.\n';
+  const start = '# Task t1 (ship)\n\nx\n\n## Rules\n- Work only inside `W`. It is your own copy of the project `p`; nobody else uses it.\n- Your crew task folder `.` holds records only: your report, Crew packets and a few named proof files (pictures, logs, patches). Temporary files, comparison clones, builds, package snapshots and test output go in this copy\'s ignored `.artifacts/` folder, never in the task folder or anywhere else; never commit `.artifacts/`.\n- Stop every disposable app instance or server you started before writing your report and running `crew done`.\n';
   assert.equal(briefText(ship), `${start}- Make your changes on the branch already checked out here, commit and push them. Do not open or merge a pull request yourself; crew land handles its publication.\n${ends}`);
   const gated = `${start}- Make your changes on the branch already checked out here and commit them.\n- This project is delivered through the no-mistakes gate, which reviews, tests, pushes and opens the pull request itself. After committing, run \`no-mistakes axi run --yes --intent-file I --skip ci\` here and do what it prints (\`no-mistakes axi --help\`) until it reports an outcome. A wait that runs out is not a failure: run the same command again to go on. Do not push or open a pull request any other way.\n- The gate ends when the pull request is open. Its checks are not watched here: the person reads them on the pull request.\n- Put the pull request link the gate gives you in the first lines of your report. If the gate stops on something only a person can decide, say exactly what in the report.\n${ends}`;
   assert.equal(briefText({ ...ship, gate: 'I', gateSkip: ['ci'] }), gated);
@@ -59,7 +59,8 @@ assert.match(briefText({ id: 't1', kind: 'ship', task: 'x', worktree: 'W', proje
 
 for (const options of [{ kind: 'scout' }, { kind: 'ship' }, { kind: 'ship', workflow: true }, { kind: 'ship', gate: 'intent' }]) {
   const text = briefText({ id: 'hygiene', task: 'Work or review.', worktree: '/copies/work', project: 'demo', report: '/crew/tasks/hygiene/report.md', ...options });
-  assert.match(text, /Output exception:.*proof pictures and scratch outside the working copy.*`\/crew\/tasks\/hygiene`/);
+  assert.match(text, /task folder `\/crew\/tasks\/hygiene` holds records only.*ignored `\.artifacts\/` folder, never in the task folder/);
+  assert.ok(!/Output exception|disposable output/.test(text), text);
   assert.match(text, /Stop every disposable app instance or server you started before writing your report/);
 }
 
@@ -1598,7 +1599,9 @@ function workerSpacePlacementTests() {
   const pooled = path.join(f.dir, 'pooled'), delivery = path.join(f.dir, 'delivery.mjs');
   fs.mkdirSync(pooled); fs.writeFileSync(delivery, `console.log(JSON.stringify({path:${JSON.stringify(pooled)},created:true,pooled:true}));`);
   const r = f.call(['spawn', 'pool-dot', '--project', '.xrbuild', '--agent', 'pi', 'Count.'], { CREW_TOOL_DELIVERY: delivery });
+  // Regression: a copy that is not a Git repository has no exclude file and needs none.
   assert.equal(r.code, 0, r.out); assert.equal(f.task('pool-dot').worktree, slash(pooled));
+  assert.ok(!fs.existsSync(path.join(pooled, '.git')), 'A non-Git copy is not turned into a repository');
   assert.equal(f.labels(f.task('pool-dot'))['crew.space.name'], 'repo');
 }
 function spaceNameCaseTests() {
@@ -2304,6 +2307,13 @@ const result=spawnSync('git',['-C',${JSON.stringify(f.repo)},'worktree','remove'
   } finally { fs.writeFileSync(world, original); }
 };
 
+// Releasing a held gate leaves an empty folder for a moment. A waiting contender
+// may reclaim it (rmdir) or, on Linux, claim it by renaming onto the empty folder,
+// so the folder may already be gone or owned by that contender.
+function releaseHeldGate(lock, token) {
+  fs.unlinkSync(path.join(lock, token));
+  try { fs.rmdirSync(lock); } catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+}
 gapTests['restart-gate-retry'] = async () => {
   const original = fs.readFileSync(world, 'utf8');
   try {
@@ -2325,10 +2335,10 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
       try {
         await until(() => fs.existsSync(ready) || pending.child.exitCode !== null);
         assert.ok(fs.existsSync(ready), `${action} must retry beyond its old contention deadline`);
-        fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock);
+        releaseHeldGate(lock, token);
         const result = await pending.result; assert.equal(result.code, 0, result.out);
       } finally {
-        if (fs.existsSync(path.join(lock, token))) { fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock); }
+        if (fs.existsSync(path.join(lock, token))) releaseHeldGate(lock, token);
         await pending.result;
       }
     }
@@ -5727,12 +5737,12 @@ const {main} = await import(${JSON.stringify(new URL('./crew.mjs', import.meta.u
   let r = legacy(['status']); assert.equal(r.code, 0, r.out);
   assert.equal(r.out.trim(), expectedText('combined'));
   r = legacy(['status', '--json']); assert.equal(r.code, 0, r.out);
-  const originalBytes = r.out, original = JSON.parse(r.out);
+  const originalBytes = r.out.replace(/,"taskFolder":\{[^{}]*\[[^\]]*\][^{}]*\}/g, ''), original = JSON.parse(r.out);
   assert.deepEqual(Object.keys(original), ['home', 'owner', 'tasks', 'copiesToReturn']);
   assert.deepEqual(original.owner, { terminal: owner, live: true, mine: false });
   assert.deepEqual(original.tasks.map(t => t.id), ['draft', 'scout']);
   assert.deepEqual(Object.keys(original.tasks[0]), ['id', 'state', 'kind', 'agent', 'launch', 'standby', 'standbyStatus', 'fallbacks', 'project', 'terminal',
-    'core', 'nudges', 'continuations', 'recovery', 'context', 'handover', 'contextRenewals', 'policyRefusal', 'policyRefusals', 'needsPerson', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding']);
+    'core', 'nudges', 'continuations', 'recovery', 'context', 'handover', 'contextRenewals', 'policyRefusal', 'policyRefusals', 'needsPerson', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding', 'taskFolder']);
   assert.deepEqual(original.tasks[0].context, { usage: null, limit: 100 });
   assert.equal(original.tasks[0].handover, null); assert.deepEqual(original.tasks[0].contextRenewals, []);
   assert.equal(original.tasks[0].policyRefusal, null); assert.deepEqual(original.tasks[0].policyRefusals, []); assert.equal(original.tasks[0].needsPerson, false);
@@ -5741,21 +5751,23 @@ const {main} = await import(${JSON.stringify(new URL('./crew.mjs', import.meta.u
   assert.deepEqual(JSON.parse(r.out).tasks.map(t => t.id), ['closed', 'draft', 'scout']);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.log, 'utf8')), [], 'all ordinary status forms make zero Git/GitHub reads here');
   const variants = [['status'], ['status', '--all'], ['status', '--json'], ['status', '--all', '--json']];
-  const beforeFacts = variants.map(a => legacy(a).out);
+  // Task-folder sizes follow the task record, which observation caching legitimately grows.
+  const facts = out => out.replace(/,"taskFolder":\{"bytes":\d+,"files":\d+,"complete":true,"largest":\[[^\]]*\],"warning":false\}/g, '');
+  const beforeFacts = variants.map(a => facts(legacy(a).out));
   r = f.call(['status', '--all', '--json', '--discover-prs'], reader); assert.equal(r.code, 0, r.out);
-  const enhancedBytes = r.out;
+  const enhancedBytes = facts(r.out);
   const enhanced = JSON.parse(r.out); assert.deepEqual(enhanced.owner, original.owner);
   assert.deepEqual(enhanced.tasks.map(t => t.id), ['closed', 'draft', 'scout']);
   assert.equal(enhanced.tasks[0].prDiscovery.source, 'recorded', 'recorded closed task needs no surviving copy');
   assert.equal(enhanced.tasks[1].prDiscovery.source, 'github'); assert.equal(enhanced.tasks[2].prDiscovery.status, 'none');
   assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).length, 2, 'only the unrecorded ship has repo/head requests');
-  assert.deepEqual(variants.map(a => legacy(a).out), beforeFacts, 'all legacy forms remain byte-identical after observation caching');
-  assert.equal(f.call(['status', '--all', '--json', '--discover-prs'], reader).out, enhancedBytes, 'discovery output remains byte-identical too');
+  assert.deepEqual(variants.map(a => facts(legacy(a).out)), beforeFacts, 'all legacy forms remain byte-identical after observation caching');
+  assert.equal(facts(f.call(['status', '--all', '--json', '--discover-prs'], reader).out), enhancedBytes, 'discovery output remains byte-identical too');
   const changed = crew(['config', 'worker-space', '--set-local', 'per-project', '--home', f.home, '--json'], { cwd: f.home });
   assert.equal(changed.code, 0, changed.out);
   assert.equal(legacy(['status']).out.trim(), expectedText('per-project'));
-  assert.equal(legacy(['status', '--json']).out, originalBytes, 'Mode changes only plain status, not legacy JSON bytes');
-  assert.equal(f.call(['status', '--all', '--json', '--discover-prs'], reader).out, enhancedBytes, 'Mode cannot change discovery JSON bytes');
+  assert.equal(facts(legacy(['status', '--json']).out), originalBytes, 'Mode changes only plain status, not legacy JSON bytes');
+  assert.equal(facts(f.call(['status', '--all', '--json', '--discover-prs'], reader).out), enhancedBytes, 'Mode cannot change discovery JSON bytes');
 };
 
 // Snapshot all authority/prose/Git bytes. Only the separate PR observation is
@@ -7771,6 +7783,193 @@ gapTests['review-label-failures'] = () => {
   assert.equal(f.calls().slice(n).filter(c => c.method === 'DELETE').length, 1); assert.equal(f.calls().slice(n).filter(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')).length, 0, 'Failed removal must not add a conflicting verdict');
   f.control({ addDenied: false, enabled: 'true', labels: ['unrelated', f.approved, f.changes] }); f.parent('old-verdict'); const failedSwap = f.start('old-verdict'); assert.equal(f.warnings(failedSwap.result).length, 1); assert.equal(failedSwap.task.state, 'working');
   f.control({ removeDenied: false }); n = f.calls().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.calls().length, n, 'No retry after failure');
+};
+
+// Task folders are records only: briefs and coordinator rules send scratch to the copy's .artifacts/.
+gapTests['tidy-brief-records'] = () => {
+  const f = gapFixture('tidy-brief-records', { CREW_NO_QUOTA: '1' }), t = f.spawn('records', ['--agent', 'pi']);
+  const text = fs.readFileSync(path.join(f.home, 'tasks', t.id, 'brief.md'), 'utf8');
+  assert.ok(text.includes(`Your crew task folder \`${slash(path.join(f.home, 'tasks', t.id))}\` holds records only`), text);
+  assert.match(text, /ignored `\.artifacts\/` folder, never in the task folder/);
+  assert.ok(!/Output exception|disposable output/.test(text), text);
+  const rules = fs.readFileSync(path.join(f.home, 'coordinator', 'AGENTS.md'), 'utf8');
+  assert.match(rules, /Task folders under `tasks\/` hold records only/);
+  assert.match(rules, /`crew tidy --apply` removes them/);
+};
+
+// Plain copies really ignore .artifacts/: worker scratch never blocks crew land, and
+// the ignore is a local exclude, never a tracked .gitignore edit.
+gapTests['tidy-plain-scratch-ignored'] = () => {
+  const f = gapFixture('tidy-plain-scratch-ignored', { CREW_NO_QUOTA: '1' });
+  const t = f.spawn('plain', ['--agent', 'pi', '--kind', 'ship']);
+  const status = () => git('-C', t.worktree, 'status', '--porcelain').trim();
+  assert.equal(status(), '');
+  fs.mkdirSync(path.join(t.worktree, '.artifacts'));
+  fs.writeFileSync(path.join(t.worktree, '.artifacts', 'targeted-test.log'), 'proof\n');
+  assert.equal(status(), '', 'Scratch in .artifacts/ is ignored in the copy');
+  assert.equal(git('-C', t.worktree, 'diff', 'HEAD', '--', '.gitignore').trim(), '', 'No tracked ignore edit');
+  assert.match(fs.readFileSync(path.join(f.repo, '.git', 'info', 'exclude'), 'utf8'), /^\/\.artifacts\/$/m);
+  fs.writeFileSync(t.report, 'Complete.');
+  f.save({ ...t, state: 'reported', reported: new Date().toISOString() });
+  const landed = f.call(['land', t.id]);
+  assert.ok(!/uncommitted files/.test(landed.out), landed.out);
+  // A second copy finds the ignore already in place and adds no duplicate entry.
+  f.spawn('again', ['--agent', 'pi', '--kind', 'ship']);
+  assert.equal(fs.readFileSync(path.join(f.repo, '.git', 'info', 'exclude'), 'utf8').match(/^\/\.artifacts\/$/gm).length, 1);
+};
+
+// Status measures task folders within a budget and warns at 256 MiB with the largest entries.
+gapTests['tidy-status-size'] = () => {
+  const f = gapFixture('tidy-status-size', { CREW_NO_QUOTA: '1' }), t = f.spawn('heavy', ['--agent', 'pi']);
+  const dir = path.join(f.home, 'tasks', t.id);
+  let r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  let usage = JSON.parse(r.out).tasks.find(x => x.id === t.id).taskFolder;
+  assert.equal(usage.complete, true); assert.equal(usage.warning, false); assert.ok(usage.bytes > 0 && usage.files >= 2, JSON.stringify(usage));
+  r = f.call(['status']); assert.equal(r.code, 0, r.out); assert.ok(!/task folder/.test(r.out), r.out);
+  // A sparse 300 MiB file is cheap to create and counts its logical size.
+  fs.mkdirSync(path.join(dir, 'native-build', 'deep'), { recursive: true });
+  const fd = fs.openSync(path.join(dir, 'native-build', 'deep', 'blob.bin'), 'w'); fs.ftruncateSync(fd, 300 * 1024 * 1024); fs.closeSync(fd);
+  fs.writeFileSync(path.join(dir, 'proof.png'), 'x'.repeat(2048));
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  usage = JSON.parse(r.out).tasks.find(x => x.id === t.id).taskFolder;
+  assert.equal(usage.warning, true); assert.equal(usage.largest[0].name, 'native-build'); assert.equal(usage.largest.length, 3);
+  assert.ok(usage.bytes >= 300 * 1024 * 1024);
+  r = f.call(['status']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /heavy: task folder 30\d MiB \(warn at 256 MiB\): native-build 300 MiB, .*copy's \.artifacts\//);
+  r = f.call(['status', '--json', '--view', 'fleet']); assert.equal(r.code, 0, r.out);
+  assert.ok(!r.out.includes('taskFolder'), 'Fleet view stays minimal');
+};
+
+// Tidy previews closed task folders, and with --apply (owner only) prunes them to records,
+// keeping unique work and over-cap evidence with named reasons; others are left alone.
+gapTests['tidy-task-folder-prune'] = () => {
+  const f = gapFixture('tidy-task-folder-prune', { CREW_NO_QUOTA: '1' });
+  const old = f.spawn('old', ['--agent', 'pi']), busy = f.spawn('busy', ['--agent', 'pi']);
+  const dir = path.join(f.home, 'tasks', old.id), at = (...p) => path.join(dir, ...p);
+  f.save({ ...old, state: 'closed', closed: new Date().toISOString() });
+  fs.writeFileSync(old.report, 'Done. The archive results.zip holds the measurements.\n');
+  fs.mkdirSync(at('native-build', 'deep'), { recursive: true });
+  const fd = fs.openSync(at('native-build', 'deep', 'blob.bin'), 'w'); fs.ftruncateSync(fd, 40 * 1024 * 1024); fs.closeSync(fd);
+  fs.mkdirSync(at('node_modules', 'pkg'), { recursive: true }); fs.writeFileSync(at('node_modules', 'pkg', 'index.js'), 'x');
+  fs.writeFileSync(at('proof.png'), 'png'); fs.mkdirSync(at('evidence')); fs.writeFileSync(at('evidence', 'run.log'), 'ok');
+  const big = fs.openSync(at('big.log'), 'w'); fs.ftruncateSync(big, 20 * 1024 * 1024); fs.closeSync(big);
+  fs.writeFileSync(at('fix.patch'), 'diff'); fs.writeFileSync(at('results.zip'), 'zip');
+  fs.mkdirSync(at('clone', '.git'), { recursive: true }); fs.writeFileSync(at('clone', 'a.c'), 'int a;');
+  fs.mkdirSync(at('.task.json.lock-abc')); fs.writeFileSync(at('review-1.md'), 'packet');
+  fs.mkdirSync(path.join(f.home, 'tasks', busy.id, 'scratch')); fs.writeFileSync(path.join(f.home, 'tasks', busy.id, 'scratch', 'x.bin'), 'x');
+  fs.mkdirSync(path.join(f.home, 'tasks', 'stray')); fs.writeFileSync(path.join(f.home, 'tasks', 'stray', 'x.bin'), 'x');
+  fs.mkdirSync(path.join(f.home, 'coordinator', '.lavish', 'page'), { recursive: true }); fs.writeFileSync(path.join(f.home, 'coordinator', '.lavish', 'page', 'a.html'), '<p>');
+  const present = ['native-build', 'node_modules', 'proof.png', 'evidence', 'big.log', 'fix.patch', 'results.zip', 'clone', '.task.json.lock-abc', 'review-1.md', 'task.json', 'brief.md', 'report.md'];
+  let r = f.call(['tidy']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: would remove 2 entries, about 40 MiB \(native-build 40 MiB, node_modules 1 B\)/);
+  for (const why of [/fix\.patch \(patch, diff or Git bundle\)/, /clone \(contains a Git repository\)/, /results\.zip \(named in report\.md\)/, /big\.log \(evidence over the 16 MiB file cap\)/]) assert.match(r.out, why);
+  assert.match(r.out, /left alone: busy \(not closed\)/); assert.match(r.out, /not task folders, left alone: stray/);
+  assert.match(r.out, /coordinator\/\.lavish: 3 B in 1 file, .*never deleted/);
+  for (const name of present) assert.ok(fs.existsSync(at(name)), `dry run keeps ${name}`);
+  r = crew(['tidy', '--apply'], { cwd: f.home, terminal: 'stranger', env: { CREW_NO_QUOTA: '1' } });
+  assert.notEqual(r.code, 0, r.out); assert.ok(fs.existsSync(at('native-build')), 'Apply is owner-only');
+  r = f.call(['tidy', '--task-folders', '--apply']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: removed 2 entries, about 40 MiB/);
+  for (const name of ['native-build', 'node_modules']) assert.ok(!fs.existsSync(at(name)), `apply removes ${name}`);
+  for (const name of present.slice(2)) assert.ok(fs.existsSync(at(name)), `apply keeps ${name}`);
+  assert.ok(fs.existsSync(path.join(f.home, 'tasks', busy.id, 'scratch')) && fs.existsSync(path.join(f.home, 'tasks', 'stray')));
+  assert.ok(fs.existsSync(path.join(f.home, 'coordinator', '.lavish', 'page', 'a.html')));
+  // Every run lists what it keeps again, so nothing is forgotten silently.
+  r = f.call(['tidy']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: nothing to remove; keeps .*fix\.patch/); assert.match(r.out, /nothing to remove\n/);
+  assert.equal(f.call(['tidy', '--bogus']).code, 2);
+  // A report that exists but cannot be read protects everything in its folder.
+  fs.mkdirSync(at('scratch-build')); fs.writeFileSync(at('scratch-build', 'o.obj'), 'o');
+  const hook = path.join(f.dir, 'unreadable-report.cjs');
+  fs.writeFileSync(hook, `const fs=require('node:fs'),path=require('node:path'),orig=fs.readFileSync;
+fs.readFileSync=function(file,...a){if(path.resolve(String(file))===${JSON.stringify(path.resolve(at('report.md')))})throw Object.assign(new Error('denied'),{code:'EACCES'});return orig.call(this,file,...a);};
+require('node:module').syncBuiltinESMExports();`);
+  r = f.call(['tidy', '--task-folders', '--apply'], { NODE_OPTIONS: `--require ${JSON.stringify(hook)}` });
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /old: report\.md could not be read \(EACCES\).*nothing was removed/);
+  for (const name of ['scratch-build', 'results.zip']) assert.ok(fs.existsSync(at(name)), `unreadable report keeps ${name}`);
+};
+
+// Tidy relays delivery cleanup for delivery projects only, previews while copies are held,
+// and crew end tidies before releasing even when delivery fails; start hints at leftovers.
+gapTests['tidy-delivery-cleanup'] = () => {
+  const f = gapFixture('tidy-delivery-cleanup', { CREW_NO_QUOTA: '1' });
+  const delivery = path.join(f.dir, 'fake-delivery.mjs'), log = path.join(f.dir, 'delivery-calls.jsonl');
+  fs.writeFileSync(delivery, `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n');
+console.log(process.argv.includes('--apply') ? 'removed .worktrees/merged' : 'would remove .worktrees/merged');
+process.exit(Number(process.env.FAKE_DELIVERY_EXIT ?? 0));`);
+  const env = { CREW_TOOL_DELIVERY: delivery };
+  const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : [];
+  let r = f.call(['project', 'add', 'deliv', f.repo, '--workflow', 'delivery'], env); assert.equal(r.code, 0, r.out);
+  const held = path.join(f.home, 'tasks', 'held'); fs.mkdirSync(held);
+  const record = { id: 'held', project: 'deliv', kind: 'ship', state: 'working', created: new Date().toISOString() };
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify(record));
+  r = f.call(['tidy'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv:\n  would remove \.worktrees\/merged/); assert.ok(!/for demo/.test(r.out), 'Plain projects get no delivery cleanup');
+  assert.deepEqual(calls().map(c => c.args), [['cleanup']]); assert.equal(path.resolve(calls()[0].cwd), path.resolve(f.repo));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv: preview only, apply skipped while held still holds a copy/);
+  assert.deepEqual(calls().at(-1).args, ['cleanup']);
+  r = f.call(['tidy', '--apply', '--task-folders'], env); assert.equal(calls().length, 2, 'Task folders only');
+  // Another registration of the same repository holds copies for this one too.
+  r = f.call(['project', 'add', 'alias', f.repo, '--workflow', 'delivery'], env); assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify({ ...record, project: 'alias' }));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv: preview only, apply skipped while held still holds a copy/);
+  assert.match(r.out, /delivery cleanup for alias: preview only/);
+  assert.deepEqual(calls().slice(2).map(c => c.args), [['cleanup'], ['cleanup']], 'No apply while an alias holds a copy');
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify(record));
+  r = f.call(['project', 'remove', 'alias'], env); assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(log, '');
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify({ ...record, state: 'closed', closed: new Date().toISOString() }));
+  fs.mkdirSync(path.join(held, 'node_modules'));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup --apply for deliv:\n  removed \.worktrees\/merged/); assert.deepEqual(calls().at(-1).args, ['cleanup', '--apply']);
+  r = f.call(['tidy'], { CREW_TOOL_DELIVERY: '' }); assert.match(r.out, /deliv: skipped, the delivery command is not installed/);
+  // Start hints at leftovers; end tidies them and releases the home even when delivery fails.
+  fs.mkdirSync(path.join(held, 'native-build'));
+  r = f.call(['start'], env); assert.equal(r.code, 0, r.out); assert.match(r.out, /1 closed task folder holds more than records; preview with crew tidy/);
+  r = f.call(['end'], { ...env, FAKE_DELIVERY_EXIT: '3' }); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /held: removed 1 entry/); assert.match(r.out, /delivery cleanup for deliv failed \(exit 3\)/);
+  assert.match(r.out, /home released/); assert.ok(!fs.existsSync(path.join(f.home, 'owner.json')));
+  assert.ok(!fs.existsSync(path.join(held, 'native-build')));
+};
+
+// Returning a copy removes an empty index.lock written before the last boot; a newer or
+// non-empty lock still keeps the copy waiting.
+gapTests['tidy-stale-index-lock'] = () => {
+  const f = gapFixture('tidy-stale-index-lock', { CREW_NO_QUOTA: '1' }), t = f.spawn('locked', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const lock = path.join(git('-C', t.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  fs.writeFileSync(lock, '');
+  let r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /index\.lock exists/); assert.ok(fs.existsSync(lock), 'A lock from this boot still blocks'); assert.ok(f.task(t.id).copyToReturn);
+  fs.utimesSync(lock, new Date('2000-01-01'), new Date('2000-01-01'));
+  r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /removed an empty Git index\.lock left before the last boot/);
+  assert.ok(!fs.existsSync(lock)); assert.ok(!f.task(t.id).copyToReturn, r.out); assert.ok(!fs.existsSync(t.worktree));
+  // The notice goes to stderr: an owning status --json that returns a copy keeps its stdout parseable.
+  const reviewer = f.spawn('reviewer', ['--agent', 'pi']);
+  fs.writeFileSync(reviewer.report, 'APPROVE\n');
+  f.save({ ...reviewer, state: 'reported', reviews: 'parent', terminal: 'gone-reviewer', reported: new Date().toISOString() });
+  const reviewLock = path.join(git('-C', reviewer.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  fs.writeFileSync(reviewLock, ''); fs.utimesSync(reviewLock, new Date('2000-01-01'), new Date('2000-01-01'));
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.err);
+  assert.doesNotThrow(() => JSON.parse(r.stdout), r.stdout);
+  assert.match(r.err, /removed an empty Git index\.lock left before the last boot/); assert.ok(!fs.existsSync(reviewLock));
+};
+// A folder under tasks/ without task.json no longer blocks spawning; an invalid record still does.
+gapTests['tidy-non-task-folder'] = () => {
+  const f = gapFixture('tidy-non-task-folder', { CREW_NO_QUOTA: '1' });
+  assert.equal(f.call(['config', 'worker-space', 'per-project']).code, 0);
+  fs.mkdirSync(path.join(f.home, 'tasks', 'stray-notes')); fs.writeFileSync(path.join(f.home, 'tasks', 'stray-notes', 'a.txt'), 'x');
+  fs.writeFileSync(path.join(f.home, 'tasks', 'loose-file'), 'x');
+  let r = f.call(['spawn', 'after-stray', '--project', 'demo', '--agent', 'pi', 'Count lines.']);
+  assert.equal(r.code, 0, r.out); assert.match(r.err, /stray-notes has no task\.json, so it is not a task; ignored/);
+  assert.equal((r.err.match(/stray-notes has no task\.json/g) ?? []).length, 1, 'One warning per command');
+  fs.mkdirSync(path.join(f.home, 'tasks', 'broken')); fs.writeFileSync(path.join(f.home, 'tasks', 'broken', 'task.json'), '{}');
+  r = f.call(['spawn', 'after-broken', '--project', 'demo', '--agent', 'pi', 'Count lines.']);
+  assert.equal(r.code, 4, r.out); assert.match(r.out, /worker-space-unavailable: cannot read task occupancy \(invalid task broken\)/);
 };
 
 let testFailure;

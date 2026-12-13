@@ -1066,7 +1066,13 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   \`hc read <terminal> --lines 80\`, then either spawn a fresh worker or tell the person.
 - If Crew says \`review labels are not being written\`, pass that warning and its reason to the person once; do not silently treat missing labels as approval.
 - \`crew project list\` shows the projects you may use. Ask before adding one.
-- When you are done for the session, run \`crew end\`.
+- Task folders under \`tasks/\` hold records only: brief, report, Crew packets and a few named proof
+  files. Never tell a worker to put temporary output there; it goes in the copy's ignored
+  \`.artifacts/\` folder. \`crew tidy\` previews leftovers in closed task folders and
+  \`crew tidy --apply\` removes them; it keeps unique work and over-cap evidence and says why.
+  Coordinator \`.lavish\` and \`kept\` material is listed, never removed by Crew.
+- When you are done for the session, run \`crew end\`. It runs \`crew tidy --apply\` first and
+  then releases the home.
 
 ## Tools
 \`crew tools\` shows which of these are installed on this machine. Use the ones that are; none
@@ -1455,12 +1461,17 @@ function cmdStart() {
   console.log(open.length ? `unfinished tasks: ${open.map(t => `${t.id}[${t.state}]`).join(' ')}` : 'no unfinished tasks');
   autoFinishShips(h, null, new Map(), console.log, { reviewers: true });
   returnWaitingCopies(h);
+  try { const hint = tidyHint(h); if (hint) console.log(hint); } catch { /* A hint never fails start. */ }
 }
 
 function cmdEnd() {
   const h = home();
   const { mine, owner } = ownerState(h);
   if (!mine) refuse(owner ? ownershipRefusal(h, owner, 'release this home') : `This session does not hold crew home ${slash(h.dir)}; only its coordinator may release it.`, 3);
+  // Tidy before release; a failure is reported and never keeps the home held.
+  try {
+    if (runTidy(h, { apply: true }).failures) console.log('crew tidy did not finish everything; the next crew tidy --apply tries again');
+  } catch (error) { console.log(`crew tidy failed: ${error?.message ?? error}; the home is released anyway`); }
   fs.rmSync(h.owner, { force: true });
   console.log('home released');
 }
@@ -1985,6 +1996,27 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
   } catch { /* the backlog never stops the work */ }
 }
 
+// The brief promises an ignored .artifacts/. A repository that does not ignore it
+// gets a local info/exclude entry (shared by its worktrees), never a tracked edit.
+// A copy outside any Git work tree has nothing to commit .artifacts/ into, so it needs no entry.
+// Returns null when .artifacts/ is ignored or cannot be committed, else why it could not be ignored.
+function ensureScratchIgnored(folder) {
+  const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 10000 });
+  if (git('rev-parse', '--is-inside-work-tree').stdout.trim() !== 'true') return null;
+  if (git('check-ignore', '-q', '.artifacts/scratch').code === 0) return null;
+  const where = git('rev-parse', '--git-path', 'info/exclude');
+  if (where.code !== 0 || !where.stdout.trim()) return `cannot find the copy's Git exclude file to ignore .artifacts/ (${lastLine(where.stderr)})`;
+  const file = path.resolve(folder, where.stdout.trim());
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    fs.appendFileSync(file, `${before && !before.endsWith('\n') ? '\n' : ''}# crew: worker scratch\n/.artifacts/\n`);
+  } catch (error) { return `cannot ignore .artifacts/ in ${slash(file)} (${error.code ?? error.message})`; }
+  return git('check-ignore', '-q', '.artifacts/scratch').code === 0 ? null : `.artifacts/ is still not ignored after adding it to ${slash(file)}`;
+}
+// Task folders are records only; scratch lives in the copy's ignored .artifacts/,
+// the delivery workflow's scratch folder, which a returned copy discards as build output.
+const RECORDS_ONLY = folder => `Your crew task folder \`${folder}\` holds records only: your report, Crew packets and a few named proof files (pictures, logs, patches). Temporary files, comparison clones, builds, package snapshots and test output go in this copy's ignored \`.artifacts/\` folder, never in the task folder or anywhere else; never commit \`.artifacts/\`.`;
 export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null, autoFix = null }) {
   const skip = gateSkip.length ? ` --skip ${gateSkip.join(',')}` : '', watched = !gateSkip.includes('ci');
   const hints = TOOLS.filter(t => t.brief && tools.includes(t.id)).map(t => `- ${t.brief}`);
@@ -1992,7 +2024,7 @@ export function briefText({ id, kind, task, worktree, project, report, tools = [
     `# Task ${id} (${kind})`, '', task.trim(), '',
     '## Rules',
     `- Work only inside \`${worktree}\`. It is your own copy of the project \`${project}\`; nobody else uses it.`,
-    `- Output exception: keep proof pictures and scratch outside the working copy, in your crew task folder \`${slash(path.dirname(report))}\`. This folder is allowed for reports and disposable output, not project edits.`,
+    `- ${RECORDS_ONLY(slash(path.dirname(report)))}`,
     '- Stop every disposable app instance or server you started before writing your report and running `crew done`.',
     ...(kind === 'scout'
       ? ['- This is a read-only investigation: do not change project files, commit, push or open a pull request.']
@@ -2229,9 +2261,19 @@ function repairWorkerProject(h, task) {
 }
 // Occupancy is a read-only observation, not native layout or terminal ownership.
 // Never use allTasks(): its legacy recovery projection can probe Core implicitly.
+// A folder under tasks/ without task.json is not a task (a stray copy, a person's notes):
+// it is skipped with one warning. A present but invalid record still refuses.
+const warnedNonTasks = new Set();
+function isNonTaskFolder(h, id) {
+  try { fs.lstatSync(taskFile(h, id)); return false; } catch (error) {
+    if (!['ENOENT', 'ENOTDIR'].includes(error.code)) return false;
+    if (!warnedNonTasks.has(id)) { warnedNonTasks.add(id); console.error(`crew: ${slash(taskDir(h, id))} has no task.json, so it is not a task; ignored (move it out of tasks/ to silence this)`); }
+    return true;
+  }
+}
 function workerSpaceTasks(h) {
   try {
-    return fs.readdirSync(h.tasks).filter(validId).sort().map(id => {
+    return fs.readdirSync(h.tasks).filter(validId).filter(id => !isNonTaskFolder(h, id)).sort().map(id => {
       const task = readJson(taskFile(h, id));
       if (!task || task.id !== id || (task.project !== SELF_PROJECT && projectNameError(task.project))
           || !['preparing', 'working', 'reported', 'stopped', 'failed', 'closed'].includes(task.state)
@@ -2465,6 +2507,8 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
       : run('git', ['-C', project.path, 'worktree', 'add', '--detach', worktree, 'HEAD']);
     if (wt.code !== 0) failed(wt.stderr.trim(), Boolean(wt.error));
   }
+  const ignored = ensureScratchIgnored(worktree);
+  if (ignored) failed(ignored);
   if (record.reviews && reviewSha(record.reviewHead)) {
     const git = (...args) => run('git', ['-C', worktree, ...args], { timeout: 10000 });
     if (git('cat-file', '-e', `${record.reviewHead}^{commit}`).code !== 0) {
@@ -3566,7 +3610,7 @@ function describeHolders(holders, folder) {
 // legacy treehouse pool, or git. Never refuses: { ok, said, leftover } or { ok: false, why },
 // so finish can refuse with `why` and the later sweep can report it and go on.
 function returnCopy(task, project, { force = false, scratch = null, accepted = null } = {}) {
-  const lock = indexLockReason(task.worktree);
+  const lock = indexLockReason(task.worktree, { clearStale: true });
   if (lock) return { ok: false, why: lock };
   const contents = fs.existsSync(task.worktree) ? gitStatus(task.worktree, '--ignored') : [];
   let discarded = [];
@@ -3740,12 +3784,24 @@ function workInCopy(task, snapshot) {
 // not a path that can be looked at. A rename or copy names its source in one more field.
 // Read the Git marker directly: even an exhausted sweep can name a blocking lock
 // without starting another Git child. A lock's age is never proof it is abandoned.
-function indexLockReason(folder) {
+// Returning a copy clears an empty index.lock written before the machine's last boot:
+// no Git process can still own it. A non-empty or newer lock still blocks.
+function indexLockReason(folder, { clearStale = false } = {}) {
   try {
     const marker = path.join(folder, '.git');
     const dir = fs.statSync(marker).isDirectory() ? marker
       : path.resolve(folder, /^gitdir: (.+)\r?$/m.exec(fs.readFileSync(marker, 'utf8'))[1].trim());
     const lock = path.join(dir, 'index.lock');
+    if (clearStale) {
+      let stat = null;
+      try { stat = fs.lstatSync(lock); } catch { /* No lock. */ }
+      const boot = Date.now() - os.uptime() * 1000;
+      if (stat?.isFile() && stat.size === 0 && stat.mtimeMs < boot) {
+        // stderr: callers such as status --json keep stdout for their document.
+        try { fs.unlinkSync(lock); console.error(`removed an empty Git index.lock left before the last boot at ${slash(lock)}`); }
+        catch (error) { if (error.code !== 'ENOENT') return `Git index.lock at ${slash(lock)} is empty and older than the last boot, but could not be removed (${error.code ?? error.message}); nothing was removed`; }
+      }
+    }
     return fs.existsSync(lock) ? `Git index.lock exists at ${slash(lock)}; possibly left by interrupted Git. Verify no Git process owns it before recovering the lock; nothing was removed` : null;
   } catch { return null; } // Missing/unreadable Git metadata still fails normal inspection.
 }
@@ -3955,7 +4011,7 @@ function returnWaitingCopies(h, { skip = null } = {}) {
       cache.after = task.id;
       const key = comparablePath(task.worktree);
       try { unbounded(() => {
-        const lock = indexLockReason(task.worktree);
+        const lock = indexLockReason(task.worktree, { clearStale: true });
         if (lock) { console.log(`the working copy of ${task.id} waits: ${lock}`); return; }
         // Published build roots are disposable, so fingerprint their protected
         // source/history state without walking a huge dependency/output tree.
@@ -4044,7 +4100,7 @@ function tryReturnWaiting(h, task, { force = false } = {}) {
     voidReusedSlot(h, task.id, reuser);
     return { state: 'gone', line: `the working copy of ${task.id} was not touched: its pool slot was reused by ${reuser}; its return record is cleared` };
   }
-  const lock = indexLockReason(task.worktree);
+  const lock = indexLockReason(task.worktree, { clearStale: true });
   if (lock) return { state: 'kept', line: `the working copy of ${task.id} waits: ${lock}` };
   const { copyToReturn, ...rest } = task, project = projectOf(h, task);
   // A new explicit force accepts what is here now, before the stop it may retry below:
@@ -4174,7 +4230,7 @@ function finishTask(h, args, { scratchProof, log = console.log, automatic = fals
   // stays until it is free, and everything else is finished. Core is asked before anything is
   // stopped, so a Core that cannot list its terminals still leaves everything as it was.
   const reuser = slotReuser(allTasks(h), task);
-  const lock = !reuser && indexLockReason(task.worktree);
+  const lock = !reuser && indexLockReason(task.worktree, { clearStale: true });
   if (lock) refuse(`Task ${id}: ${lock}`, 6);
   if (!reuser && fs.existsSync(task.worktree) && otherTerminalsIn(task.worktree, task.terminal) === null) refuse(`${CORE_SILENT} the terminals in ${task.worktree}; nothing was removed. Try again.`, 4);
   // Establish the accepted baseline first, and derive the protective refusal from it.
@@ -5010,6 +5066,8 @@ function cmdLand(args) {
   const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: project, timeout: 120000 });
   const no = (why, code = 6) => refuse(`Task ${id} was not delivered: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone. Its commits are still on branch ${branchOf(task)} in ${project.path}.`);
+  // Copies made before Crew ignored worker scratch get the same local exclude now.
+  ensureScratchIgnored(wt);
   const dirty = git('status', '--porcelain');
   if (dirty.code !== 0 || dirty.stdout.trim()) no(`its working copy has uncommitted files (${dirty.stdout.trim().split(/\r?\n/).slice(0, 5).map(l => l.slice(3)).join(', ')}). Tell the worker to commit them: crew tell ${id} "..."`);
   // Keep first-land local refusals ahead of GitHub reads and cleanup.
@@ -5222,6 +5280,8 @@ function cmdSelfmerge(args) {
   const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: githubProjectForTask(task), timeout: 120000 });
   const no = (why, code = 6) => refuse(`Repair ${id} was not published: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone.`);
+  // Copies made before Crew ignored worker scratch get the same local exclude now.
+  ensureScratchIgnored(wt);
   const dirty = git('status', '--porcelain');
   if (dirty.code !== 0 || dirty.stdout.trim()) no(`its working copy has uncommitted files (${dirty.stdout.trim().split(/\r?\n/).slice(0, 5).map(l => l.slice(3)).join(', ')}). The fixer must commit or remove them.`);
   const fetched = git('fetch', '--quiet', 'origin', 'main');
@@ -5571,6 +5631,7 @@ function cmdStatus(args) {
   const known = allTasks(h);
   // A non-owner cannot clear stale receipts; it still must not advertise them.
   const records = known.filter(t => (all || t.state !== 'closed') && !(t.copyToReturn && slotReuser(known, t)));
+  const statusDeadline = Date.now() + 2000;
   const tasks = records.map(t => {
     const core = ['closed', 'failed'].includes(t.state) ? null : terminal(t.terminal);
     const active = activePolicyRefusal(t);
@@ -5591,7 +5652,9 @@ function cmdStatus(args) {
       ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
       ...(t.autoReview ? { autoReview: true, reviewWatch: t.reviewWatch ?? null } : {}),
       ...(t.autoFix ? { autoFix: t.autoFix } : {}),
-      ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t) };
+      ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t),
+      // Bounded: 250 ms per task and 2 s per command; a partial walk is a lower bound.
+      taskFolder: taskFolderUsage(taskDir(h, t.id), Math.min(Date.now() + 250, statusDeadline)) };
   });
   // A closed task whose copy still waits to be returned is not hidden: --all lists it with its
   // holders, and plain status (which is about unfinished work) says how many there are.
@@ -5607,10 +5670,248 @@ function cmdStatus(args) {
   // A workflow task's stage is what its last report said it is; GitHub is not asked here.
   const stageOf = t => (!t.stage ? '' : t.stage === 'plan' && t.state === 'reported' ? ' (plan awaiting approval)' : ` (${t.stage})`);
   for (const t of tasks) console.log(`${t.id}\t${t.state}${stageOf(t)}\t${t.kind}/${t.launch?.label ?? t.agent}${t.fallbacks.length ? ` (after ${t.fallbacks.map(f => f.from).join(', ')})` : ''}\t${t.project}\t${t.terminal ?? '-'}${t.core ? ` (${t.core.status ?? t.core.state}${t.core.status === 'error' ? `; told to continue ${t.continuations} ${t.continuations === 1 ? 'time' : 'times'}` : ''})` : ''}\t${formatDuration(t.elapsedSeconds)}${t.pr ? `\t${t.pr}` : ''}${t.error ? `\t${t.error}` : ''}${t.reviewVerdict?.needsReview ? '\tneeds another review' : ''}${t.copyToReturn ? `\tworking copy still to be returned, ${t.copyToReturn.pending ? `waits: ${t.copyToReturn.pending}${t.copyToReturn.heldBy ? `; held by ${t.copyToReturn.heldBy}` : ''}` : t.copyToReturn.heldBy ? `held by ${t.copyToReturn.heldBy}` : t.copyToReturn.kept ? `waits: ${t.copyToReturn.kept} (crew finish ${t.id} --force discards it)` : t.copyToReturn.free ? 'free now (returned at the next crew start or finish)' : 'Core did not say who holds it'}` : ''}`);
+  for (const t of tasks) if (t.taskFolder.warning) console.log(taskFolderLine(t.id, t.taskFolder));
   for (const t of tasks) if (t.policyRefusal?.active) console.log(`${t.id}: ${t.needsPerson ? 'needs a person' : 'notice sent; awaiting report'} - ${refusalLine(t.policyRefusal)}`);
   for (const t of tasks) if (t.context.usage !== null || t.handover) console.log(`${t.id}: context ${t.context.usage === null ? 'unknown' : `${t.context.usage}%`}, limit ${t.context.limit}%${t.handover ? `; handover ${t.handover.state}: ${eventLine(t.handover.reason)}` : ''}`);
   if (waiting) console.log(`${waiting} working ${waiting === 1 ? 'copy' : 'copies'} of finished tasks still to be returned (crew status --all)`);
 }
+// --- task folders: records only ------------------------------------------------
+// Logical bytes and files below one entry, without following links or reading
+// contents. A deadline stops the walk early: the result is then a lower bound.
+const MiB = 1024 * 1024;
+const TASK_FOLDER_WARN = 256 * MiB, EVIDENCE_FILE_CAP = 16 * MiB, EVIDENCE_TASK_CAP = 64 * MiB;
+function measureTree(full, deadline = Infinity) {
+  const result = { bytes: 0, files: 0, complete: true, git: false, error: null, oldest: null, newest: null };
+  const stack = [full];
+  while (stack.length) {
+    if (Date.now() > deadline) { result.complete = false; break; }
+    const at = stack.pop();
+    let stat;
+    try { stat = fs.lstatSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
+    if (stat.isSymbolicLink()) { result.files++; continue; }
+    if (!stat.isDirectory()) {
+      result.files++; result.bytes += stat.size;
+      if (result.oldest === null || stat.mtimeMs < result.oldest) result.oldest = stat.mtimeMs;
+      if (result.newest === null || stat.mtimeMs > result.newest) result.newest = stat.mtimeMs;
+      continue;
+    }
+    if (path.basename(at) === '.git' && at !== full) result.git = true;
+    let names;
+    try { names = fs.readdirSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
+    for (const name of names) {
+      if (name === '.git') result.git = true;
+      stack.push(path.join(at, name));
+    }
+  }
+  return result;
+}
+export function formatBytes(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = bytes, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+  return `${unit ? value.toFixed(value >= 10 ? 0 : 1) : value} ${units[unit]}`;
+}
+// Status view of one task folder: totals and the three largest root entries.
+function taskFolderUsage(dir, deadline) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch (error) { return { bytes: null, files: null, complete: false, largest: [], warning: false, error: error.code ?? error.message }; }
+  let bytes = 0, files = 0, complete = true;
+  const sizes = [];
+  for (const name of names) {
+    const m = measureTree(path.join(dir, name), deadline);
+    bytes += m.bytes; files += m.files; complete &&= m.complete;
+    sizes.push({ name, bytes: m.bytes, complete: m.complete });
+  }
+  const largest = sizes.sort((a, b) => b.bytes - a.bytes).slice(0, 3);
+  return { bytes, files, complete, largest, warning: bytes >= TASK_FOLDER_WARN };
+}
+const taskFolderLine = (id, u) => `${id}: task folder ${u.complete ? '' : '>= '}${formatBytes(u.bytes)}${u.complete ? '' : ' (partial)'} (warn at ${formatBytes(TASK_FOLDER_WARN)}): ${u.largest.map(e => `${e.name} ${e.complete ? '' : '>= '}${formatBytes(e.bytes)}`).join(', ')}; temporary output belongs in the copy's .artifacts/, and crew tidy cleans closed folders`;
+
+// --- crew tidy: prune closed task folders back to records ----------------------------
+// A task folder keeps records (what Crew wrote and what the worker reported) and a little
+// evidence. Everything else in a closed task's folder is leftover scratch: builds, clones,
+// package snapshots, test output. Nothing that may be unique work is removed: patches,
+// bundles, anything the report names, Git repositories and anything not fully inspected
+// stay, each with its reason, and every run lists them again.
+const TASK_RECORDS = new Set(['task.json', 'brief.md', 'report.md', 'pull-request.md', 'evidence.json', 'selftest-progress.jsonl']);
+const TASK_PACKET = /^(copy|launch|takeover|fix|review|message)-[^/\\]+\.(json|md)$/;
+const TASK_LOCK = /\.lock$|^\..+\.lock-/;
+const UNIQUE_WORK = /\.(patch|diff|bundle)$/i;
+const EVIDENCE_FILE = /\.(png|jpe?g|gif|webp|svg|bmp|log|txt|md|json|jsonl|html?|csv)$/i;
+const TIDY_INSPECT_MS = 30000;
+// Only a closed task whose worker stop and terminal removal are confirmed is touched.
+function tidyEligible(task) {
+  if (task?.state !== 'closed') return 'not closed';
+  if (task.copyToReturn?.stopPending || task.copyToReturn?.cleanupTerminal) return 'closed, but its worker stop or terminal removal is not confirmed';
+  if (task.terminalLaunches?.some(item => item.late)) return 'closed, but a late launch is not cleaned up yet';
+  return null;
+}
+// The plan for one closed task folder, recomputed from what is there now.
+export function tidyTaskPlan(dir) {
+  const plan = { records: [], evidence: [], kept: [], remove: [], error: null };
+  let names;
+  try { names = fs.readdirSync(dir).sort(); } catch (error) { plan.error = `the folder could not be read (${error.code ?? error.message})`; return plan; }
+  // An unreadable report could name anything: nothing in that folder is removed.
+  let report = '';
+  try { report = fs.readFileSync(path.join(dir, 'report.md'), 'utf8'); } catch (error) {
+    if (error.code !== 'ENOENT') { plan.error = `report.md could not be read (${error.code ?? error.message}), so what it names is unknown`; return plan; }
+  }
+  const deadline = Date.now() + TIDY_INSPECT_MS;
+  let evidenceBytes = 0;
+  for (const name of names) {
+    const full = path.join(dir, name);
+    if (TASK_RECORDS.has(name) || TASK_PACKET.test(name) || TASK_LOCK.test(name)) { plan.records.push({ name }); continue; }
+    let stat;
+    try { stat = fs.lstatSync(full); } catch (error) { plan.kept.push({ name, why: `could not be inspected (${error.code ?? error.message})` }); continue; }
+    // Links are removed, never followed.
+    if (stat.isSymbolicLink()) { plan.remove.push({ name, bytes: 0, files: 1 }); continue; }
+    if (UNIQUE_WORK.test(name)) { plan.kept.push({ name, why: 'patch, diff or Git bundle' }); continue; }
+    if (report.includes(name)) { plan.kept.push({ name, why: 'named in report.md' }); continue; }
+    const m = measureTree(full, deadline);
+    if (m.git) { plan.kept.push({ name, bytes: m.bytes, why: 'contains a Git repository' }); continue; }
+    if (!m.complete) { plan.kept.push({ name, bytes: m.bytes, why: `could not be fully inspected${m.error ? ` (${m.error})` : ''}` }); continue; }
+    const evidence = stat.isDirectory() ? name === 'evidence' : EVIDENCE_FILE.test(name);
+    if (evidence) {
+      if (!stat.isDirectory() && m.bytes > EVIDENCE_FILE_CAP) plan.kept.push({ name, bytes: m.bytes, why: `evidence over the ${formatBytes(EVIDENCE_FILE_CAP)} file cap` });
+      else if (evidenceBytes + m.bytes > EVIDENCE_TASK_CAP) plan.kept.push({ name, bytes: m.bytes, why: `evidence over the ${formatBytes(EVIDENCE_TASK_CAP)} task cap` });
+      else plan.evidence.push({ name, bytes: m.bytes });
+      evidenceBytes += m.bytes;
+      continue;
+    }
+    plan.remove.push({ name, bytes: m.bytes, files: m.files });
+  }
+  return plan;
+}
+// Remove one planned entry and count it only once it is confirmed gone.
+function removeTidyEntry(dir, entry) {
+  const full = path.join(dir, entry.name);
+  try {
+    fs.rmSync(full, { recursive: true, force: true, maxRetries: WINDOWS ? 3 : 0 });
+    try { fs.lstatSync(full); return { ...entry, error: 'still present after removal' }; } catch (error) { if (error.code !== 'ENOENT') return { ...entry, error: error.code ?? error.message }; }
+    return { ...entry, gone: true };
+  } catch (error) { return { ...entry, error: error.code ?? error.message }; }
+}
+const tidyNames = (entries, limit = 4) => `${entries.slice(0, limit).map(e => e.bytes ? `${e.name} ${formatBytes(e.bytes)}` : e.name).join(', ')}${entries.length > limit ? `, ${entries.length - limit} more` : ''}`;
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+function tidyTaskFolders(h, apply, log = console.log) {
+  let names = [];
+  try { names = fs.readdirSync(h.tasks).sort(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const notTasks = [], leftAlone = [];
+  let freed = 0, changed = 0, failures = 0;
+  log(`task folders (${apply ? 'apply' : 'dry run'}):`);
+  for (const id of names) {
+    const dir = path.join(h.tasks, id);
+    let isDir = false;
+    try { isDir = fs.lstatSync(dir).isDirectory(); } catch { /* Gone meanwhile. */ }
+    if (!isDir) continue;
+    const task = validId(id) ? readJson(taskFile(h, id)) : null;
+    if (!task || task.id !== id) { notTasks.push(id); continue; }
+    const why = tidyEligible(task);
+    if (why) { leftAlone.push(`${id} (${why})`); continue; }
+    let plan = tidyTaskPlan(dir), results = null;
+    if (apply && plan.remove.length) {
+      // Recheck under the task lock and recompute from the folder as it is now.
+      try {
+        results = lockedTaskTransaction(h, id, current => {
+          const again = tidyEligible(current);
+          if (again) return again;
+          plan = tidyTaskPlan(dir);
+          return plan.remove.map(entry => removeTidyEntry(dir, entry));
+        });
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error;
+        log(`  ${id}: ${error.message}; nothing was removed`); failures++; continue;
+      }
+      if (typeof results === 'string') { leftAlone.push(`${id} (${results})`); continue; }
+    }
+    if (plan.error) { log(`  ${id}: ${plan.error}; nothing was removed`); failures++; continue; }
+    const kept = plan.kept.length ? `; keeps ${plan.kept.map(e => `${e.name} (${e.why})`).join(', ')}` : '';
+    const records = `${plural(plan.records.length, 'record')}${plan.evidence.length ? ` and ${plural(plan.evidence.length, 'evidence file')}` : ''}`;
+    if (!plan.remove.length) {
+      if (plan.kept.length) log(`  ${id}: nothing to remove${kept}`);
+      continue;
+    }
+    if (!results) {
+      const bytes = plan.remove.reduce((sum, e) => sum + e.bytes, 0);
+      freed += bytes; changed++;
+      log(`  ${id}: would remove ${plural(plan.remove.length, 'entry', 'entries')}, about ${formatBytes(bytes)} (${tidyNames(plan.remove)}); keeps ${records}${kept}`);
+      continue;
+    }
+    const gone = results.filter(r => r.gone), failed = results.filter(r => r.error);
+    const bytes = gone.reduce((sum, e) => sum + e.bytes, 0);
+    freed += bytes; changed += gone.length ? 1 : 0; failures += failed.length;
+    log(`  ${id}: removed ${plural(gone.length, 'entry', 'entries')}, about ${formatBytes(bytes)}${gone.length ? ` (${tidyNames(gone)})` : ''}; kept ${records}${kept}`);
+    for (const f of failed) log(`  ${id}: could not remove ${f.name} (${f.error}); the next crew tidy --apply tries again`);
+  }
+  if (leftAlone.length) log(`  left alone: ${leftAlone.join(', ')}`);
+  if (notTasks.length) log(`  not task folders, left alone: ${notTasks.join(', ')}`);
+  log(changed ? `  ${apply ? 'freed' : 'would free'} about ${formatBytes(freed)} in ${plural(changed, 'task folder')}${apply ? '' : '; crew tidy --apply removes it'}` : '  nothing to remove');
+  for (const name of ['.lavish', 'kept']) {
+    const full = path.join(h.coordinator, name);
+    if (!fs.existsSync(full)) continue;
+    const m = measureTree(full, Date.now() + 5000);
+    const day = ms => ms === null ? '-' : new Date(ms).toISOString().slice(0, 10);
+    log(`  coordinator/${name}: ${m.complete ? '' : '>= '}${formatBytes(m.bytes)} in ${plural(m.files, 'file')}, oldest ${day(m.oldest)}, newest ${day(m.newest)}; listed only, never deleted by crew tidy`);
+  }
+  return { freed, changed, failures };
+}
+// Worktree cleanup belongs to the delivery workflow: crew only relays `delivery cleanup`
+// for each delivery project. Apply waits while a task of that project still holds a copy,
+// because delivery cannot know which copies a worker still uses.
+function tidyDelivery(h, apply, log = console.log) {
+  let failures = 0;
+  const tasks = allTasks(h), tools = projectTools();
+  for (const [name, project] of Object.entries(h.config.projects)) {
+    let kind;
+    try { kind = projectDelivery(project, tools); } catch (error) { kind = { error: error.message }; }
+    if (kind.error) { log(`delivery cleanup for ${name}: skipped, its kind could not be read (${kind.error})`); continue; }
+    if (kind.kind !== 'workflow') continue;
+    if (!tools.delivery) { log(`delivery cleanup for ${name}: skipped, the delivery command is not installed`); continue; }
+    // Projects registered under several names share copies: match by repository, not name.
+    const store = projectObjectStore(project.path);
+    const sameRepository = t => t.project === name || (h.config.projects[t.project]?.path && projectObjectStore(h.config.projects[t.project].path) === store);
+    const holders = tasks.filter(t => (t.state !== 'closed' || t.copyToReturn) && sameRepository(t)).map(t => t.id);
+    const applyHere = apply && !holders.length;
+    if (apply && holders.length) log(`delivery cleanup for ${name}: preview only, apply skipped while ${holders.join(', ')} still ${holders.length === 1 ? 'holds a copy' : 'hold copies'}`);
+    else log(`delivery cleanup${applyHere ? ' --apply' : ''} for ${name}:`);
+    const r = runTool('delivery', ['cleanup', ...(applyHere ? ['--apply'] : [])], { cwd: project.path, env: { ...process.env, ...projectGithubEnvironment(project) }, timeout: 600000 });
+    const said = `${r?.stdout ?? ''}${r?.stderr ?? ''}`.replace(/\s+$/, '');
+    for (const line of said ? said.split(/\r?\n/) : []) log(`  ${line}`);
+    if (!r || r.error || r.code !== 0) { failures++; log(`  delivery cleanup for ${name} failed${r?.error ? ` (${r.error.message})` : r ? ` (exit ${r.code})` : ''}`); }
+  }
+  return { failures };
+}
+function runTidy(h, { apply, taskFolders = false, log = console.log }) {
+  const folders = tidyTaskFolders(h, apply, log);
+  const delivery = taskFolders ? { failures: 0 } : tidyDelivery(h, apply, log);
+  return { failures: folders.failures + delivery.failures };
+}
+// One cheap line for crew start: closed task folders with entries tidy may remove.
+function tidyHint(h) {
+  let names = [];
+  try { names = fs.readdirSync(h.tasks); } catch { return null; }
+  const deadline = Date.now() + 1000;
+  let folders = 0;
+  for (const id of names) {
+    if (Date.now() > deadline) break;
+    const task = validId(id) ? readJson(taskFile(h, id)) : null;
+    if (!task || task.id !== id || tidyEligible(task)) continue;
+    let entries = [];
+    try { entries = fs.readdirSync(taskDir(h, id)); } catch { continue; }
+    if (entries.some(name => !TASK_RECORDS.has(name) && !TASK_PACKET.test(name) && !TASK_LOCK.test(name) && !UNIQUE_WORK.test(name) && !EVIDENCE_FILE.test(name) && name !== 'evidence')) folders++;
+  }
+  return folders ? `${plural(folders, 'closed task folder')} ${folders === 1 ? 'holds' : 'hold'} more than records; preview with crew tidy (crew end tidies them)` : null;
+}
+function cmdTidy(args) {
+  const known = ['--apply', '--task-folders'];
+  const unknown = args.find(a => !known.includes(a));
+  if (unknown) refuse(`Usage: crew tidy [--task-folders] [--apply] (unknown: ${unknown})`, 2);
+  const h = home(), apply = args.includes('--apply');
+  if (apply) requireOwner(h, 'tidy this home');
+  const result = runTidy(h, { apply, taskFolders: args.includes('--task-folders') });
+  if (result.failures) process.exitCode = 1;
+}
+
 // Where a postponed copy stands now, asked of Core: { worktree, since, heldBy, free }.
 function copyWaiting(task) {
   const holders = fs.existsSync(task.worktree) ? otherTerminalsIn(task.worktree, task.terminal) : [];
@@ -5621,7 +5922,7 @@ function copyWaiting(task) {
   return { worktree: task.worktree, since: task.copyToReturn.since ?? null, why, heldBy: holders?.length ? describeHolders(holders, task.worktree) : null, kept: kept?.text ?? null, pending, free: why === 'free' };
 }
 
-const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus,
+const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus, tidy: cmdTidy,
   home: cmdHome, tools: cmdTools, backlog: cmdBacklog, show: cmdShow, tell: cmdTell, review: cmdReview, land: cmdLand, fix: cmdFix, agents: cmdAgents, relaunch: cmdRelaunch, selfrepair: cmdSelfmerge, selfmerge: cmdSelfmerge, update: cmdUpdate, rollback: cmdRollback };
 const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew init [folder]                       create a crew home (default ~/.crew)
@@ -5663,6 +5964,11 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       context: recognized current status usage/limit and handover facts; fleet stays minimal; status never renews workers
       policyRefusal/needsPerson: passive exact refusal facts; console escapes controls, JSON retains raw text; status never sends notices
       owner wait renews strictly above context-limit in the same copy; busy dirty work defers, unknown evidence never launches a writer
+  crew tidy [--task-folders] [--apply]     preview pruning closed task folders to records; --apply (owner) removes
+      then relays delivery cleanup [--apply] per delivery project (apply skipped while its copies are held);
+      --task-folders skips that; crew end runs crew tidy --apply before releasing the home
+      keeps records, evidence (16 MiB/file, 64 MiB/task), patches, bundles, Git repositories, what report.md names
+      and anything not fully inspected, each with its reason; coordinator/.lavish and kept are listed, never deleted
   crew stop <id> [--force]                 ask the worker to leave
   crew keep <id>                          opt this task out of automatic finish
   crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later
