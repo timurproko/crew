@@ -96,19 +96,32 @@ fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
 fs.writeFileSync(fake, `
 import fs from 'node:fs';
 const file = ${JSON.stringify(world)}, lock = file + '.transaction', deadline = Date.now() + 10000;
+// Windows can briefly retain handles to a just-read file or removed directory.
+// Keep fixture sharing errors out of simulated Core evidence. Persistent errors
+// still fail the call, and the complete read-modify-write lock remains held.
+const sharing = operation => {
+  const until = Date.now() + 1000;
+  for (;;) {
+    try { return operation(); }
+    catch (error) {
+      if (!['EACCES', 'EPERM', 'EBUSY'].includes(error.code) || Date.now() >= until) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+    }
+  }
+};
 // Atomic rename protects readers, not read-modify-write transactions. Every Core
 // invocation (including get/read) serializes its complete world transaction.
 for (;;) {
-  try { fs.mkdirSync(lock); break; }
+  try { sharing(() => fs.mkdirSync(lock)); break; }
   catch (error) { if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5); }
 }
 let released = false;
-const release = () => { if (!released) { released = true; fs.rmdirSync(lock); } };
+const release = () => { if (!released) { sharing(() => fs.rmdirSync(lock)); released = true; } };
 process.once?.('exit', release); // native process.exit; VM exits unwind the finally below
 try {
-const w = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
+const w = JSON.parse(sharing(() => fs.readFileSync(file, 'utf8'))), a = process.argv.slice(2);
 // Polling tests read concurrently: publish complete fake-Core worlds atomically.
-w.log.push(a); const save = () => { const temp = file + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(w)); fs.renameSync(temp, file); };
+w.log.push(a); const save = () => { const temp = file + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(w)); sharing(() => fs.renameSync(temp, file)); };
 // Optional adoption model for placement tests only; it is not native Herdr evidence.
 const adopt = (address, labels) => {
   if (!w.spaces) return;
@@ -270,13 +283,20 @@ try {
 };
 gapTests['fake-core-transport'] = () => {
   const before = fs.readFileSync(world, 'utf8'), script = path.join(root, 'core-parity.mjs');
+  const faults = path.join(root, 'core-sharing.cjs'), faultLog = path.join(root, 'core-sharing.jsonl');
+  fs.writeFileSync(faults, `const fs=require('node:fs'), world=${JSON.stringify(world)}, seen=new Set();
+for(const [method,code] of [['mkdirSync','EACCES'],['readFileSync','EBUSY'],['renameSync','EPERM'],['rmdirSync','EBUSY']]){
+ const original=fs[method];fs[method]=function(...args){const file=method==='renameSync'?args[1]:args[0];
+ if((file===world||file===world+'.transaction')&&(!seen.has(method)||process.env.TEST_CORE_SHARING_PERSISTENT==='1')){seen.add(method);fs.appendFileSync(${JSON.stringify(faultLog)},JSON.stringify({method,code})+'\\n');throw Object.assign(Error('injected Windows sharing violation'),{code});}
+ return original.apply(this,args);};}
+`);
   fs.writeFileSync(script, `import {spawnSync} from 'node:child_process';
-const commands=[['run','--cwd','fixture','--label','crew.task=parity'],['get','--json','t1'],['read','t1'],['send','t1','message'],['label','t1','crew.pr=proof'],['ls','--json'],['kill','t1'],['rm','t1'],['get','--json','missing']];
+const commands=process.argv.includes('--failed-sharing')?[['ls','--json']]:[['run','--cwd','fixture','--label','crew.task=parity'],['get','--json','t1'],['read','t1'],['send','t1','message'],['label','t1','crew.pr=proof'],['ls','--json'],['kill','t1'],['rm','t1'],['get','--json','missing']];
 const results=commands.map(args=>{const r=spawnSync(process.execPath,[${JSON.stringify(fake)},...args],{encoding:'utf8'});return {code:r.status,out:r.stdout,err:r.stderr,inProcess:r.pid===process.pid};});console.log(JSON.stringify(results));`);
   try {
-    const run = native => {
+    const run = (native, sharingFaults = false, persistent = false) => {
       fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
-      const r = spawnSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: fakeCoreOptions(''), TEST_FAKE_CORE_PROCESS: native ? '1' : '' } });
+      const r = spawnSync(process.execPath, [script, ...(persistent ? ['--failed-sharing'] : [])], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: fakeCoreOptions(sharingFaults ? `--require ${JSON.stringify(faults)}` : ''), TEST_FAKE_CORE_PROCESS: native ? '1' : '', TEST_CORE_SHARING_PERSISTENT: persistent ? '1' : '' } });
       assert.equal(r.status, 0, r.stderr); return { results: JSON.parse(r.stdout), world: readWorld() };
     };
     const fast = run(false), native = run(true);
@@ -284,6 +304,20 @@ const results=commands.map(args=>{const r=spawnSync(process.execPath,[${JSON.str
     const protocol = r => r.results.map(({ inProcess, ...entry }) => entry);
     assert.deepEqual(protocol(fast), protocol(native), 'Same fake protocol, statuses, output and writes without process-startup variance');
     assert.deepEqual(fast.world, native.world);
+    for (const nativeMode of [false, true]) {
+      fs.writeFileSync(faultLog, '');
+      const recovered = run(nativeMode, true);
+      assert.deepEqual(protocol(recovered), protocol(fast), 'Transient sharing errors must not become unknown Core evidence');
+      assert.deepEqual(recovered.world, fast.world, 'Retries preserve each complete transaction without lost or duplicated calls');
+      const methods = fs.readFileSync(faultLog, 'utf8').trim().split('\n').map(line => JSON.parse(line).method);
+      assert.deepEqual([...new Set(methods)].sort(), ['mkdirSync', 'readFileSync', 'renameSync', 'rmdirSync'].sort());
+      const unavailable = run(nativeMode, true, true);
+      assert.equal(unavailable.results.length, 1);
+      assert.equal(unavailable.results[0].code, 1, 'Persistent sharing errors still fail closed after bounded retries');
+      assert.equal(unavailable.results[0].out, '');
+      assert.match(unavailable.results[0].err, /injected Windows sharing violation/);
+      assert.deepEqual(unavailable.world, { seq: 0, terminals: {}, log: [] });
+    }
   } finally { fs.writeFileSync(world, before); }
 };
 
@@ -4591,10 +4625,19 @@ gapTests['context-saved-policy'] = () => {
 gapTests['context-concurrent-waits'] = async () => {
   const f = contextFixture('context-concurrent-waits'), task = f.spawn('concurrent', ['--agent', 'pi']); f.high(task);
   const before = readWorld().log.filter(a => a[0] === 'run').length;
-  const options = { terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
+  // Reproduce a Windows delete-pending/sharing race in the fixture's directory
+  // lock on the post-stop inventory, without making real Core uncertainty safe.
+  const script = path.join(f.dir, 'inventory-sharing.mjs'), injected = path.join(f.dir, 'inventory-sharing.injected');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync, mkdir=fs.mkdirSync; let afterRemove=false, inventory=false, fault=false;
+fs.mkdirSync=function(file,...args){if(inventory&&!fault&&file===${JSON.stringify(world + '.transaction')}){fault=true;fs.writeFileSync(${JSON.stringify(injected)},'EACCES');throw Object.assign(Error('injected Windows sharing violation'),{code:'EACCES'});}return mkdir.call(this,file,...args);};
+cp.spawnSync=function(command,args,options){const core=command===process.execPath&&args[0]===${JSON.stringify(fake)};inventory=core&&afterRemove&&args[1]==='ls';try{const result=original(command,args,options);if(core&&args[1]==='rm'&&result.status===0)afterRemove=true;return result;}finally{inventory=false;}};
+syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  const options = { script, terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
   const one = projectProcess(f, ['wait', task.id, '--timeout', '3'], options), two = projectProcess(f, ['wait', task.id, '--timeout', '3'], options);
   const results = await Promise.all([one.result, two.result]);
   for (const result of results) assert.ok([0, 124].includes(result.code), result.out);
+  assert.equal(fs.readFileSync(injected, 'utf8'), 'EACCES', 'Post-stop inventory exercised the fixture sharing race');
   assert.equal(f.task(task.id).contextRenewals.length, 1);
   assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before + 1, 'Concurrent owners never launch two replacement writers');
 };

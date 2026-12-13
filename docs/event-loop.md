@@ -183,7 +183,11 @@ refusal is active.
 
 The fake Core serializes complete world read-modify-write transactions (including get/read),
 not just atomic file replacement, so concurrent fixture readers cannot undo a confirmed
-kill/removal. This strengthens the fixture without weakening production stop guards.
+kill/removal. Its directory-lock acquisition/release, snapshot read and atomic replacement
+retry transient Windows sharing errors for at most one second per operation, retaining the
+transaction lock throughout reads/writes. Persistent errors still fail closed. Fault-injection
+checks cover both native and in-process transport and the post-stop concurrent-wait inventory.
+This strengthens the fixture without weakening production stop guards.
 
 ## Required CI for automatic fixes
 
