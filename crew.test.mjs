@@ -5728,12 +5728,12 @@ const {main} = await import(${JSON.stringify(new URL('./crew.mjs', import.meta.u
   let r = legacy(['status']); assert.equal(r.code, 0, r.out);
   assert.equal(r.out.trim(), expectedText('combined'));
   r = legacy(['status', '--json']); assert.equal(r.code, 0, r.out);
-  const originalBytes = r.out, original = JSON.parse(r.out);
+  const originalBytes = r.out.replace(/,"taskFolder":\{[^{}]*\[[^\]]*\][^{}]*\}/g, ''), original = JSON.parse(r.out);
   assert.deepEqual(Object.keys(original), ['home', 'owner', 'tasks', 'copiesToReturn']);
   assert.deepEqual(original.owner, { terminal: owner, live: true, mine: false });
   assert.deepEqual(original.tasks.map(t => t.id), ['draft', 'scout']);
   assert.deepEqual(Object.keys(original.tasks[0]), ['id', 'state', 'kind', 'agent', 'launch', 'standby', 'standbyStatus', 'fallbacks', 'project', 'terminal',
-    'core', 'nudges', 'continuations', 'recovery', 'context', 'handover', 'contextRenewals', 'policyRefusal', 'policyRefusals', 'needsPerson', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding']);
+    'core', 'nudges', 'continuations', 'recovery', 'context', 'handover', 'contextRenewals', 'policyRefusal', 'policyRefusals', 'needsPerson', 'report', 'pr', 'error', 'elapsedSeconds', 'deliveryKind', 'reviewRound', 'lastFinding', 'taskFolder']);
   assert.deepEqual(original.tasks[0].context, { usage: null, limit: 100 });
   assert.equal(original.tasks[0].handover, null); assert.deepEqual(original.tasks[0].contextRenewals, []);
   assert.equal(original.tasks[0].policyRefusal, null); assert.deepEqual(original.tasks[0].policyRefusals, []); assert.equal(original.tasks[0].needsPerson, false);
@@ -5742,21 +5742,23 @@ const {main} = await import(${JSON.stringify(new URL('./crew.mjs', import.meta.u
   assert.deepEqual(JSON.parse(r.out).tasks.map(t => t.id), ['closed', 'draft', 'scout']);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.log, 'utf8')), [], 'all ordinary status forms make zero Git/GitHub reads here');
   const variants = [['status'], ['status', '--all'], ['status', '--json'], ['status', '--all', '--json']];
-  const beforeFacts = variants.map(a => legacy(a).out);
+  // Task-folder sizes follow the task record, which observation caching legitimately grows.
+  const facts = out => out.replace(/,"taskFolder":\{"bytes":\d+,"files":\d+,"complete":true,"largest":\[[^\]]*\],"warning":false\}/g, '');
+  const beforeFacts = variants.map(a => facts(legacy(a).out));
   r = f.call(['status', '--all', '--json', '--discover-prs'], reader); assert.equal(r.code, 0, r.out);
-  const enhancedBytes = r.out;
+  const enhancedBytes = facts(r.out);
   const enhanced = JSON.parse(r.out); assert.deepEqual(enhanced.owner, original.owner);
   assert.deepEqual(enhanced.tasks.map(t => t.id), ['closed', 'draft', 'scout']);
   assert.equal(enhanced.tasks[0].prDiscovery.source, 'recorded', 'recorded closed task needs no surviving copy');
   assert.equal(enhanced.tasks[1].prDiscovery.source, 'github'); assert.equal(enhanced.tasks[2].prDiscovery.status, 'none');
   assert.equal(JSON.parse(fs.readFileSync(f.log, 'utf8')).length, 2, 'only the unrecorded ship has repo/head requests');
-  assert.deepEqual(variants.map(a => legacy(a).out), beforeFacts, 'all legacy forms remain byte-identical after observation caching');
-  assert.equal(f.call(['status', '--all', '--json', '--discover-prs'], reader).out, enhancedBytes, 'discovery output remains byte-identical too');
+  assert.deepEqual(variants.map(a => facts(legacy(a).out)), beforeFacts, 'all legacy forms remain byte-identical after observation caching');
+  assert.equal(facts(f.call(['status', '--all', '--json', '--discover-prs'], reader).out), enhancedBytes, 'discovery output remains byte-identical too');
   const changed = crew(['config', 'worker-space', '--set-local', 'per-project', '--home', f.home, '--json'], { cwd: f.home });
   assert.equal(changed.code, 0, changed.out);
   assert.equal(legacy(['status']).out.trim(), expectedText('per-project'));
-  assert.equal(legacy(['status', '--json']).out, originalBytes, 'Mode changes only plain status, not legacy JSON bytes');
-  assert.equal(f.call(['status', '--all', '--json', '--discover-prs'], reader).out, enhancedBytes, 'Mode cannot change discovery JSON bytes');
+  assert.equal(facts(legacy(['status', '--json']).out), originalBytes, 'Mode changes only plain status, not legacy JSON bytes');
+  assert.equal(facts(f.call(['status', '--all', '--json', '--discover-prs'], reader).out), enhancedBytes, 'Mode cannot change discovery JSON bytes');
 };
 
 // Snapshot all authority/prose/Git bytes. Only the separate PR observation is
@@ -7769,6 +7771,28 @@ gapTests['tidy-plain-scratch-ignored'] = () => {
   // A second copy finds the ignore already in place and adds no duplicate entry.
   f.spawn('again', ['--agent', 'pi', '--kind', 'ship']);
   assert.equal(fs.readFileSync(path.join(f.repo, '.git', 'info', 'exclude'), 'utf8').match(/^\/\.artifacts\/$/gm).length, 1);
+};
+
+// Status measures task folders within a budget and warns at 256 MiB with the largest entries.
+gapTests['tidy-status-size'] = () => {
+  const f = gapFixture('tidy-status-size', { CREW_NO_QUOTA: '1' }), t = f.spawn('heavy', ['--agent', 'pi']);
+  const dir = path.join(f.home, 'tasks', t.id);
+  let r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  let usage = JSON.parse(r.out).tasks.find(x => x.id === t.id).taskFolder;
+  assert.equal(usage.complete, true); assert.equal(usage.warning, false); assert.ok(usage.bytes > 0 && usage.files >= 2, JSON.stringify(usage));
+  r = f.call(['status']); assert.equal(r.code, 0, r.out); assert.ok(!/task folder/.test(r.out), r.out);
+  // A sparse 300 MiB file is cheap to create and counts its logical size.
+  fs.mkdirSync(path.join(dir, 'native-build', 'deep'), { recursive: true });
+  const fd = fs.openSync(path.join(dir, 'native-build', 'deep', 'blob.bin'), 'w'); fs.ftruncateSync(fd, 300 * 1024 * 1024); fs.closeSync(fd);
+  fs.writeFileSync(path.join(dir, 'proof.png'), 'x'.repeat(2048));
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.out);
+  usage = JSON.parse(r.out).tasks.find(x => x.id === t.id).taskFolder;
+  assert.equal(usage.warning, true); assert.equal(usage.largest[0].name, 'native-build'); assert.equal(usage.largest.length, 3);
+  assert.ok(usage.bytes >= 300 * 1024 * 1024);
+  r = f.call(['status']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /heavy: task folder 30\d MiB \(warn at 256 MiB\): native-build 300 MiB, .*copy's \.artifacts\//);
+  r = f.call(['status', '--json', '--view', 'fleet']); assert.equal(r.code, 0, r.out);
+  assert.ok(!r.out.includes('taskFolder'), 'Fleet view stays minimal');
 };
 
 let testFailure;

@@ -3,11 +3,11 @@
 Reduced scope; see [tidy-plan.md](tidy-plan.md). One task group per PR outcome, in order.
 
 ## 1. Records-only task folders
-- [ ] Replace the brief's task-folder output exception with the records-only rule and `.artifacts/` scratch.
-- [ ] Add the same rule to the coordinator rules; gap `tidy-brief-records`.
+- [x] Replace the brief's task-folder output exception with the records-only rule and `.artifacts/` scratch.
+- [x] Add the same rule to the coordinator rules; gap `tidy-brief-records`.
 
 ## 2. Size guard in status
-- [ ] Bounded task-folder measurement; JSON `taskFolder`; plain warning at 256 MiB; gap `tidy-status-size`.
+- [x] Bounded task-folder measurement; JSON `taskFolder`; plain warning at 256 MiB; gap `tidy-status-size`.
 
 ## 3. `crew tidy` prunes closed task folders
 - [ ] Classification, dry run, owner-only apply under the task lock, per-task summary, coordinator listing;

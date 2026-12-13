@@ -5598,6 +5598,7 @@ function cmdStatus(args) {
   const known = allTasks(h);
   // A non-owner cannot clear stale receipts; it still must not advertise them.
   const records = known.filter(t => (all || t.state !== 'closed') && !(t.copyToReturn && slotReuser(known, t)));
+  const statusDeadline = Date.now() + 2000;
   const tasks = records.map(t => {
     const core = ['closed', 'failed'].includes(t.state) ? null : terminal(t.terminal);
     const active = activePolicyRefusal(t);
@@ -5618,7 +5619,9 @@ function cmdStatus(args) {
       ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
       ...(t.autoReview ? { autoReview: true, reviewWatch: t.reviewWatch ?? null } : {}),
       ...(t.autoFix ? { autoFix: t.autoFix } : {}),
-      ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t) };
+      ...(t.copyToReturn ? { copyToReturn: copyWaiting(t) } : {}), ...taskReviewContext(t),
+      // Bounded: 250 ms per task and 2 s per command; a partial walk is a lower bound.
+      taskFolder: taskFolderUsage(taskDir(h, t.id), Math.min(Date.now() + 250, statusDeadline)) };
   });
   // A closed task whose copy still waits to be returned is not hidden: --all lists it with its
   // holders, and plain status (which is about unfinished work) says how many there are.
@@ -5634,10 +5637,58 @@ function cmdStatus(args) {
   // A workflow task's stage is what its last report said it is; GitHub is not asked here.
   const stageOf = t => (!t.stage ? '' : t.stage === 'plan' && t.state === 'reported' ? ' (plan awaiting approval)' : ` (${t.stage})`);
   for (const t of tasks) console.log(`${t.id}\t${t.state}${stageOf(t)}\t${t.kind}/${t.launch?.label ?? t.agent}${t.fallbacks.length ? ` (after ${t.fallbacks.map(f => f.from).join(', ')})` : ''}\t${t.project}\t${t.terminal ?? '-'}${t.core ? ` (${t.core.status ?? t.core.state}${t.core.status === 'error' ? `; told to continue ${t.continuations} ${t.continuations === 1 ? 'time' : 'times'}` : ''})` : ''}\t${formatDuration(t.elapsedSeconds)}${t.pr ? `\t${t.pr}` : ''}${t.error ? `\t${t.error}` : ''}${t.reviewVerdict?.needsReview ? '\tneeds another review' : ''}${t.copyToReturn ? `\tworking copy still to be returned, ${t.copyToReturn.pending ? `waits: ${t.copyToReturn.pending}${t.copyToReturn.heldBy ? `; held by ${t.copyToReturn.heldBy}` : ''}` : t.copyToReturn.heldBy ? `held by ${t.copyToReturn.heldBy}` : t.copyToReturn.kept ? `waits: ${t.copyToReturn.kept} (crew finish ${t.id} --force discards it)` : t.copyToReturn.free ? 'free now (returned at the next crew start or finish)' : 'Core did not say who holds it'}` : ''}`);
+  for (const t of tasks) if (t.taskFolder.warning) console.log(taskFolderLine(t.id, t.taskFolder));
   for (const t of tasks) if (t.policyRefusal?.active) console.log(`${t.id}: ${t.needsPerson ? 'needs a person' : 'notice sent; awaiting report'} - ${refusalLine(t.policyRefusal)}`);
   for (const t of tasks) if (t.context.usage !== null || t.handover) console.log(`${t.id}: context ${t.context.usage === null ? 'unknown' : `${t.context.usage}%`}, limit ${t.context.limit}%${t.handover ? `; handover ${t.handover.state}: ${eventLine(t.handover.reason)}` : ''}`);
   if (waiting) console.log(`${waiting} working ${waiting === 1 ? 'copy' : 'copies'} of finished tasks still to be returned (crew status --all)`);
 }
+// --- task folders: records only ------------------------------------------------
+// Logical bytes and files below one entry, without following links or reading
+// contents. A deadline stops the walk early: the result is then a lower bound.
+const MiB = 1024 * 1024;
+const TASK_FOLDER_WARN = 256 * MiB, EVIDENCE_FILE_CAP = 16 * MiB, EVIDENCE_TASK_CAP = 64 * MiB;
+function measureTree(full, deadline = Infinity) {
+  const result = { bytes: 0, files: 0, complete: true, git: false, error: null };
+  const stack = [full];
+  while (stack.length) {
+    if (Date.now() > deadline) { result.complete = false; break; }
+    const at = stack.pop();
+    let stat;
+    try { stat = fs.lstatSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
+    if (stat.isSymbolicLink()) { result.files++; continue; }
+    if (!stat.isDirectory()) { result.files++; result.bytes += stat.size; continue; }
+    if (path.basename(at) === '.git' && at !== full) result.git = true;
+    let names;
+    try { names = fs.readdirSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
+    for (const name of names) {
+      if (name === '.git') result.git = true;
+      stack.push(path.join(at, name));
+    }
+  }
+  return result;
+}
+export function formatBytes(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = bytes, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+  return `${unit ? value.toFixed(value >= 10 ? 0 : 1) : value} ${units[unit]}`;
+}
+// Status view of one task folder: totals and the three largest root entries.
+function taskFolderUsage(dir, deadline) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch (error) { return { bytes: null, files: null, complete: false, largest: [], warning: false, error: error.code ?? error.message }; }
+  let bytes = 0, files = 0, complete = true;
+  const sizes = [];
+  for (const name of names) {
+    const m = measureTree(path.join(dir, name), deadline);
+    bytes += m.bytes; files += m.files; complete &&= m.complete;
+    sizes.push({ name, bytes: m.bytes, complete: m.complete });
+  }
+  const largest = sizes.sort((a, b) => b.bytes - a.bytes).slice(0, 3);
+  return { bytes, files, complete, largest, warning: bytes >= TASK_FOLDER_WARN };
+}
+const taskFolderLine = (id, u) => `${id}: task folder ${u.complete ? '' : '>= '}${formatBytes(u.bytes)}${u.complete ? '' : ' (partial)'} (warn at ${formatBytes(TASK_FOLDER_WARN)}): ${u.largest.map(e => `${e.name} ${e.complete ? '' : '>= '}${formatBytes(e.bytes)}`).join(', ')}; temporary output belongs in the copy's .artifacts/, and crew tidy cleans closed folders`;
+
 // Where a postponed copy stands now, asked of Core: { worktree, since, heldBy, free }.
 function copyWaiting(task) {
   const holders = fs.existsSync(task.worktree) ? otherTerminalsIn(task.worktree, task.terminal) : [];
