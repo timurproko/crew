@@ -65,7 +65,7 @@ crew config worker-space --set-local <mode> --home <absolute-home> --json   set 
 crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
     who: [--agent a1|pi|claude] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]
 crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   candidates and quota now, next choice marked
-crew relaunch <id> [who] ["<why>"]       end the current session and hand over working, stopped or failed work; copy stays
+crew relaunch <id> [who] ["<why>"]       end the current session and hand over working, reported, stopped or failed work; copy stays
 crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
 crew status [--all] [--json]             tasks, terminals and elapsed time; JSON also shows delivery kind, standby eligibility and recovery
 crew status --json --discover-prs       opt-in, versioned GitHub read-only PR discovery before workers report
@@ -457,7 +457,9 @@ Claude profile.
   A terminal that actually ended without a report instead fails the task, without hand-over.
   Wait says "needs a person" when nobody else can work, or when the worker asks a question
   or permission, even with candidates left. A spawn with nobody usable gives the reason per candidate.
-  `crew relaunch <id>` accepts working, stopped and failed tasks, not a reported task. It ends
+  `crew relaunch <id>` accepts working, reported, stopped and failed tasks. An explicit owner
+  relaunch can resume an incomplete reported checkpoint without a dummy rework message; automatic
+  recovery never reopens reported tasks. It ends
   the current session even if busy, without an idle test or `--force`; the copy stays. Without
   selection flags it uses the saved list and excludes every tried candidate. A selection flag
   rebuilds the list from current configuration and excludes only the current candidate.
@@ -690,7 +692,9 @@ the following precedence describes legacy registrations without that selection:
   or `CHANGES NEEDED`. An explicit `--agent` overrides a configured review list; the legacy
   defaults above need not choose a different agent from the author.
 - `crew tell <id> "<message>"` pastes a follow-up into the worker's terminal and reopens the
-  task; the worker rewrites its report and runs `crew done` again. Refused when the worker is
+  task. A still-working author commits requested fixes separately and continues the original
+  assignment, reporting only when complete, blocked or out of context. A reported author
+  rewrites its report and runs `crew done` again after addressing the follow-up. Refused when the worker is
   gone or is waiting for a person. Informational messages preserve unchanged head-bound
   approval. Use `--rework` for requested code changes; CHANGES NEEDED implies rework.
 - `crew land <id>` pushes the branch to the project's `origin` and opens a pull request with

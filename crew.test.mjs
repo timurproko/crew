@@ -96,19 +96,32 @@ fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
 fs.writeFileSync(fake, `
 import fs from 'node:fs';
 const file = ${JSON.stringify(world)}, lock = file + '.transaction', deadline = Date.now() + 10000;
+// Windows can briefly retain handles to a just-read file or removed directory.
+// Keep fixture sharing errors out of simulated Core evidence. Persistent errors
+// still fail the call, and the complete read-modify-write lock remains held.
+const sharing = operation => {
+  const until = Date.now() + 1000;
+  for (;;) {
+    try { return operation(); }
+    catch (error) {
+      if (!['EACCES', 'EPERM', 'EBUSY'].includes(error.code) || Date.now() >= until) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+    }
+  }
+};
 // Atomic rename protects readers, not read-modify-write transactions. Every Core
 // invocation (including get/read) serializes its complete world transaction.
 for (;;) {
-  try { fs.mkdirSync(lock); break; }
+  try { sharing(() => fs.mkdirSync(lock)); break; }
   catch (error) { if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5); }
 }
 let released = false;
-const release = () => { if (!released) { released = true; fs.rmdirSync(lock); } };
+const release = () => { if (!released) { sharing(() => fs.rmdirSync(lock)); released = true; } };
 process.once?.('exit', release); // native process.exit; VM exits unwind the finally below
 try {
-const w = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
+const w = JSON.parse(sharing(() => fs.readFileSync(file, 'utf8'))), a = process.argv.slice(2);
 // Polling tests read concurrently: publish complete fake-Core worlds atomically.
-w.log.push(a); const save = () => { const temp = file + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(w)); fs.renameSync(temp, file); };
+w.log.push(a); const save = () => { const temp = file + '.' + process.pid; fs.writeFileSync(temp, JSON.stringify(w)); sharing(() => fs.renameSync(temp, file)); };
 // Optional adoption model for placement tests only; it is not native Herdr evidence.
 const adopt = (address, labels) => {
   if (!w.spaces) return;
@@ -158,7 +171,7 @@ else save();
 // Windows process scheduling, not Crew's protocol, and flakes under concurrent
 // suites. The exact same fake source is used; fixture subprocess hooks still see
 // every spawnSync call. Custom tools and agents remain real child processes.
-const fakeCorePreload = path.join(root, 'fake-core.cjs');
+const fakeCorePreload = path.join(root, 'fake-core.cjs'), fakeCoreErrors = path.join(root, 'fake-core-errors.log');
 fs.writeFileSync(fakeCorePreload, `const cp=require('node:child_process'),fs=require('node:fs'),vm=require('node:vm');
 const original=cp.spawnSync, fake=${JSON.stringify(fake)};
 cp.spawnSync=function(command,args,options={}){
@@ -169,7 +182,7 @@ cp.spawnSync=function(command,args,options={}){
   stdout:{write:value=>{stdout+=text(value);}},stderr:{write:value=>{stderr+=text(value);}},exit:code=>{status=code;throw exit;}};
  try{vm.runInNewContext(fs.readFileSync(fake,'utf8').replace("import fs from 'node:fs';","const fs=require('node:fs');"),
   {require,process:childProcess,console:{log:(...v)=>{stdout+=v.join(' ')+'\\n';},error:(...v)=>{stderr+=v.join(' ')+'\\n';}}},{filename:fake});}
- catch(error){if(error!==exit){status=1;stderr+=error.stack;}}
+ catch(error){if(error!==exit){status=1;stderr+=error.stack;fs.appendFileSync(${JSON.stringify(fakeCoreErrors)},error.stack+'\\n');}}
  const encode=(value,index)=>{const target=options.stdio?.[index];if(typeof target==='number'){fs.writeSync(target,value);return null;}return options.encoding?value:Buffer.from(value);};
  const out=encode(stdout,1),err=encode(stderr,2);
  return {status,signal:null,pid:process.pid,stdout:out,stderr:err,output:[null,out,err]};
@@ -270,13 +283,20 @@ try {
 };
 gapTests['fake-core-transport'] = () => {
   const before = fs.readFileSync(world, 'utf8'), script = path.join(root, 'core-parity.mjs');
+  const faults = path.join(root, 'core-sharing.cjs'), faultLog = path.join(root, 'core-sharing.jsonl');
+  fs.writeFileSync(faults, `const fs=require('node:fs'), world=${JSON.stringify(world)}, seen=new Set();
+for(const [method,code] of [['mkdirSync','EACCES'],['readFileSync','EBUSY'],['renameSync','EPERM'],['rmdirSync','EBUSY']]){
+ const original=fs[method];fs[method]=function(...args){const file=method==='renameSync'?args[1]:args[0];
+ if((file===world||file===world+'.transaction')&&(!seen.has(method)||process.env.TEST_CORE_SHARING_PERSISTENT==='1')){seen.add(method);fs.appendFileSync(${JSON.stringify(faultLog)},JSON.stringify({method,code})+'\\n');throw Object.assign(Error('injected Windows sharing violation'),{code});}
+ return original.apply(this,args);};}
+`);
   fs.writeFileSync(script, `import {spawnSync} from 'node:child_process';
-const commands=[['run','--cwd','fixture','--label','crew.task=parity'],['get','--json','t1'],['read','t1'],['send','t1','message'],['label','t1','crew.pr=proof'],['ls','--json'],['kill','t1'],['rm','t1'],['get','--json','missing']];
+const commands=process.argv.includes('--failed-sharing')?[['ls','--json']]:[['run','--cwd','fixture','--label','crew.task=parity'],['get','--json','t1'],['read','t1'],['send','t1','message'],['label','t1','crew.pr=proof'],['ls','--json'],['kill','t1'],['rm','t1'],['get','--json','missing']];
 const results=commands.map(args=>{const r=spawnSync(process.execPath,[${JSON.stringify(fake)},...args],{encoding:'utf8'});return {code:r.status,out:r.stdout,err:r.stderr,inProcess:r.pid===process.pid};});console.log(JSON.stringify(results));`);
   try {
-    const run = native => {
+    const run = (native, sharingFaults = false, persistent = false) => {
       fs.writeFileSync(world, JSON.stringify({ seq: 0, terminals: {}, log: [] }));
-      const r = spawnSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: fakeCoreOptions(''), TEST_FAKE_CORE_PROCESS: native ? '1' : '' } });
+      const r = spawnSync(process.execPath, [script, ...(persistent ? ['--failed-sharing'] : [])], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: fakeCoreOptions(sharingFaults ? `--require ${JSON.stringify(faults)}` : ''), TEST_FAKE_CORE_PROCESS: native ? '1' : '', TEST_CORE_SHARING_PERSISTENT: persistent ? '1' : '' } });
       assert.equal(r.status, 0, r.stderr); return { results: JSON.parse(r.stdout), world: readWorld() };
     };
     const fast = run(false), native = run(true);
@@ -284,6 +304,20 @@ const results=commands.map(args=>{const r=spawnSync(process.execPath,[${JSON.str
     const protocol = r => r.results.map(({ inProcess, ...entry }) => entry);
     assert.deepEqual(protocol(fast), protocol(native), 'Same fake protocol, statuses, output and writes without process-startup variance');
     assert.deepEqual(fast.world, native.world);
+    for (const nativeMode of [false, true]) {
+      fs.writeFileSync(faultLog, '');
+      const recovered = run(nativeMode, true);
+      assert.deepEqual(protocol(recovered), protocol(fast), 'Transient sharing errors must not become unknown Core evidence');
+      assert.deepEqual(recovered.world, fast.world, 'Retries preserve each complete transaction without lost or duplicated calls');
+      const methods = fs.readFileSync(faultLog, 'utf8').trim().split('\n').map(line => JSON.parse(line).method);
+      assert.deepEqual([...new Set(methods)].sort(), ['mkdirSync', 'readFileSync', 'renameSync', 'rmdirSync'].sort());
+      const unavailable = run(nativeMode, true, true);
+      assert.equal(unavailable.results.length, 1);
+      assert.equal(unavailable.results[0].code, 1, 'Persistent sharing errors still fail closed after bounded retries');
+      assert.equal(unavailable.results[0].out, '');
+      assert.match(unavailable.results[0].err, /injected Windows sharing violation/);
+      assert.deepEqual(unavailable.world, { seq: 0, terminals: {}, log: [] });
+    }
   } finally { fs.writeFileSync(world, before); }
 };
 
@@ -875,12 +909,38 @@ function gapFixture(name, extra = {}) {
   assert.equal(call(['start']).code, 0);
   const taskFile = id => path.join(home, 'tasks', id, 'task.json');
   const task = id => JSON.parse(fs.readFileSync(taskFile(id), 'utf8'));
-  const save = t => fs.writeFileSync(taskFile(t.id), JSON.stringify(t));
+  const save = t => {
+    // Live CLI readers must see an old or new complete record, never a truncated
+    // task. Production publishes atomically too; fixtures must honor that contract.
+    const file = taskFile(t.id), temp = file + `.fixture-${process.pid}.tmp`;
+    try { fs.writeFileSync(temp, JSON.stringify(t)); fs.renameSync(temp, file); }
+    finally { fs.rmSync(temp, { force: true }); }
+  };
   const spawn = (id, flags = []) => { const r = call(['spawn', id, '--project', 'demo', ...flags, 'Count lines.']); assert.equal(r.code, 0, r.out); return task(id); };
   const guest = t => { const w = readWorld(); w.terminals[`guest-${name}`] = { address: `guest-${name}`, state: 'live', labels: {}, cwd: t.worktree }; fs.writeFileSync(world, JSON.stringify(w)); };
   const leave = () => { const w = readWorld(); delete w.terminals[`guest-${name}`]; fs.writeFileSync(world, JSON.stringify(w)); };
   return { dir, home, repo, call, task, save, spawn, guest, leave };
 }
+gapTests['fixture-task-publication'] = () => {
+  const f = gapFixture('fixture-task-publication'), task = f.spawn('visible', ['--agent', 'pi']);
+  const file = path.join(f.home, 'tasks', task.id, 'task.json'), write = fs.writeFileSync;
+  let during;
+  fs.writeFileSync(task.report, 'Complete.');
+  // Read through the real CLI while the fixture's output file is still empty.
+  // Only a private temporary file may be partial; the published task stays valid.
+  fs.writeFileSync = function(target, ...args) {
+    if (target === file || target === file + `.fixture-${process.pid}.tmp`) {
+      write.call(this, target, '');
+      during = f.call(['wait', task.id, '--no-fallback', '--timeout', '0.02']);
+    }
+    return write.call(this, target, ...args);
+  };
+  try { f.save({ ...task, state: 'reported', reported: new Date().toISOString() }); }
+  finally { fs.writeFileSync = write; }
+  assert.equal(during?.code, 124, during?.out);
+  const after = f.call(['wait', task.id, '--no-fallback', '--timeout', '0.02']);
+  assert.equal(after.code, 0, after.out); assert.match(after.out, /Complete\./);
+};
 // Optional-tool inventory and briefs use the same discovery for every agent.
 gapTests['optional-tools-trello'] = () => {
   const f = gapFixture('optional-tools-trello', { CREW_NO_QUOTA: '1' });
@@ -4591,10 +4651,20 @@ gapTests['context-saved-policy'] = () => {
 gapTests['context-concurrent-waits'] = async () => {
   const f = contextFixture('context-concurrent-waits'), task = f.spawn('concurrent', ['--agent', 'pi']); f.high(task);
   const before = readWorld().log.filter(a => a[0] === 'run').length;
-  const options = { terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
+  // Reproduce a Windows delete-pending/sharing race in the fixture's directory
+  // lock on the post-stop inventory, without making real Core uncertainty safe.
+  const script = path.join(f.dir, 'inventory-sharing.mjs'), injected = path.join(f.dir, 'inventory-sharing.injected');
+  fs.writeFileSync(script, `import fs from 'node:fs'; import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync, mkdir=fs.mkdirSync; let afterRemove=false, inventory=false, fault=false;
+fs.mkdirSync=function(file,...args){if(inventory&&!fault&&file===${JSON.stringify(world + '.transaction')}){fault=true;fs.writeFileSync(${JSON.stringify(injected)},'EACCES');throw Object.assign(Error('injected Windows sharing violation'),{code:'EACCES'});}return mkdir.call(this,file,...args);};
+cp.spawnSync=function(command,args,options){const core=command===process.execPath&&args[0]===${JSON.stringify(fake)};inventory=core&&afterRemove&&args[1]==='ls';try{const result=original(command,args,options);if(core&&args[1]==='rm'&&result.status===0)afterRemove=true;return result;}finally{inventory=false;}};
+syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  const options = { script, terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
   const one = projectProcess(f, ['wait', task.id, '--timeout', '3'], options), two = projectProcess(f, ['wait', task.id, '--timeout', '3'], options);
   const results = await Promise.all([one.result, two.result]);
-  for (const result of results) assert.ok([0, 124].includes(result.code), result.out);
+  for (const result of results) assert.ok([0, 124].includes(result.code), result.out
+    + (fs.existsSync(fakeCoreErrors) ? '\nUnexpected fake Core errors:\n' + fs.readFileSync(fakeCoreErrors, 'utf8') : ''));
+  assert.equal(fs.readFileSync(injected, 'utf8'), 'EACCES', 'Post-stop inventory exercised the fixture sharing race');
   assert.equal(f.task(task.id).contextRenewals.length, 1);
   assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before + 1, 'Concurrent owners never launch two replacement writers');
 };
@@ -7128,6 +7198,100 @@ gapTests['auto-fix-handovers'] = () => {
   fresh.wait(); assert.equal(fresh.sends().length, 0); assert.equal(fresh.task('ship').autoFix.failedRounds, budget);
 };
 
+gapTests['auto-fix-prepared-renewal'] = () => {
+  const f = autoFixFixture('prepared-renewal'), review = f.start().task;
+  f.done(review, 'CHANGES NEEDED\nBLOCKING code.js: fix the behavior.');
+  const author = f.task('ship'); f.save({ ...author, state: 'working' });
+  fs.writeFileSync(path.join(author.worktree, 'unfinished.txt'), 'retain uncommitted implementation');
+  setTerminal(author.terminal, { status: { state: 'blocked', app: 'pi', msg: 'Need permission' } });
+  let r = f.wait(); assert.equal(r.code, 7, r.out);
+  const before = f.task('ship'), action = before.autoFix.action;
+  assert.equal(action.status, 'prepared'); assert.equal(f.sends().length, 0);
+  setTerminal(author.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' } });
+  // This scenario specifically needs renewal while delivery is still PREPARED.
+  // Make the first recovery check due deterministically: a fast first iteration
+  // may otherwise deliver the fix event before the normal 10ms check interval.
+  const script = path.join(f.dir, 'prepared-renewal-due.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs';
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});
+const read=fs.readFileSync, time=Date.now;let elapsed=0;
+Date.now=()=>time()+elapsed;
+fs.readFileSync=function(file,...args){const result=read.call(this,file,...args);if(file===${JSON.stringify(path.join(f.home, 'tasks', 'ship', 'task.json'))})elapsed=100;return result;};
+await main(process.argv.slice(2));`);
+  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' }, script);
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
+  const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
+  assert.deepEqual(after.autoFix.action, action, 'The prepared obligation survives renewal before the next observation');
+  r = f.wait(); assert.equal(r.code, 0, r.out); assert.equal(f.task('ship').autoFix.action.status, 'delivered');
+  assert.deepEqual(after.autoFix.obligation, before.autoFix.obligation); assert.equal(after.autoFix.failedRounds, 1);
+  assert.equal(fs.readFileSync(path.join(after.worktree, 'unfinished.txt'), 'utf8'), 'retain uncommitted implementation');
+  const packet = fs.readFileSync(after.handover.brief, 'utf8');
+  assert.ok(packet.includes(action.packet)); assert.match(packet, /unfinished.txt/); assert.match(packet, /prepared/);
+  const sends = () => readWorld().log.filter(a => a[0] === 'send' && [before.terminal, after.terminal].includes(a[1]));
+  assert.equal(sends().length, 1); assert.equal(sends()[0][1], after.terminal);
+  assert.match(sends()[0][2], /Commit the fix separately, then continue the original task/);
+  assert.match(fs.readFileSync(action.packet, 'utf8'), /Commit the fix separately, then continue the original task/);
+  f.wait(); assert.equal(sends().length, 1, 'Prepared action is delivered once, to the renewed worker');
+};
+
+gapTests['auto-fix-uncertain-renewal'] = () => {
+  const f = autoFixFixture('uncertain-renewal'), review = f.start().task;
+  f.done(review, 'CHANGES NEEDED\nBLOCKING code.js: fix the behavior.');
+  setTerminal(f.ship.terminal, { sendError: true });
+  let r = f.wait(); assert.equal(r.code, 7, r.out);
+  const before = f.task('ship'), action = before.autoFix.action;
+  assert.equal(action.status, 'uncertain'); assert.equal(f.sends().length, 1);
+  fs.writeFileSync(path.join(before.worktree, 'unfinished.txt'), 'retain progress after ambiguous send');
+  setTerminal(before.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' }, sendError: false });
+  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' });
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /combined fix requested/);
+  const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
+  assert.deepEqual(after.autoFix.action, action); assert.deepEqual(after.autoFix.obligation, before.autoFix.obligation);
+  assert.equal(after.autoFix.failedRounds, 1); assert.deepEqual(after.coordinatorMessages, before.coordinatorMessages);
+  assert.equal(after.coordinatorMessages[0].delivery, 'unconfirmed');
+  assert.equal(fs.readFileSync(path.join(after.worktree, 'unfinished.txt'), 'utf8'), 'retain progress after ambiguous send');
+  const packet = fs.readFileSync(after.handover.brief, 'utf8');
+  assert.ok(packet.includes(action.packet)); assert.ok(packet.includes(before.coordinatorMessages[0].text));
+  assert.match(packet, /uncertain/); assert.match(packet, /unconfirmed/);
+  f.wait();
+  assert.equal(readWorld().log.filter(a => a[0] === 'send' && [before.terminal, after.terminal].includes(a[1])).length, 1,
+    'Renewal preserves the single ambiguous attempt; never blindly duplicate delivery');
+};
+
+gapTests['tell-working-continuation'] = () => {
+  const f = reviewLabelsFixture('tell-working-continuation'), ship = f.parent();
+  f.save({ ...ship, state: 'working' });
+  let r = f.call(['tell', ship.id, '--rework', 'BLOCKING: repair the implemented checkpoint.']);
+  assert.equal(r.code, 0, r.out);
+  let text = f.task(ship.id).coordinatorMessages.at(-1).text;
+  assert.match(text, /Commit the fix separately, then continue the original task/);
+  assert.match(text, /Report only when the task is complete, blocked or out of context/);
+  assert.doesNotMatch(text, /When you have dealt with it/);
+  r = f.call(['tell', ship.id, 'Also preserve the new requirement.']); assert.equal(r.code, 0, r.out);
+  assert.match(f.task(ship.id).coordinatorMessages.at(-1).text, /Apply this update and continue the original task/);
+  f.save({ ...f.task(ship.id), state: 'reported' });
+  r = f.call(['tell', ship.id, '--rework', 'Repair the completed result.']); assert.equal(r.code, 0, r.out);
+  text = f.task(ship.id).coordinatorMessages.at(-1).text;
+  assert.match(text, /When you have dealt with it/); assert.match(text, /again and stop/);
+};
+
+gapTests['relaunch-reported-checkpoint'] = () => {
+  const f = reviewLabelsFixture('relaunch-reported-checkpoint'), ship = f.parent('ship', {}, 'Checkpoint: outcome is not complete; continue implementation.');
+  const report = fs.readFileSync(ship.report, 'utf8');
+  fs.writeFileSync(path.join(ship.worktree, 'unfinished.txt'), 'checkpoint work');
+  const r = f.call(['relaunch', ship.id, '--agent', 'a1', '--model', 'openai-codex/checkpoint', 'Continue the incomplete outcome.']);
+  assert.equal(r.code, 0, r.out);
+  const after = f.task(ship.id); assert.equal(after.state, 'working'); assert.notEqual(after.terminal, ship.terminal);
+  assert.equal(after.worktree, ship.worktree); assert.equal(after.tells, undefined, 'No dummy rework message is required');
+  assert.equal(fs.readFileSync(ship.report, 'utf8'), report);
+  assert.equal(fs.readFileSync(path.join(ship.worktree, 'unfinished.txt'), 'utf8'), 'checkpoint work');
+  const launch = readWorld().log.filter(a => a[0] === 'run').at(-1).join(' ');
+  assert.ok(launch.includes(ship.report)); assert.ok(launch.includes('continue from there instead of starting again'));
+  f.save({ ...after, state: 'closed' });
+  assert.equal(f.call(['relaunch', ship.id, '--agent', 'pi']).code, 2, 'Closed work cannot be reopened');
+};
+
 gapTests['auto-combined-fix'] = () => {
   // Review first: no split request while CI is pending; first failure is one obligation.
   const f = autoFixFixture('review-first'), first = f.start().task; f.ci('pending');
@@ -7169,6 +7333,57 @@ gapTests['auto-combined-fix'] = () => {
   assert.equal(g.task('ship').reviewVerdict.verdict, 'APPROVE');
   const green = autoFixFixture('followup'), approved = green.start().task;
   green.done(approved, 'APPROVE\nFOLLOW-UP docs.md: backlog only.'); green.wait(); assert.equal(green.sends().length, 0);
+};
+
+gapTests['auto-fix-missing-ci'] = () => {
+  for (const draft of [true, false]) {
+    const f = autoFixFixture(`missing-ci-${draft}`), reviewer = f.start().task;
+    // Draft-only workflows may never produce the required context. An unreadable
+    // producer must stay unavailable, not become a fabricated green CI result.
+    f.control({ draft, checks: [], ...(draft ? { requiredChecks: [{ context: 'CI required' }] } : {}) });
+    f.done(reviewer, 'CHANGES NEEDED\nBLOCKING code.js: fix this behavior.\nFOLLOW-UP docs.md: separate work.');
+    let r = f.wait(); assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /combined fix requested at/);
+    assert.equal(f.sends().length, 1, 'missing CI must not strand blocking review findings');
+    const saved = f.task('ship');
+    assert.equal(saved.autoFix.ci.state, draft ? 'unavailable' : 'pending');
+    const packet = fs.readFileSync(saved.autoFix.action.packet, 'utf8');
+    assert.match(packet, /BLOCKING code.js: fix this behavior/);
+    assert.match(packet, /FOLLOW-UP docs.md: separate work/);
+    assert.match(packet, /## Failed required CI\n\nnone/);
+    assert.ok(packet.includes(`Required CI: ${saved.autoFix.ci.state}`));
+    assert.equal(saved.autoFix.lastReadiness, undefined, 'review-only rework never certifies CI');
+    f.wait(); f.ci('failure'); f.wait(); assert.equal(f.sends().length, 1, 'later CI cannot duplicate the source-head fix');
+  }
+  const partial = autoFixFixture('missing-ci-partial'), failedReview = partial.start().task;
+  partial.ci('failure'); partial.control({ requiredChecks: [...partial.control().requiredChecks, { context: 'not-created', app: 42 }] });
+  partial.done(failedReview, 'CHANGES NEEDED\nBLOCKING code.js: broken.');
+  let r = partial.wait(); assert.equal(r.code, 0, r.out); assert.equal(partial.sends().length, 1);
+  assert.match(fs.readFileSync(partial.task('ship').autoFix.action.packet, 'utf8'), /suite: https:\/\/checks.test\/2/,
+    'verified failures join review findings even while another required context is absent');
+  const stale = autoFixFixture('missing-ci-stale'), reviewer = stale.start().task;
+  stale.control({ checks: [] }); stale.done(reviewer, 'CHANGES NEEDED\nBLOCKING code.js: stale finding.');
+  stale.control({ moveAfterChecks: 'b'.repeat(40) }); stale.wait();
+  assert.equal(stale.sends().length, 0, 'review-only fallback still validates the current PR head');
+};
+
+gapTests['required-ci-unavailable-once'] = () => {
+  const f = autoFixFixture('unavailable-once'), reviewer = f.start().task;
+  f.control({ draft: true, requiredChecks: [{ context: 'CI required' }], checks: [] });
+  f.done(reviewer, 'APPROVE\nFOLLOW-UP docs.md: separate work.');
+  let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI unavailable at/);
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /required CI unavailable/);
+  // The unavailable reason can change as different reads fail. It is still one
+  // unavailable notice per head, even across a temporary recovery and restart.
+  f.control({ requiredDenied: true }); r = f.wait();
+  assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /required CI unavailable/);
+  f.control({ requiredDenied: false }); f.ci(); f.wait();
+  f.control({ requiredDenied: true }); r = f.wait();
+  assert.doesNotMatch(r.out, /required CI unavailable/);
+  assert.match(r.out, /notice withdrawn/);
+  f.push('next-unavailable'); r = f.wait();
+  assert.match(r.out, /required CI unavailable at/);
+  assert.equal(f.sends().length, 0, 'unknown CI plus approval alone cannot request a fix');
 };
 
 gapTests['auto-fix-delivery'] = async () => {
