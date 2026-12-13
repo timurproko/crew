@@ -7187,7 +7187,10 @@ gapTests['auto-fix-handovers'] = () => {
   assert.equal(action.status, 'delivered'); assert.equal(before.coordinatorMessages.length, 1);
   assert.equal(before.coordinatorMessages[0].automaticAction, action.id); assert.equal(before.coordinatorMessages[0].delivery, 'sent');
   setTerminal(before.terminal, { status: { state: 'working', app: 'pi', msg: 'Context: 101% used' } });
-  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' }); assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
+  // The first iteration may observe auto-review and required CI (about 2s of
+  // fake gh reads on Windows) before the recovery check is due; the window must
+  // also hold the renewal itself. wait returns as soon as the handover lands.
+  r = f.call(['wait', 'ship', '--timeout', '15'], { CREW_RECOVERY_SECONDS: '0' }); assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
   const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
   assert.deepEqual(after.autoFix.action, action); assert.equal(after.autoFix.failedRounds, 1); assert.equal(after.autoFix.enabled, true);
   assert.deepEqual(after.coordinatorMessages, before.coordinatorMessages);
@@ -7256,7 +7259,8 @@ gapTests['auto-fix-uncertain-renewal'] = () => {
   assert.equal(action.status, 'uncertain'); assert.equal(f.sends().length, 1);
   fs.writeFileSync(path.join(before.worktree, 'unfinished.txt'), 'retain progress after ambiguous send');
   setTerminal(before.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' }, sendError: false });
-  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' });
+  // Same window as auto-fix-handovers: one observation pass plus the renewal.
+  r = f.call(['wait', 'ship', '--timeout', '15'], { CREW_RECOVERY_SECONDS: '0' });
   assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
   r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /combined fix requested/);
   const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
