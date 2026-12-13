@@ -3791,7 +3791,8 @@ function indexLockReason(folder, { clearStale = false } = {}) {
       try { stat = fs.lstatSync(lock); } catch { /* No lock. */ }
       const boot = Date.now() - os.uptime() * 1000;
       if (stat?.isFile() && stat.size === 0 && stat.mtimeMs < boot) {
-        try { fs.unlinkSync(lock); console.log(`removed an empty Git index.lock left before the last boot at ${slash(lock)}`); }
+        // stderr: callers such as status --json keep stdout for their document.
+        try { fs.unlinkSync(lock); console.error(`removed an empty Git index.lock left before the last boot at ${slash(lock)}`); }
         catch (error) { if (error.code !== 'ENOENT') return `Git index.lock at ${slash(lock)} is empty and older than the last boot, but could not be removed (${error.code ?? error.message}); nothing was removed`; }
       }
     }
@@ -5743,9 +5744,12 @@ function tidyEligible(task) {
 export function tidyTaskPlan(dir) {
   const plan = { records: [], evidence: [], kept: [], remove: [], error: null };
   let names;
-  try { names = fs.readdirSync(dir).sort(); } catch (error) { plan.error = error.code ?? error.message; return plan; }
+  try { names = fs.readdirSync(dir).sort(); } catch (error) { plan.error = `the folder could not be read (${error.code ?? error.message})`; return plan; }
+  // An unreadable report could name anything: nothing in that folder is removed.
   let report = '';
-  try { report = fs.readFileSync(path.join(dir, 'report.md'), 'utf8'); } catch { /* No report names nothing. */ }
+  try { report = fs.readFileSync(path.join(dir, 'report.md'), 'utf8'); } catch (error) {
+    if (error.code !== 'ENOENT') { plan.error = `report.md could not be read (${error.code ?? error.message}), so what it names is unknown`; return plan; }
+  }
   const deadline = Date.now() + TIDY_INSPECT_MS;
   let evidenceBytes = 0;
   for (const name of names) {
@@ -5814,7 +5818,7 @@ function tidyTaskFolders(h, apply, log = console.log) {
       }
       if (typeof results === 'string') { leftAlone.push(`${id} (${results})`); continue; }
     }
-    if (plan.error) { log(`  ${id}: could not be read (${plan.error}); nothing was removed`); failures++; continue; }
+    if (plan.error) { log(`  ${id}: ${plan.error}; nothing was removed`); failures++; continue; }
     const kept = plan.kept.length ? `; keeps ${plan.kept.map(e => `${e.name} (${e.why})`).join(', ')}` : '';
     const records = `${plural(plan.records.length, 'record')}${plan.evidence.length ? ` and ${plural(plan.evidence.length, 'evidence file')}` : ''}`;
     if (!plan.remove.length) {
@@ -5857,7 +5861,10 @@ function tidyDelivery(h, apply, log = console.log) {
     if (kind.error) { log(`delivery cleanup for ${name}: skipped, its kind could not be read (${kind.error})`); continue; }
     if (kind.kind !== 'workflow') continue;
     if (!tools.delivery) { log(`delivery cleanup for ${name}: skipped, the delivery command is not installed`); continue; }
-    const holders = tasks.filter(t => t.project === name && (t.state !== 'closed' || t.copyToReturn)).map(t => t.id);
+    // Projects registered under several names share copies: match by repository, not name.
+    const store = projectObjectStore(project.path);
+    const sameRepository = t => t.project === name || (h.config.projects[t.project]?.path && projectObjectStore(h.config.projects[t.project].path) === store);
+    const holders = tasks.filter(t => (t.state !== 'closed' || t.copyToReturn) && sameRepository(t)).map(t => t.id);
     const applyHere = apply && !holders.length;
     if (apply && holders.length) log(`delivery cleanup for ${name}: preview only, apply skipped while ${holders.join(', ')} still ${holders.length === 1 ? 'holds a copy' : 'hold copies'}`);
     else log(`delivery cleanup${applyHere ? ' --apply' : ''} for ${name}:`);

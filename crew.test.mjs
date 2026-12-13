@@ -7833,6 +7833,15 @@ gapTests['tidy-task-folder-prune'] = () => {
   r = f.call(['tidy']); assert.equal(r.code, 0, r.out);
   assert.match(r.out, /old: nothing to remove; keeps .*fix\.patch/); assert.match(r.out, /nothing to remove\n/);
   assert.equal(f.call(['tidy', '--bogus']).code, 2);
+  // A report that exists but cannot be read protects everything in its folder.
+  fs.mkdirSync(at('scratch-build')); fs.writeFileSync(at('scratch-build', 'o.obj'), 'o');
+  const hook = path.join(f.dir, 'unreadable-report.cjs');
+  fs.writeFileSync(hook, `const fs=require('node:fs'),path=require('node:path'),orig=fs.readFileSync;
+fs.readFileSync=function(file,...a){if(path.resolve(String(file))===${JSON.stringify(path.resolve(at('report.md')))})throw Object.assign(new Error('denied'),{code:'EACCES'});return orig.call(this,file,...a);};
+require('node:module').syncBuiltinESMExports();`);
+  r = f.call(['tidy', '--task-folders', '--apply'], { NODE_OPTIONS: `--require ${JSON.stringify(hook)}` });
+  assert.equal(r.code, 1, r.out); assert.match(r.out, /old: report\.md could not be read \(EACCES\).*nothing was removed/);
+  for (const name of ['scratch-build', 'results.zip']) assert.ok(fs.existsSync(at(name)), `unreadable report keeps ${name}`);
 };
 
 // Tidy relays delivery cleanup for delivery projects only, previews while copies are held,
@@ -7857,6 +7866,16 @@ process.exit(Number(process.env.FAKE_DELIVERY_EXIT ?? 0));`);
   assert.match(r.out, /delivery cleanup for deliv: preview only, apply skipped while held still holds a copy/);
   assert.deepEqual(calls().at(-1).args, ['cleanup']);
   r = f.call(['tidy', '--apply', '--task-folders'], env); assert.equal(calls().length, 2, 'Task folders only');
+  // Another registration of the same repository holds copies for this one too.
+  r = f.call(['project', 'add', 'alias', f.repo, '--workflow', 'delivery'], env); assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify({ ...record, project: 'alias' }));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv: preview only, apply skipped while held still holds a copy/);
+  assert.match(r.out, /delivery cleanup for alias: preview only/);
+  assert.deepEqual(calls().slice(2).map(c => c.args), [['cleanup'], ['cleanup']], 'No apply while an alias holds a copy');
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify(record));
+  r = f.call(['project', 'remove', 'alias'], env); assert.equal(r.code, 0, r.out);
+  fs.writeFileSync(log, '');
   fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify({ ...record, state: 'closed', closed: new Date().toISOString() }));
   fs.mkdirSync(path.join(held, 'node_modules'));
   r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
@@ -7884,6 +7903,15 @@ gapTests['tidy-stale-index-lock'] = () => {
   r = f.call(['start']); assert.equal(r.code, 0, r.out);
   assert.match(r.out, /removed an empty Git index\.lock left before the last boot/);
   assert.ok(!fs.existsSync(lock)); assert.ok(!f.task(t.id).copyToReturn, r.out); assert.ok(!fs.existsSync(t.worktree));
+  // The notice goes to stderr: an owning status --json that returns a copy keeps its stdout parseable.
+  const reviewer = f.spawn('reviewer', ['--agent', 'pi']);
+  fs.writeFileSync(reviewer.report, 'APPROVE\n');
+  f.save({ ...reviewer, state: 'reported', reviews: 'parent', terminal: 'gone-reviewer', reported: new Date().toISOString() });
+  const reviewLock = path.join(git('-C', reviewer.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  fs.writeFileSync(reviewLock, ''); fs.utimesSync(reviewLock, new Date('2000-01-01'), new Date('2000-01-01'));
+  r = f.call(['status', '--json']); assert.equal(r.code, 0, r.err);
+  assert.doesNotThrow(() => JSON.parse(r.stdout), r.stdout);
+  assert.match(r.err, /removed an empty Git index\.lock left before the last boot/); assert.ok(!fs.existsSync(reviewLock));
 };
 // A folder under tasks/ without task.json no longer blocks spawning; an invalid record still does.
 gapTests['tidy-non-task-folder'] = () => {
