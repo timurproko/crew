@@ -2307,6 +2307,13 @@ const result=spawnSync('git',['-C',${JSON.stringify(f.repo)},'worktree','remove'
   } finally { fs.writeFileSync(world, original); }
 };
 
+// Releasing a held gate leaves an empty folder for a moment. A waiting contender
+// may reclaim it (rmdir) or, on Linux, claim it by renaming onto the empty folder,
+// so the folder may already be gone or owned by that contender.
+function releaseHeldGate(lock, token) {
+  fs.unlinkSync(path.join(lock, token));
+  try { fs.rmdirSync(lock); } catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
+}
 gapTests['restart-gate-retry'] = async () => {
   const original = fs.readFileSync(world, 'utf8');
   try {
@@ -2328,10 +2335,10 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
       try {
         await until(() => fs.existsSync(ready) || pending.child.exitCode !== null);
         assert.ok(fs.existsSync(ready), `${action} must retry beyond its old contention deadline`);
-        fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock);
+        releaseHeldGate(lock, token);
         const result = await pending.result; assert.equal(result.code, 0, result.out);
       } finally {
-        if (fs.existsSync(path.join(lock, token))) { fs.unlinkSync(path.join(lock, token)); fs.rmdirSync(lock); }
+        if (fs.existsSync(path.join(lock, token))) releaseHeldGate(lock, token);
         await pending.result;
       }
     }
