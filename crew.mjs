@@ -1066,7 +1066,13 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   \`hc read <terminal> --lines 80\`, then either spawn a fresh worker or tell the person.
 - If Crew says \`review labels are not being written\`, pass that warning and its reason to the person once; do not silently treat missing labels as approval.
 - \`crew project list\` shows the projects you may use. Ask before adding one.
-- When you are done for the session, run \`crew end\`.
+- Task folders under \`tasks/\` hold records only: brief, report, Crew packets and a few named proof
+  files. Never tell a worker to put temporary output there; it goes in the copy's ignored
+  \`.artifacts/\` folder. \`crew tidy\` previews leftovers in closed task folders and
+  \`crew tidy --apply\` removes them; it keeps unique work and over-cap evidence and says why.
+  Coordinator \`.lavish\` and \`kept\` material is listed, never removed by Crew.
+- When you are done for the session, run \`crew end\`. It runs \`crew tidy --apply\` first and
+  then releases the home.
 
 ## Tools
 \`crew tools\` shows which of these are installed on this machine. Use the ones that are; none
@@ -1985,6 +1991,9 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
   } catch { /* the backlog never stops the work */ }
 }
 
+// Task folders are records only; scratch lives in the copy's ignored .artifacts/,
+// the delivery workflow's scratch folder, which a returned copy discards as build output.
+const RECORDS_ONLY = folder => `Your crew task folder \`${folder}\` holds records only: your report, Crew packets and a few named proof files (pictures, logs, patches). Temporary files, comparison clones, builds, package snapshots and test output go in this copy's ignored \`.artifacts/\` folder, never in the task folder or anywhere else; never commit \`.artifacts/\`.`;
 export function briefText({ id, kind, task, worktree, project, report, tools = [], gate = null, gateSkip = [], workflow = false, branch = null, autoFix = null }) {
   const skip = gateSkip.length ? ` --skip ${gateSkip.join(',')}` : '', watched = !gateSkip.includes('ci');
   const hints = TOOLS.filter(t => t.brief && tools.includes(t.id)).map(t => `- ${t.brief}`);
@@ -1992,7 +2001,7 @@ export function briefText({ id, kind, task, worktree, project, report, tools = [
     `# Task ${id} (${kind})`, '', task.trim(), '',
     '## Rules',
     `- Work only inside \`${worktree}\`. It is your own copy of the project \`${project}\`; nobody else uses it.`,
-    `- Output exception: keep proof pictures and scratch outside the working copy, in your crew task folder \`${slash(path.dirname(report))}\`. This folder is allowed for reports and disposable output, not project edits.`,
+    `- ${RECORDS_ONLY(slash(path.dirname(report)))}`,
     '- Stop every disposable app instance or server you started before writing your report and running `crew done`.',
     ...(kind === 'scout'
       ? ['- This is a read-only investigation: do not change project files, commit, push or open a pull request.']

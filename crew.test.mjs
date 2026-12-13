@@ -46,7 +46,7 @@ assert.match(briefText({ id: 't1', kind: 'ship', task: 'x', worktree: 'W', proje
 {
   const ship = { id: 't1', kind: 'ship', task: 'x', worktree: 'W', project: 'p', report: 'R' };
   const ends = '- Run only targeted tests for what you touched, where useful, and list commands/results in your report. Do not run the full local test suite. Push through the project publication path, then report at once; do not wait for CI or the delivery bot. CI and review run in parallel, and the coordinator will combine failures and BLOCKING findings into one fix round.\n- When you are finished, write your result to `R` in Markdown, with the answer in the first lines.\n- Then run `crew done t1` and stop. Do not start any other work.\n- If you cannot finish, write what blocked you to the same file and still run the command.\n';
-  const start = '# Task t1 (ship)\n\nx\n\n## Rules\n- Work only inside `W`. It is your own copy of the project `p`; nobody else uses it.\n- Output exception: keep proof pictures and scratch outside the working copy, in your crew task folder `.`. This folder is allowed for reports and disposable output, not project edits.\n- Stop every disposable app instance or server you started before writing your report and running `crew done`.\n';
+  const start = '# Task t1 (ship)\n\nx\n\n## Rules\n- Work only inside `W`. It is your own copy of the project `p`; nobody else uses it.\n- Your crew task folder `.` holds records only: your report, Crew packets and a few named proof files (pictures, logs, patches). Temporary files, comparison clones, builds, package snapshots and test output go in this copy\'s ignored `.artifacts/` folder, never in the task folder or anywhere else; never commit `.artifacts/`.\n- Stop every disposable app instance or server you started before writing your report and running `crew done`.\n';
   assert.equal(briefText(ship), `${start}- Make your changes on the branch already checked out here, commit and push them. Do not open or merge a pull request yourself; crew land handles its publication.\n${ends}`);
   const gated = `${start}- Make your changes on the branch already checked out here and commit them.\n- This project is delivered through the no-mistakes gate, which reviews, tests, pushes and opens the pull request itself. After committing, run \`no-mistakes axi run --yes --intent-file I --skip ci\` here and do what it prints (\`no-mistakes axi --help\`) until it reports an outcome. A wait that runs out is not a failure: run the same command again to go on. Do not push or open a pull request any other way.\n- The gate ends when the pull request is open. Its checks are not watched here: the person reads them on the pull request.\n- Put the pull request link the gate gives you in the first lines of your report. If the gate stops on something only a person can decide, say exactly what in the report.\n${ends}`;
   assert.equal(briefText({ ...ship, gate: 'I', gateSkip: ['ci'] }), gated);
@@ -59,7 +59,8 @@ assert.match(briefText({ id: 't1', kind: 'ship', task: 'x', worktree: 'W', proje
 
 for (const options of [{ kind: 'scout' }, { kind: 'ship' }, { kind: 'ship', workflow: true }, { kind: 'ship', gate: 'intent' }]) {
   const text = briefText({ id: 'hygiene', task: 'Work or review.', worktree: '/copies/work', project: 'demo', report: '/crew/tasks/hygiene/report.md', ...options });
-  assert.match(text, /Output exception:.*proof pictures and scratch outside the working copy.*`\/crew\/tasks\/hygiene`/);
+  assert.match(text, /task folder `\/crew\/tasks\/hygiene` holds records only.*ignored `\.artifacts\/` folder, never in the task folder/);
+  assert.ok(!/Output exception|disposable output/.test(text), text);
   assert.match(text, /Stop every disposable app instance or server you started before writing your report/);
 }
 
@@ -7735,6 +7736,18 @@ gapTests['review-label-failures'] = () => {
   assert.equal(f.calls().slice(n).filter(c => c.method === 'DELETE').length, 1); assert.equal(f.calls().slice(n).filter(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')).length, 0, 'Failed removal must not add a conflicting verdict');
   f.control({ addDenied: false, enabled: 'true', labels: ['unrelated', f.approved, f.changes] }); f.parent('old-verdict'); const failedSwap = f.start('old-verdict'); assert.equal(f.warnings(failedSwap.result).length, 1); assert.equal(failedSwap.task.state, 'working');
   f.control({ removeDenied: false }); n = f.calls().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.calls().length, n, 'No retry after failure');
+};
+
+// Task folders are records only: briefs and coordinator rules send scratch to the copy's .artifacts/.
+gapTests['tidy-brief-records'] = () => {
+  const f = gapFixture('tidy-brief-records', { CREW_NO_QUOTA: '1' }), t = f.spawn('records', ['--agent', 'pi']);
+  const text = fs.readFileSync(path.join(f.home, 'tasks', t.id, 'brief.md'), 'utf8');
+  assert.ok(text.includes(`Your crew task folder \`${slash(path.join(f.home, 'tasks', t.id))}\` holds records only`), text);
+  assert.match(text, /ignored `\.artifacts\/` folder, never in the task folder/);
+  assert.ok(!/Output exception|disposable output/.test(text), text);
+  const rules = fs.readFileSync(path.join(f.home, 'coordinator', 'AGENTS.md'), 'utf8');
+  assert.match(rules, /Task folders under `tasks\/` hold records only/);
+  assert.match(rules, /`crew tidy --apply` removes them/);
 };
 
 let testFailure;
