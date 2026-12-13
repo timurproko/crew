@@ -55,6 +55,14 @@ export function requiredCiTests() {
   duplicate.s.nodes.push({ ...duplicate.node(duplicate.s.checks[1]), isRequired: false }); assert.equal(duplicate.run().state, 'green');
   const rule = fixture({ classic: null, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'suite', integration_id: 42 }] } }] });
   assert.equal(rule.run().state, 'green');
+  for (const binding of [{}, { integration_id: null }, { integration_id: -1 }, { integration_id: 42 }]) {
+    rule.s.rules[0].parameters.required_status_checks = [{ context: 'suite', ...binding }];
+    assert.equal(rule.run().state, 'green', JSON.stringify(binding));
+  }
+  for (const integration_id of [0, '42', {}, 99]) {
+    rule.s.rules[0].parameters.required_status_checks = [{ context: 'suite', integration_id }];
+    assert.equal(rule.run().state, 'unavailable', 'Invalid or mismatched bindings must still fail closed');
+  }
   for (const patch of [{ denied: true }, { incomplete: true }, { graphHead: 'b'.repeat(40) }, { moved: true }, { empty: true }, { classic: undefined }, { rules: Array(100).fill({ type: 'required_status_checks', parameters: { required_status_checks: [] } }) }, { rules: [{ type: 'workflows' }] }]) assert.equal(fixture(patch).run().state, 'unavailable', JSON.stringify(patch));
   assert.equal(fixture({ classic: null, nodes: [], checks: [], empty: true }).run().state, 'none');
   assert.equal(fixture({ classic: null }).run().state, 'unavailable', 'requiredness conflicts with apparent empty policy');

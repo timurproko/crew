@@ -198,7 +198,8 @@ the test must establish renewal-before-delivery rather than depend on machine sp
 New opt-ins additionally save `autoFix.enabled=true`; older auto-review records stay review-only
 without migration. Their required-CI reader uses project-account-aware GraphQL requiredness and
 classic producer bindings plus effective branch rules, exact-head check runs and legacy statuses.
-Latest attempts must agree across the snapshots. A rollup may retain superseded required
+An omitted or null ruleset `integration_id` means any producer; explicit bindings still require
+that producer. Latest attempts must agree across the snapshots. A rollup may retain superseded required
 CheckRuns: only the newest verified run within the same name/producer group is compared with
 REST, while the current GraphQL run must still be required and match its identity/result.
 A newer optional or missing attempt cannot borrow an older required success; duplicate names
@@ -207,10 +208,15 @@ this evaluation; GitHub's required check semantics accept completed skipped/neut
 States are `green`, `failed`, `pending`, `none` (positively zero requirements), or `unavailable`.
 Empty rollups alone do not prove zero policy. Denied evidence, producer/attempt mismatches,
 incomplete pagination, required-workflow rules without workflow identity evidence and budget
-exhaustion remain unavailable. Reads share a ten-second deadline with two-second requests and
-at most five pages per REST source; large GraphQL rollups defer rather than guess.
+exhaustion remain unavailable. Each admitted snapshot gets a ten-second local evidence deadline
+with two-second requests and at most five pages per REST source; the fleet's separate ten-second
+admission window stops new observations, not reads already admitted. Review polling and earlier
+tasks do not spend a later snapshot's budget. Local time-budget exhaustion is not GitHub quota
+exhaustion. Large GraphQL rollups defer rather than guess.
 An unavailable notice is emitted at most once per verified PR/head, even if its diagnostic
-changes or evidence briefly recovers; a new head can emit its own notice. CI facts still refresh.
+changes or evidence briefly recovers; a new head can emit its own notice. Failures before PR
+verification use the last observed identity only to deduplicate notices, never as current CI
+evidence; without an observed head they share one unknown-head outage receipt. CI facts still refresh.
 Status never polls CI or runs this controller; saved autoFix facts are additive in full JSON,
 and fleet v1 remains unchanged.
 
