@@ -7795,6 +7795,46 @@ gapTests['tidy-status-size'] = () => {
   assert.ok(!r.out.includes('taskFolder'), 'Fleet view stays minimal');
 };
 
+// Tidy previews closed task folders, and with --apply (owner only) prunes them to records,
+// keeping unique work and over-cap evidence with named reasons; others are left alone.
+gapTests['tidy-task-folder-prune'] = () => {
+  const f = gapFixture('tidy-task-folder-prune', { CREW_NO_QUOTA: '1' });
+  const old = f.spawn('old', ['--agent', 'pi']), busy = f.spawn('busy', ['--agent', 'pi']);
+  const dir = path.join(f.home, 'tasks', old.id), at = (...p) => path.join(dir, ...p);
+  f.save({ ...old, state: 'closed', closed: new Date().toISOString() });
+  fs.writeFileSync(old.report, 'Done. The archive results.zip holds the measurements.\n');
+  fs.mkdirSync(at('native-build', 'deep'), { recursive: true });
+  const fd = fs.openSync(at('native-build', 'deep', 'blob.bin'), 'w'); fs.ftruncateSync(fd, 40 * 1024 * 1024); fs.closeSync(fd);
+  fs.mkdirSync(at('node_modules', 'pkg'), { recursive: true }); fs.writeFileSync(at('node_modules', 'pkg', 'index.js'), 'x');
+  fs.writeFileSync(at('proof.png'), 'png'); fs.mkdirSync(at('evidence')); fs.writeFileSync(at('evidence', 'run.log'), 'ok');
+  const big = fs.openSync(at('big.log'), 'w'); fs.ftruncateSync(big, 20 * 1024 * 1024); fs.closeSync(big);
+  fs.writeFileSync(at('fix.patch'), 'diff'); fs.writeFileSync(at('results.zip'), 'zip');
+  fs.mkdirSync(at('clone', '.git'), { recursive: true }); fs.writeFileSync(at('clone', 'a.c'), 'int a;');
+  fs.mkdirSync(at('.task.json.lock-abc')); fs.writeFileSync(at('review-1.md'), 'packet');
+  fs.mkdirSync(path.join(f.home, 'tasks', busy.id, 'scratch')); fs.writeFileSync(path.join(f.home, 'tasks', busy.id, 'scratch', 'x.bin'), 'x');
+  fs.mkdirSync(path.join(f.home, 'tasks', 'stray')); fs.writeFileSync(path.join(f.home, 'tasks', 'stray', 'x.bin'), 'x');
+  fs.mkdirSync(path.join(f.home, 'coordinator', '.lavish', 'page'), { recursive: true }); fs.writeFileSync(path.join(f.home, 'coordinator', '.lavish', 'page', 'a.html'), '<p>');
+  const present = ['native-build', 'node_modules', 'proof.png', 'evidence', 'big.log', 'fix.patch', 'results.zip', 'clone', '.task.json.lock-abc', 'review-1.md', 'task.json', 'brief.md', 'report.md'];
+  let r = f.call(['tidy']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: would remove 2 entries, about 40 MiB \(native-build 40 MiB, node_modules 1 B\)/);
+  for (const why of [/fix\.patch \(patch, diff or Git bundle\)/, /clone \(contains a Git repository\)/, /results\.zip \(named in report\.md\)/, /big\.log \(evidence over the 16 MiB file cap\)/]) assert.match(r.out, why);
+  assert.match(r.out, /left alone: busy \(not closed\)/); assert.match(r.out, /not task folders, left alone: stray/);
+  assert.match(r.out, /coordinator\/\.lavish: 3 B in 1 file, .*never deleted/);
+  for (const name of present) assert.ok(fs.existsSync(at(name)), `dry run keeps ${name}`);
+  r = crew(['tidy', '--apply'], { cwd: f.home, terminal: 'stranger', env: { CREW_NO_QUOTA: '1' } });
+  assert.notEqual(r.code, 0, r.out); assert.ok(fs.existsSync(at('native-build')), 'Apply is owner-only');
+  r = f.call(['tidy', '--task-folders', '--apply']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: removed 2 entries, about 40 MiB/);
+  for (const name of ['native-build', 'node_modules']) assert.ok(!fs.existsSync(at(name)), `apply removes ${name}`);
+  for (const name of present.slice(2)) assert.ok(fs.existsSync(at(name)), `apply keeps ${name}`);
+  assert.ok(fs.existsSync(path.join(f.home, 'tasks', busy.id, 'scratch')) && fs.existsSync(path.join(f.home, 'tasks', 'stray')));
+  assert.ok(fs.existsSync(path.join(f.home, 'coordinator', '.lavish', 'page', 'a.html')));
+  // Every run lists what it keeps again, so nothing is forgotten silently.
+  r = f.call(['tidy']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /old: nothing to remove; keeps .*fix\.patch/); assert.match(r.out, /nothing to remove\n/);
+  assert.equal(f.call(['tidy', '--bogus']).code, 2);
+};
+
 let testFailure;
 try {
   const onlyGaps = process.argv.find(a => a === '--gaps' || a.startsWith('--gaps='));

@@ -10,7 +10,7 @@ Reduced scope; see [tidy-plan.md](tidy-plan.md). One task group per PR outcome, 
 - [x] Bounded task-folder measurement; JSON `taskFolder`; plain warning at 256 MiB; gap `tidy-status-size`.
 
 ## 3. `crew tidy` prunes closed task folders
-- [ ] Classification, dry run, owner-only apply under the task lock, per-task summary, coordinator listing;
+- [x] Classification, dry run, owner-only apply under the task lock, per-task summary, coordinator listing;
       gap `tidy-task-folder-prune`.
 
 ## 4. Delivery delegation and session end

@@ -5648,7 +5648,7 @@ function cmdStatus(args) {
 const MiB = 1024 * 1024;
 const TASK_FOLDER_WARN = 256 * MiB, EVIDENCE_FILE_CAP = 16 * MiB, EVIDENCE_TASK_CAP = 64 * MiB;
 function measureTree(full, deadline = Infinity) {
-  const result = { bytes: 0, files: 0, complete: true, git: false, error: null };
+  const result = { bytes: 0, files: 0, complete: true, git: false, error: null, oldest: null, newest: null };
   const stack = [full];
   while (stack.length) {
     if (Date.now() > deadline) { result.complete = false; break; }
@@ -5656,7 +5656,12 @@ function measureTree(full, deadline = Infinity) {
     let stat;
     try { stat = fs.lstatSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
     if (stat.isSymbolicLink()) { result.files++; continue; }
-    if (!stat.isDirectory()) { result.files++; result.bytes += stat.size; continue; }
+    if (!stat.isDirectory()) {
+      result.files++; result.bytes += stat.size;
+      if (result.oldest === null || stat.mtimeMs < result.oldest) result.oldest = stat.mtimeMs;
+      if (result.newest === null || stat.mtimeMs > result.newest) result.newest = stat.mtimeMs;
+      continue;
+    }
     if (path.basename(at) === '.git' && at !== full) result.git = true;
     let names;
     try { names = fs.readdirSync(at); } catch (error) { result.complete = false; result.error ??= error.code ?? error.message; continue; }
@@ -5689,6 +5694,141 @@ function taskFolderUsage(dir, deadline) {
 }
 const taskFolderLine = (id, u) => `${id}: task folder ${u.complete ? '' : '>= '}${formatBytes(u.bytes)}${u.complete ? '' : ' (partial)'} (warn at ${formatBytes(TASK_FOLDER_WARN)}): ${u.largest.map(e => `${e.name} ${e.complete ? '' : '>= '}${formatBytes(e.bytes)}`).join(', ')}; temporary output belongs in the copy's .artifacts/, and crew tidy cleans closed folders`;
 
+// --- crew tidy: prune closed task folders back to records ----------------------------
+// A task folder keeps records (what Crew wrote and what the worker reported) and a little
+// evidence. Everything else in a closed task's folder is leftover scratch: builds, clones,
+// package snapshots, test output. Nothing that may be unique work is removed: patches,
+// bundles, anything the report names, Git repositories and anything not fully inspected
+// stay, each with its reason, and every run lists them again.
+const TASK_RECORDS = new Set(['task.json', 'brief.md', 'report.md', 'pull-request.md', 'evidence.json', 'selftest-progress.jsonl']);
+const TASK_PACKET = /^(copy|launch|takeover|fix|review|message)-[^/\\]+\.(json|md)$/;
+const TASK_LOCK = /\.lock$|^\..+\.lock-/;
+const UNIQUE_WORK = /\.(patch|diff|bundle)$/i;
+const EVIDENCE_FILE = /\.(png|jpe?g|gif|webp|svg|bmp|log|txt|md|json|jsonl|html?|csv)$/i;
+const TIDY_INSPECT_MS = 30000;
+// Only a closed task whose worker stop and terminal removal are confirmed is touched.
+function tidyEligible(task) {
+  if (task?.state !== 'closed') return 'not closed';
+  if (task.copyToReturn?.stopPending || task.copyToReturn?.cleanupTerminal) return 'closed, but its worker stop or terminal removal is not confirmed';
+  if (task.terminalLaunches?.some(item => item.late)) return 'closed, but a late launch is not cleaned up yet';
+  return null;
+}
+// The plan for one closed task folder, recomputed from what is there now.
+export function tidyTaskPlan(dir) {
+  const plan = { records: [], evidence: [], kept: [], remove: [], error: null };
+  let names;
+  try { names = fs.readdirSync(dir).sort(); } catch (error) { plan.error = error.code ?? error.message; return plan; }
+  let report = '';
+  try { report = fs.readFileSync(path.join(dir, 'report.md'), 'utf8'); } catch { /* No report names nothing. */ }
+  const deadline = Date.now() + TIDY_INSPECT_MS;
+  let evidenceBytes = 0;
+  for (const name of names) {
+    const full = path.join(dir, name);
+    if (TASK_RECORDS.has(name) || TASK_PACKET.test(name) || TASK_LOCK.test(name)) { plan.records.push({ name }); continue; }
+    let stat;
+    try { stat = fs.lstatSync(full); } catch (error) { plan.kept.push({ name, why: `could not be inspected (${error.code ?? error.message})` }); continue; }
+    // Links are removed, never followed.
+    if (stat.isSymbolicLink()) { plan.remove.push({ name, bytes: 0, files: 1 }); continue; }
+    if (UNIQUE_WORK.test(name)) { plan.kept.push({ name, why: 'patch, diff or Git bundle' }); continue; }
+    if (report.includes(name)) { plan.kept.push({ name, why: 'named in report.md' }); continue; }
+    const m = measureTree(full, deadline);
+    if (m.git) { plan.kept.push({ name, bytes: m.bytes, why: 'contains a Git repository' }); continue; }
+    if (!m.complete) { plan.kept.push({ name, bytes: m.bytes, why: `could not be fully inspected${m.error ? ` (${m.error})` : ''}` }); continue; }
+    const evidence = stat.isDirectory() ? name === 'evidence' : EVIDENCE_FILE.test(name);
+    if (evidence) {
+      if (!stat.isDirectory() && m.bytes > EVIDENCE_FILE_CAP) plan.kept.push({ name, bytes: m.bytes, why: `evidence over the ${formatBytes(EVIDENCE_FILE_CAP)} file cap` });
+      else if (evidenceBytes + m.bytes > EVIDENCE_TASK_CAP) plan.kept.push({ name, bytes: m.bytes, why: `evidence over the ${formatBytes(EVIDENCE_TASK_CAP)} task cap` });
+      else plan.evidence.push({ name, bytes: m.bytes });
+      evidenceBytes += m.bytes;
+      continue;
+    }
+    plan.remove.push({ name, bytes: m.bytes, files: m.files });
+  }
+  return plan;
+}
+// Remove one planned entry and count it only once it is confirmed gone.
+function removeTidyEntry(dir, entry) {
+  const full = path.join(dir, entry.name);
+  try {
+    fs.rmSync(full, { recursive: true, force: true, maxRetries: WINDOWS ? 3 : 0 });
+    try { fs.lstatSync(full); return { ...entry, error: 'still present after removal' }; } catch (error) { if (error.code !== 'ENOENT') return { ...entry, error: error.code ?? error.message }; }
+    return { ...entry, gone: true };
+  } catch (error) { return { ...entry, error: error.code ?? error.message }; }
+}
+const tidyNames = (entries, limit = 4) => `${entries.slice(0, limit).map(e => e.bytes ? `${e.name} ${formatBytes(e.bytes)}` : e.name).join(', ')}${entries.length > limit ? `, ${entries.length - limit} more` : ''}`;
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+function tidyTaskFolders(h, apply, log = console.log) {
+  let names = [];
+  try { names = fs.readdirSync(h.tasks).sort(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const notTasks = [], leftAlone = [];
+  let freed = 0, changed = 0, failures = 0;
+  log(`task folders (${apply ? 'apply' : 'dry run'}):`);
+  for (const id of names) {
+    const dir = path.join(h.tasks, id);
+    let isDir = false;
+    try { isDir = fs.lstatSync(dir).isDirectory(); } catch { /* Gone meanwhile. */ }
+    if (!isDir) continue;
+    const task = validId(id) ? readJson(taskFile(h, id)) : null;
+    if (!task || task.id !== id) { notTasks.push(id); continue; }
+    const why = tidyEligible(task);
+    if (why) { leftAlone.push(`${id} (${why})`); continue; }
+    let plan = tidyTaskPlan(dir), results = null;
+    if (apply && plan.remove.length) {
+      // Recheck under the task lock and recompute from the folder as it is now.
+      try {
+        results = lockedTaskTransaction(h, id, current => {
+          const again = tidyEligible(current);
+          if (again) return again;
+          plan = tidyTaskPlan(dir);
+          return plan.remove.map(entry => removeTidyEntry(dir, entry));
+        });
+      } catch (error) {
+        if (!(error instanceof Refusal)) throw error;
+        log(`  ${id}: ${error.message}; nothing was removed`); failures++; continue;
+      }
+      if (typeof results === 'string') { leftAlone.push(`${id} (${results})`); continue; }
+    }
+    if (plan.error) { log(`  ${id}: could not be read (${plan.error}); nothing was removed`); failures++; continue; }
+    const kept = plan.kept.length ? `; keeps ${plan.kept.map(e => `${e.name} (${e.why})`).join(', ')}` : '';
+    const records = `${plural(plan.records.length, 'record')}${plan.evidence.length ? ` and ${plural(plan.evidence.length, 'evidence file')}` : ''}`;
+    if (!plan.remove.length) {
+      if (plan.kept.length) log(`  ${id}: nothing to remove${kept}`);
+      continue;
+    }
+    if (!results) {
+      const bytes = plan.remove.reduce((sum, e) => sum + e.bytes, 0);
+      freed += bytes; changed++;
+      log(`  ${id}: would remove ${plural(plan.remove.length, 'entry', 'entries')}, about ${formatBytes(bytes)} (${tidyNames(plan.remove)}); keeps ${records}${kept}`);
+      continue;
+    }
+    const gone = results.filter(r => r.gone), failed = results.filter(r => r.error);
+    const bytes = gone.reduce((sum, e) => sum + e.bytes, 0);
+    freed += bytes; changed += gone.length ? 1 : 0; failures += failed.length;
+    log(`  ${id}: removed ${plural(gone.length, 'entry', 'entries')}, about ${formatBytes(bytes)}${gone.length ? ` (${tidyNames(gone)})` : ''}; kept ${records}${kept}`);
+    for (const f of failed) log(`  ${id}: could not remove ${f.name} (${f.error}); the next crew tidy --apply tries again`);
+  }
+  if (leftAlone.length) log(`  left alone: ${leftAlone.join(', ')}`);
+  if (notTasks.length) log(`  not task folders, left alone: ${notTasks.join(', ')}`);
+  log(changed ? `  ${apply ? 'freed' : 'would free'} about ${formatBytes(freed)} in ${plural(changed, 'task folder')}${apply ? '' : '; crew tidy --apply removes it'}` : '  nothing to remove');
+  for (const name of ['.lavish', 'kept']) {
+    const full = path.join(h.coordinator, name);
+    if (!fs.existsSync(full)) continue;
+    const m = measureTree(full, Date.now() + 5000);
+    const day = ms => ms === null ? '-' : new Date(ms).toISOString().slice(0, 10);
+    log(`  coordinator/${name}: ${m.complete ? '' : '>= '}${formatBytes(m.bytes)} in ${plural(m.files, 'file')}, oldest ${day(m.oldest)}, newest ${day(m.newest)}; listed only, never deleted by crew tidy`);
+  }
+  return { freed, changed, failures };
+}
+function cmdTidy(args) {
+  const known = ['--apply', '--task-folders'];
+  const unknown = args.find(a => !known.includes(a));
+  if (unknown) refuse(`Usage: crew tidy [--task-folders] [--apply] (unknown: ${unknown})`, 2);
+  const h = home(), apply = args.includes('--apply');
+  if (apply) requireOwner(h, 'tidy this home');
+  const result = tidyTaskFolders(h, apply);
+  if (result.failures) process.exitCode = 1;
+}
+
 // Where a postponed copy stands now, asked of Core: { worktree, since, heldBy, free }.
 function copyWaiting(task) {
   const holders = fs.existsSync(task.worktree) ? otherTerminalsIn(task.worktree, task.terminal) : [];
@@ -5699,7 +5839,7 @@ function copyWaiting(task) {
   return { worktree: task.worktree, since: task.copyToReturn.since ?? null, why, heldBy: holders?.length ? describeHolders(holders, task.worktree) : null, kept: kept?.text ?? null, pending, free: why === 'free' };
 }
 
-const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus,
+const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus, tidy: cmdTidy,
   home: cmdHome, tools: cmdTools, backlog: cmdBacklog, show: cmdShow, tell: cmdTell, review: cmdReview, land: cmdLand, fix: cmdFix, agents: cmdAgents, relaunch: cmdRelaunch, selfrepair: cmdSelfmerge, selfmerge: cmdSelfmerge, update: cmdUpdate, rollback: cmdRollback };
 const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew init [folder]                       create a crew home (default ~/.crew)
@@ -5741,6 +5881,9 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       context: recognized current status usage/limit and handover facts; fleet stays minimal; status never renews workers
       policyRefusal/needsPerson: passive exact refusal facts; console escapes controls, JSON retains raw text; status never sends notices
       owner wait renews strictly above context-limit in the same copy; busy dirty work defers, unknown evidence never launches a writer
+  crew tidy [--task-folders] [--apply]     preview pruning closed task folders to records; --apply (owner) removes
+      keeps records, evidence (16 MiB/file, 64 MiB/task), patches, bundles, Git repositories, what report.md names
+      and anything not fully inspected, each with its reason; coordinator/.lavish and kept are listed, never deleted
   crew stop <id> [--force]                 ask the worker to leave
   crew keep <id>                          opt this task out of automatic finish
   crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later
