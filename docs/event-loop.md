@@ -187,7 +187,11 @@ kill/removal. Its directory-lock acquisition/release, snapshot read and atomic r
 retry transient Windows sharing errors for at most one second per operation, retaining the
 transaction lock throughout reads/writes. Persistent errors still fail closed. Fault-injection
 checks cover both native and in-process transport and the post-stop concurrent-wait inventory.
-This strengthens the fixture without weakening production stop guards.
+This strengthens the fixture without weakening production stop guards. Fixture task updates
+also publish by atomic rename: active waiters must never read a task while a test truncates it.
+The prepared-action renewal scenario explicitly makes its first recovery check due with a
+controlled clock advance. Normal waits may legitimately emit a fix event before that check;
+the test must establish renewal-before-delivery rather than depend on machine speed.
 
 ## Required CI for automatic fixes
 

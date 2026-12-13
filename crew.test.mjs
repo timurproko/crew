@@ -171,7 +171,7 @@ else save();
 // Windows process scheduling, not Crew's protocol, and flakes under concurrent
 // suites. The exact same fake source is used; fixture subprocess hooks still see
 // every spawnSync call. Custom tools and agents remain real child processes.
-const fakeCorePreload = path.join(root, 'fake-core.cjs');
+const fakeCorePreload = path.join(root, 'fake-core.cjs'), fakeCoreErrors = path.join(root, 'fake-core-errors.log');
 fs.writeFileSync(fakeCorePreload, `const cp=require('node:child_process'),fs=require('node:fs'),vm=require('node:vm');
 const original=cp.spawnSync, fake=${JSON.stringify(fake)};
 cp.spawnSync=function(command,args,options={}){
@@ -182,7 +182,7 @@ cp.spawnSync=function(command,args,options={}){
   stdout:{write:value=>{stdout+=text(value);}},stderr:{write:value=>{stderr+=text(value);}},exit:code=>{status=code;throw exit;}};
  try{vm.runInNewContext(fs.readFileSync(fake,'utf8').replace("import fs from 'node:fs';","const fs=require('node:fs');"),
   {require,process:childProcess,console:{log:(...v)=>{stdout+=v.join(' ')+'\\n';},error:(...v)=>{stderr+=v.join(' ')+'\\n';}}},{filename:fake});}
- catch(error){if(error!==exit){status=1;stderr+=error.stack;}}
+ catch(error){if(error!==exit){status=1;stderr+=error.stack;fs.appendFileSync(${JSON.stringify(fakeCoreErrors)},error.stack+'\\n');}}
  const encode=(value,index)=>{const target=options.stdio?.[index];if(typeof target==='number'){fs.writeSync(target,value);return null;}return options.encoding?value:Buffer.from(value);};
  const out=encode(stdout,1),err=encode(stderr,2);
  return {status,signal:null,pid:process.pid,stdout:out,stderr:err,output:[null,out,err]};
@@ -909,12 +909,38 @@ function gapFixture(name, extra = {}) {
   assert.equal(call(['start']).code, 0);
   const taskFile = id => path.join(home, 'tasks', id, 'task.json');
   const task = id => JSON.parse(fs.readFileSync(taskFile(id), 'utf8'));
-  const save = t => fs.writeFileSync(taskFile(t.id), JSON.stringify(t));
+  const save = t => {
+    // Live CLI readers must see an old or new complete record, never a truncated
+    // task. Production publishes atomically too; fixtures must honor that contract.
+    const file = taskFile(t.id), temp = file + `.fixture-${process.pid}.tmp`;
+    try { fs.writeFileSync(temp, JSON.stringify(t)); fs.renameSync(temp, file); }
+    finally { fs.rmSync(temp, { force: true }); }
+  };
   const spawn = (id, flags = []) => { const r = call(['spawn', id, '--project', 'demo', ...flags, 'Count lines.']); assert.equal(r.code, 0, r.out); return task(id); };
   const guest = t => { const w = readWorld(); w.terminals[`guest-${name}`] = { address: `guest-${name}`, state: 'live', labels: {}, cwd: t.worktree }; fs.writeFileSync(world, JSON.stringify(w)); };
   const leave = () => { const w = readWorld(); delete w.terminals[`guest-${name}`]; fs.writeFileSync(world, JSON.stringify(w)); };
   return { dir, home, repo, call, task, save, spawn, guest, leave };
 }
+gapTests['fixture-task-publication'] = () => {
+  const f = gapFixture('fixture-task-publication'), task = f.spawn('visible', ['--agent', 'pi']);
+  const file = path.join(f.home, 'tasks', task.id, 'task.json'), write = fs.writeFileSync;
+  let during;
+  fs.writeFileSync(task.report, 'Complete.');
+  // Read through the real CLI while the fixture's output file is still empty.
+  // Only a private temporary file may be partial; the published task stays valid.
+  fs.writeFileSync = function(target, ...args) {
+    if (target === file || target === file + `.fixture-${process.pid}.tmp`) {
+      write.call(this, target, '');
+      during = f.call(['wait', task.id, '--no-fallback', '--timeout', '0.02']);
+    }
+    return write.call(this, target, ...args);
+  };
+  try { f.save({ ...task, state: 'reported', reported: new Date().toISOString() }); }
+  finally { fs.writeFileSync = write; }
+  assert.equal(during?.code, 124, during?.out);
+  const after = f.call(['wait', task.id, '--no-fallback', '--timeout', '0.02']);
+  assert.equal(after.code, 0, after.out); assert.match(after.out, /Complete\./);
+};
 // Optional-tool inventory and briefs use the same discovery for every agent.
 gapTests['optional-tools-trello'] = () => {
   const f = gapFixture('optional-tools-trello', { CREW_NO_QUOTA: '1' });
@@ -4636,7 +4662,8 @@ syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL
   const options = { script, terminal: 'owner-context-concurrent-waits', env: { CREW_AGENT_PATH: f.bin, CREW_RECOVERY_SECONDS: '0', CREW_NO_QUOTA: '1' } };
   const one = projectProcess(f, ['wait', task.id, '--timeout', '3'], options), two = projectProcess(f, ['wait', task.id, '--timeout', '3'], options);
   const results = await Promise.all([one.result, two.result]);
-  for (const result of results) assert.ok([0, 124].includes(result.code), result.out);
+  for (const result of results) assert.ok([0, 124].includes(result.code), result.out
+    + (fs.existsSync(fakeCoreErrors) ? '\nUnexpected fake Core errors:\n' + fs.readFileSync(fakeCoreErrors, 'utf8') : ''));
   assert.equal(fs.readFileSync(injected, 'utf8'), 'EACCES', 'Post-stop inventory exercised the fixture sharing race');
   assert.equal(f.task(task.id).contextRenewals.length, 1);
   assert.equal(readWorld().log.filter(a => a[0] === 'run').length, before + 1, 'Concurrent owners never launch two replacement writers');
@@ -7181,7 +7208,17 @@ gapTests['auto-fix-prepared-renewal'] = () => {
   const before = f.task('ship'), action = before.autoFix.action;
   assert.equal(action.status, 'prepared'); assert.equal(f.sends().length, 0);
   setTerminal(author.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' } });
-  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' });
+  // This scenario specifically needs renewal while delivery is still PREPARED.
+  // Make the first recovery check due deterministically: a fast first iteration
+  // may otherwise deliver the fix event before the normal 10ms check interval.
+  const script = path.join(f.dir, 'prepared-renewal-due.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs';
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});
+const read=fs.readFileSync, time=Date.now;let elapsed=0;
+Date.now=()=>time()+elapsed;
+fs.readFileSync=function(file,...args){const result=read.call(this,file,...args);if(file===${JSON.stringify(path.join(f.home, 'tasks', 'ship', 'task.json'))})elapsed=100;return result;};
+await main(process.argv.slice(2));`);
+  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' }, script);
   assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
   const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
   assert.deepEqual(after.autoFix.action, action, 'The prepared obligation survives renewal before the next observation');
