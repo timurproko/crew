@@ -7750,6 +7750,27 @@ gapTests['tidy-brief-records'] = () => {
   assert.match(rules, /`crew tidy --apply` removes them/);
 };
 
+// Plain copies really ignore .artifacts/: worker scratch never blocks crew land, and
+// the ignore is a local exclude, never a tracked .gitignore edit.
+gapTests['tidy-plain-scratch-ignored'] = () => {
+  const f = gapFixture('tidy-plain-scratch-ignored', { CREW_NO_QUOTA: '1' });
+  const t = f.spawn('plain', ['--agent', 'pi', '--kind', 'ship']);
+  const status = () => git('-C', t.worktree, 'status', '--porcelain').trim();
+  assert.equal(status(), '');
+  fs.mkdirSync(path.join(t.worktree, '.artifacts'));
+  fs.writeFileSync(path.join(t.worktree, '.artifacts', 'targeted-test.log'), 'proof\n');
+  assert.equal(status(), '', 'Scratch in .artifacts/ is ignored in the copy');
+  assert.equal(git('-C', t.worktree, 'diff', 'HEAD', '--', '.gitignore').trim(), '', 'No tracked ignore edit');
+  assert.match(fs.readFileSync(path.join(f.repo, '.git', 'info', 'exclude'), 'utf8'), /^\/\.artifacts\/$/m);
+  fs.writeFileSync(t.report, 'Complete.');
+  f.save({ ...t, state: 'reported', reported: new Date().toISOString() });
+  const landed = f.call(['land', t.id]);
+  assert.ok(!/uncommitted files/.test(landed.out), landed.out);
+  // A second copy finds the ignore already in place and adds no duplicate entry.
+  f.spawn('again', ['--agent', 'pi', '--kind', 'ship']);
+  assert.equal(fs.readFileSync(path.join(f.repo, '.git', 'info', 'exclude'), 'utf8').match(/^\/\.artifacts\/$/gm).length, 1);
+};
+
 let testFailure;
 try {
   const onlyGaps = process.argv.find(a => a === '--gaps' || a.startsWith('--gaps='));

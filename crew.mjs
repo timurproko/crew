@@ -1991,6 +1991,22 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
   } catch { /* the backlog never stops the work */ }
 }
 
+// The brief promises an ignored .artifacts/. A repository that does not ignore it
+// gets a local info/exclude entry (shared by its worktrees), never a tracked edit.
+// Returns null when .artifacts/ is ignored, else why it could not be.
+function ensureScratchIgnored(folder) {
+  const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 10000 });
+  if (git('check-ignore', '-q', '.artifacts/scratch').code === 0) return null;
+  const where = git('rev-parse', '--git-path', 'info/exclude');
+  if (where.code !== 0 || !where.stdout.trim()) return `cannot find the copy's Git exclude file to ignore .artifacts/ (${lastLine(where.stderr)})`;
+  const file = path.resolve(folder, where.stdout.trim());
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    fs.appendFileSync(file, `${before && !before.endsWith('\n') ? '\n' : ''}# crew: worker scratch\n/.artifacts/\n`);
+  } catch (error) { return `cannot ignore .artifacts/ in ${slash(file)} (${error.code ?? error.message})`; }
+  return git('check-ignore', '-q', '.artifacts/scratch').code === 0 ? null : `.artifacts/ is still not ignored after adding it to ${slash(file)}`;
+}
 // Task folders are records only; scratch lives in the copy's ignored .artifacts/,
 // the delivery workflow's scratch folder, which a returned copy discards as build output.
 const RECORDS_ONLY = folder => `Your crew task folder \`${folder}\` holds records only: your report, Crew packets and a few named proof files (pictures, logs, patches). Temporary files, comparison clones, builds, package snapshots and test output go in this copy's ignored \`.artifacts/\` folder, never in the task folder or anywhere else; never commit \`.artifacts/\`.`;
@@ -2474,6 +2490,8 @@ function launchWorker(h, { id, opts, chosen, project, task, extra = {} }) {
       : run('git', ['-C', project.path, 'worktree', 'add', '--detach', worktree, 'HEAD']);
     if (wt.code !== 0) failed(wt.stderr.trim(), Boolean(wt.error));
   }
+  const ignored = ensureScratchIgnored(worktree);
+  if (ignored) failed(ignored);
   if (record.reviews && reviewSha(record.reviewHead)) {
     const git = (...args) => run('git', ['-C', worktree, ...args], { timeout: 10000 });
     if (git('cat-file', '-e', `${record.reviewHead}^{commit}`).code !== 0) {
@@ -5015,6 +5033,8 @@ function cmdLand(args) {
   const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: project, timeout: 120000 });
   const no = (why, code = 6) => refuse(`Task ${id} was not delivered: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone. Its commits are still on branch ${branchOf(task)} in ${project.path}.`);
+  // Copies made before Crew ignored worker scratch get the same local exclude now.
+  ensureScratchIgnored(wt);
   const dirty = git('status', '--porcelain');
   if (dirty.code !== 0 || dirty.stdout.trim()) no(`its working copy has uncommitted files (${dirty.stdout.trim().split(/\r?\n/).slice(0, 5).map(l => l.slice(3)).join(', ')}). Tell the worker to commit them: crew tell ${id} "..."`);
   // Keep first-land local refusals ahead of GitHub reads and cleanup.
@@ -5227,6 +5247,8 @@ function cmdSelfmerge(args) {
   const wt = task.worktree, git = (...a) => run('git', ['-C', wt, ...a], { githubProject: githubProjectForTask(task), timeout: 120000 });
   const no = (why, code = 6) => refuse(`Repair ${id} was not published: ${why}`, code);
   if (!fs.existsSync(path.join(wt, '.git'))) no(`its working copy ${wt} is gone.`);
+  // Copies made before Crew ignored worker scratch get the same local exclude now.
+  ensureScratchIgnored(wt);
   const dirty = git('status', '--porcelain');
   if (dirty.code !== 0 || dirty.stdout.trim()) no(`its working copy has uncommitted files (${dirty.stdout.trim().split(/\r?\n/).slice(0, 5).map(l => l.slice(3)).join(', ')}). The fixer must commit or remove them.`);
   const fetched = git('fetch', '--quiet', 'origin', 'main');
