@@ -6248,6 +6248,7 @@ else if(method==='GET' && endpoint.includes('/pulls/')) {
   if(s.prDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.prDelay);
   const recorded = ${JSON.stringify(recordedRestPr(42, 'feature/ship', 'pull-get-open.json'))};
   console.log(JSON.stringify(s.prResponse ?? {...recorded,state:s.prState ?? 'open',draft:s.draft ?? recorded.draft,merged_at:s.mergedAt ?? null,body:s.body ?? '## Implementation\\n- [x] The behavior is delivered and covered.\\n',head:{...recorded.head,sha:s.head,ref:s.branch ?? 'feature/ship'}}));
+  if(s.prExitDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.prExitDelay);
 }
 else if(method==='GET' && endpoint.includes('/issues/')) console.log(JSON.stringify([s.labels.map(name=>({name}))]));
 else if(method==='GET') { const name=decodeURIComponent(endpoint.split('/').at(-1)); if(!s.defined.includes(name)) fail('shared label not defined'); console.log(JSON.stringify({name})); }
@@ -7377,6 +7378,51 @@ gapTests['auto-fix-missing-ci'] = () => {
   stale.control({ checks: [] }); stale.done(reviewer, 'CHANGES NEEDED\nBLOCKING code.js: stale finding.');
   stale.control({ moveAfterChecks: 'b'.repeat(40) }); stale.wait();
   assert.equal(stale.sends().length, 0, 'review-only fallback still validates the current PR head');
+};
+
+gapTests['review-api-slow-success'] = () => {
+  const f = autoFixFixture('slow-pr'), pushed = f.control().head;
+  f.save({ ...f.task('ship'), state: 'working', pr: 'https://github.com/acme/demo/pull/42' }); fs.unlinkSync(f.ship.report);
+  commit(f.ship.worktree, { 'private.txt': 'not published' }, 'private checkpoint');
+  // A complete response is not a successful subprocess until it exits. Model a
+  // CLI/shim that emits PR JSON before completing just beyond the old 2s limit.
+  f.control({ prExitDelay: 2200 });
+  const r = f.wait(); assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /review unavailable|required CI unavailable|\{"url":/);
+  assert.equal(f.task('ship-review').reviewHead, pushed, 'Auto-review uses the pushed head, not private author commits');
+  assert.equal(f.task('ship').reviewWatch.error, null);
+  assert.equal(f.task('ship').autoFix.ci.state, 'green');
+  assert.equal(f.task('ship').autoFix.ci.head, pushed);
+};
+
+gapTests['review-api-process-errors'] = () => {
+  const f = autoFixFixture('pr-process-errors');
+  f.save({ ...f.task('ship'), state: 'working', pr: 'https://github.com/acme/demo/pull/42' }); fs.unlinkSync(f.ship.report);
+  const script = path.join(f.dir, 'pr-process-errors.mjs');
+  fs.writeFileSync(script, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync;
+cp.spawnSync=(command,args,options)=>{
+  const result=original(command,args,options);
+  if(command===process.execPath && args[0]===${JSON.stringify(f.env.CREW_GH)} && args.includes('repos/acme/demo/pulls/42')) {
+    const mode=process.env.TEST_PR_FAILURE;
+    if(mode==='exit')return {...result,status:1,stderr:'permission denied\\nsecond diagnostic'};
+    if(mode==='stdout-only')return {...result,status:1,stderr:''};
+    return {...result,status:null,stderr:'',error:Object.assign(Error('injected subprocess failure'),{code:mode})};
+  }
+  return result;
+};syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
+  for (const [mode, reason] of [['ETIMEDOUT', /GitHub evidence read timed out/], ['ENOBUFS', /ENOBUFS/], ['ENOENT', /ENOENT/],
+    ['stdout-only', /GitHub evidence request failed \(exit 1\)/], ['exit', /permission denied second diagnostic/]]) {
+    const r = f.call(['wait', 'ship', '--timeout', '0.01'], { TEST_PR_FAILURE: mode }, script);
+    assert.equal(r.code, 0, r.out);
+    const task = f.task('ship');
+    assert.match(task.reviewWatch.error, reason); assert.match(task.autoFix.ci.reason, reason);
+    for (const text of [r.out, task.reviewWatch.error, task.autoFix.ci.reason]) assert.doesNotMatch(text, /\{"url":|api\.github\.com|injected subprocess failure/);
+    assert.equal(task.autoFix.ci.state, 'unavailable');
+    assert.equal(task.autoFix.ci.head, undefined, 'Even complete JSON from a failed process is not verified evidence');
+    assert.ok(!fs.existsSync(path.join(f.home, 'tasks', 'ship-review')), 'Failed reads cannot launch a reviewer');
+    assert.equal(f.sends().length, 0);
+  }
 };
 
 gapTests['required-ci-budget'] = () => {

@@ -208,11 +208,14 @@ this evaluation; GitHub's required check semantics accept completed skipped/neut
 States are `green`, `failed`, `pending`, `none` (positively zero requirements), or `unavailable`.
 Empty rollups alone do not prove zero policy. Denied evidence, producer/attempt mismatches,
 incomplete pagination, required-workflow rules without workflow identity evidence and budget
-exhaustion remain unavailable. Each admitted snapshot gets a ten-second local evidence deadline
-with two-second requests and at most five pages per REST source; the fleet's separate ten-second
-admission window stops new observations, not reads already admitted. Review polling and earlier
-tasks do not spend a later snapshot's budget. Local time-budget exhaustion is not GitHub quota
-exhaustion. Large GraphQL rollups defer rather than guess.
+exhaustion remain unavailable. Each admitted snapshot gets a ten-second local evidence deadline;
+each request is bounded by the remaining snapshot time, with at most five pages per REST source.
+The shared PR reader used by checkpoint review and CI waits for successful process exit before
+accepting JSON, including when a CLI/shim emits its response before exiting. Timeouts and other
+subprocess failures report their actual cause or stderr/exit code, never the response body.
+The fleet's separate ten-second admission window stops new observations, not reads already admitted.
+Review polling and earlier tasks do not spend a later snapshot's budget. Local time-budget
+exhaustion is not GitHub quota exhaustion. Large GraphQL rollups defer rather than guess.
 An unavailable notice is emitted at most once per verified PR/head, even if its diagnostic
 changes or evidence briefly recovers; a new head can emit its own notice. Failures before PR
 verification use the last observed identity only to deduplicate notices, never as current CI

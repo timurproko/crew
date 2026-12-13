@@ -4658,8 +4658,12 @@ function reviewApi(url, task, deadline = Date.now() + 10000) {
   const request = args => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw Error('local GitHub evidence time budget exhausted');
-    const r = gh(['api', '--hostname', m[1], ...args], { task, timeout: Math.min(2000, remaining) });
-    if (r.code !== 0) throw Error((r.stderr || r.stdout).trim().replace(/\s+/g, ' ') || 'GitHub unavailable');
+    // A CLI/shim may emit the response before exiting. Allow the remaining
+    // snapshot budget, but never accept failed-process stdout as evidence/errors.
+    const r = gh(['api', '--hostname', m[1], ...args], { task, timeout: remaining });
+    if (r.error?.code === 'ETIMEDOUT') throw Error('GitHub evidence read timed out');
+    if (r.error) throw Error(`GitHub evidence could not be read (${r.error.code ?? 'subprocess error'})`);
+    if (r.code !== 0) throw Error(r.stderr.trim().replace(/\s+/g, ' ') || `GitHub evidence request failed (exit ${r.code ?? 'unknown'})`);
     try { return JSON.parse(r.stdout); } catch { throw Error('GitHub evidence unreadable'); }
   };
   const get = endpoint => request(['--method', 'GET', `${repo}/${endpoint}`]);
