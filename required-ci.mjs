@@ -45,7 +45,8 @@ export function evaluateRequiredCi(context) {
       for (const rule of rules) {
         if (typeof rule?.type !== 'string') fail('effective rule unreadable');
         if (rule.type === 'required_status_checks') for (const check of array(rule.parameters?.required_status_checks, 'ruleset required checks')) {
-          add(check.context, check.integration_id);
+          // GitHub omits this optional binding for any-source requirements.
+          add(check.context, check.integration_id ?? null);
         }
         // Workflow rules require separate workflow identity evidence. Never mistake
         // their absence in status-check requirements for a proven empty policy.
