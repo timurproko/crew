@@ -1998,9 +1998,11 @@ function backlogMove(h, id, verb, more = [], log = console.log) {
 
 // The brief promises an ignored .artifacts/. A repository that does not ignore it
 // gets a local info/exclude entry (shared by its worktrees), never a tracked edit.
-// Returns null when .artifacts/ is ignored, else why it could not be.
+// A copy outside any Git work tree has nothing to commit .artifacts/ into, so it needs no entry.
+// Returns null when .artifacts/ is ignored or cannot be committed, else why it could not be ignored.
 function ensureScratchIgnored(folder) {
   const git = (...args) => run('git', ['-C', folder, ...args], { timeout: 10000 });
+  if (git('rev-parse', '--is-inside-work-tree').stdout.trim() !== 'true') return null;
   if (git('check-ignore', '-q', '.artifacts/scratch').code === 0) return null;
   const where = git('rev-parse', '--git-path', 'info/exclude');
   if (where.code !== 0 || !where.stdout.trim()) return `cannot find the copy's Git exclude file to ignore .artifacts/ (${lastLine(where.stderr)})`;

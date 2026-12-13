@@ -1599,7 +1599,9 @@ function workerSpacePlacementTests() {
   const pooled = path.join(f.dir, 'pooled'), delivery = path.join(f.dir, 'delivery.mjs');
   fs.mkdirSync(pooled); fs.writeFileSync(delivery, `console.log(JSON.stringify({path:${JSON.stringify(pooled)},created:true,pooled:true}));`);
   const r = f.call(['spawn', 'pool-dot', '--project', '.xrbuild', '--agent', 'pi', 'Count.'], { CREW_TOOL_DELIVERY: delivery });
+  // Regression: a copy that is not a Git repository has no exclude file and needs none.
   assert.equal(r.code, 0, r.out); assert.equal(f.task('pool-dot').worktree, slash(pooled));
+  assert.ok(!fs.existsSync(path.join(pooled, '.git')), 'A non-Git copy is not turned into a repository');
   assert.equal(f.labels(f.task('pool-dot'))['crew.space.name'], 'repo');
 }
 function spaceNameCaseTests() {
