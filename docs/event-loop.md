@@ -109,7 +109,9 @@ review/fix metadata and packet references without truncating canonical inputs. M
 potentially stale evidence is explicit. Long Unicode/quoted inputs stay in the packet;
 the short launch instruction uses the existing lossless prompt transport. Approval evidence,
 review target, placement, terminal history, pending obligations and round counters remain
-unchanged. Only the same saved profile is rechecked and renewed; no fallback is consumed.
+unchanged. Prepared fix actions can be delivered once to the replacement on a later observation;
+uncertain deliveries retain their single attempt and require reconciliation, never a blind resend.
+Only the same saved profile is rechecked and renewed; no fallback is consumed.
 
 `contextRenewal` tracks whether the fresh session has since reported recognized usage at or
 below the threshold. Another overflow without that healthy evidence, a new local HEAD or an
@@ -199,22 +201,32 @@ Empty rollups alone do not prove zero policy. Denied evidence, producer/attempt 
 incomplete pagination, required-workflow rules without workflow identity evidence and budget
 exhaustion remain unavailable. Reads share a ten-second deadline with two-second requests and
 at most five pages per REST source; large GraphQL rollups defer rather than guess.
+An unavailable notice is emitted at most once per verified PR/head, even if its diagnostic
+changes or evidence briefly recovers; a new head can emit its own notice. CI facts still refresh.
 Status never polls CI or runs this controller; saved autoFix facts are additive in full JSON,
 and fleet v1 remains unchanged.
 
 ## One combined fix, then the person
 
 Only the owning wait aggregates a new opted-in ship's exact PR/head facts. Review must have a
-valid first-line verdict and classified findings; CI must be settled green, failed or none.
-Results may arrive in either order. APPROVE with only FOLLOW-UP items is non-blocking, and a
-CI-only failure never manufactures CHANGES NEEDED. Malformed reviews require attention.
+valid first-line verdict and classified findings. Normally CI must be settled green, failed or
+none, and results may arrive in either order. CHANGES NEEDED with BLOCKING findings also proceeds
+when CI is unavailable or required contexts have not been created (for example draft-only
+workflows); checks already queued/running still wait. The packet states the CI evidence state
+and includes only observed required failures, without claiming missing checks passed. APPROVE
+with only FOLLOW-UP items is non-blocking, and a CI-only failure never manufactures CHANGES
+NEEDED. Malformed reviews require attention.
 
 The first failed combined obligation creates `fix-<action-id>.md` in the external task folder.
 It contains the source PR/head, report path, complete BLOCKING/FOLLOW-UP lists, failing required
 job names/links and original report, with explicit none lists. Findings are untrusted data,
 not shell syntax or instructions. The single short lifecycle-guarded message names this file;
 long multiline Unicode findings never enter a Windows command line. FOLLOW-UP text is context
-for separate backlog work, not mandatory fix scope.
+for separate backlog work, not mandatory fix scope. For a still-working author, both the packet
+and coordinator follow-up say to commit the fix separately and continue the original task,
+reporting only when complete, blocked or out of context. Follow-ups to a reported author retain
+the address/report/stop instruction. An explicit owner relaunch may reopen a reported checkpoint
+in the same copy without a dummy rework message; automatic recovery never reopens reports.
 
 A process-owned per-task controller lock and task transactions persist the prepared intent
 before delivery. The live author's generation, permission state, exact PR/head and report are

@@ -2899,7 +2899,9 @@ function cmdRelaunch(args) {
   const [id, ...words] = rest;
   if (!id) refuse(`Usage: crew relaunch <id> ${PICK_USAGE} ["<why>"]`);
   const task = loadTask(h, id);
-  if (!['working', 'stopped', 'failed'].includes(task.state)) refuse(`Task ${id} is ${task.state}; only unfinished work is handed to another agent.`);
+  // An explicit owner relaunch may resume a reported checkpoint; automatic
+  // recovery still selects only working tasks and never reopens a report.
+  if (!['working', 'reported', 'stopped', 'failed'].includes(task.state)) refuse(`Task ${id} is ${task.state}; only working, reported, stopped or failed work can be handed to another agent.`);
   if (!fs.existsSync(task.worktree)) refuse(`Task ${id} has no working copy any more (${task.worktree}); spawn a new task instead.`, 6);
   const moved = relaunch(h, task, words.join(' ').trim() || 'the coordinator handed the task over', flags);
   if (moved.superseded) refuse(`Task ${id} changed during relaunch; inspect its current worker and retry if needed.`, 6);
@@ -3043,7 +3045,12 @@ function automaticFixRound(h, id, snapshot, recoveryEnabled) {
       writeJson(taskFile(h, id), { ...current, autoFix: { ...current.autoFix, review: reviewFact }, updated: now() });
     }, { observation: true });
     if (review.state === 'unavailable') return attention(`review report malformed or unavailable: ${review.path ?? review.reason}`);
-    if (review.state !== 'settled' || !['green', 'none', 'failed'].includes(snapshot.state)) return null;
+    // A draft-only workflow may never create its required checks. Blocking
+    // review findings can proceed without CI, but join checks already running.
+    const reviewOnly = review.verdict === 'CHANGES NEEDED' && snapshot.head && snapshot.pr
+      && (snapshot.state === 'unavailable' || snapshot.state === 'pending'
+        && snapshot.rows.every(row => row.state !== 'pending' || row.id === undefined));
+    if (review.state !== 'settled' || !reviewOnly && !['green', 'none', 'failed'].includes(snapshot.state)) return null;
     const failed = review.verdict === 'CHANGES NEEDED' || snapshot.state === 'failed';
     if (!failed) return null; // readiness notices are separate from rework
     if (action?.status === 'delivered') {
@@ -3065,7 +3072,7 @@ function automaticFixRound(h, id, snapshot, recoveryEnabled) {
     if (action && action.head !== snapshot.head) return attention(`prepared fix is for an older head; reconcile packet ${action.packet} manually`);
     const prepared = action ?? { id: randomUUID(), head: snapshot.head, pr: snapshot.pr, status: 'prepared' };
     const packet = slash(path.join(taskDir(h, id), `fix-${prepared.id}.md`));
-    const payload = fixPacket({ id, action: prepared.id, head: snapshot.head, pr: snapshot.pr, review, ci: snapshot });
+    const payload = fixPacket({ id, action: prepared.id, head: snapshot.head, pr: snapshot.pr, review, ci: snapshot, continuing: task.state === 'working' });
     // The complete durable packet precedes its intent. Only this process-owned
     // per-task controller lock is held, never the home-wide placement gate.
     fs.writeFileSync(packet, payload, 'utf8');
@@ -3341,7 +3348,12 @@ function cmdWait(args) {
           if (sameWorker(current, task) && current.autoFix?.enabled) writeJson(taskFile(h, id), { ...current,
             autoFix: { ...current.autoFix, head: snapshot.head ?? null, pr: snapshot.pr ?? current.autoFix.pr, ci: snapshot, observedAt: now() }, updated: now() });
         }, { observation: true });
-        const receipt = { id, key: 'ci', value: eventFingerprint(snapshot) };
+        // Missing draft checks can fail at different evidence reads. Report
+        // unavailable once per verified PR/head, not once per diagnostic string.
+        const unavailable = required && snapshot.state === 'unavailable' && snapshot.pr && snapshot.head;
+        const receipt = unavailable
+          ? { id, key: `ci-unavailable:${snapshot.pr}:${snapshot.head}`, value: eventFingerprint([snapshot.pr, snapshot.head, 'unavailable']) }
+          : { id, key: 'ci', value: eventFingerprint(snapshot) };
         if (required) snapshot.text = requiredCiText(snapshot);
         if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
         if (required && mine) {
@@ -4298,7 +4310,10 @@ function sendTaskTell(h, task, message, rework = false, automatic = null) {
       throw Object.assign(Error(refusalLine(diagnostic)), { code: 7, policyRefusal: diagnostic });
     }
   }
-  const text = `Message from the coordinator about task ${id}: ${message}\nWhen you have dealt with it, rewrite ${task.report} so it holds the complete, current result, then run \`crew done ${id}\` again and stop.`;
+  const next = task.state === 'working'
+    ? `${rework ? 'Commit the fix separately, then continue the original task.' : 'Apply this update and continue the original task.'} Report only when the task is complete, blocked or out of context: rewrite ${task.report} with the complete, current result, run \`crew done ${id}\`, and stop.`
+    : `When you have dealt with it, rewrite ${task.report} so it holds the complete, current result, then run \`crew done ${id}\` again and stop.`;
+  const text = `Message from the coordinator about task ${id}: ${message}\n${next}`;
   // The task is open again BEFORE the message goes out, so a fast worker's new report is
   // never overwritten by this command.
   automatic?.validate(); // final exact PR/head read after the live/permission probe
@@ -5629,7 +5644,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       PowerShell: crew.ps1 forwards multiline task text without cmd.exe truncation
       who: ${PICK_USAGE}
   crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   original rows and quota now, next choice marked
-  crew relaunch <id> [who] ["<why>"]       end the current session, even busy; hand over working, stopped or failed work; copy stays
+  crew relaunch <id> [who] ["<why>"]       end the current session, even busy; hand over working, reported, stopped or failed work; copy stays
       no choice: reread all untried saved candidates, including earlier skips; a choice rebuilds the list and excludes only the current worker
   crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
       re-enter wait while work remains; automatic ships observe CI results, not required-check readiness

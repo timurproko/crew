@@ -7128,6 +7128,90 @@ gapTests['auto-fix-handovers'] = () => {
   fresh.wait(); assert.equal(fresh.sends().length, 0); assert.equal(fresh.task('ship').autoFix.failedRounds, budget);
 };
 
+gapTests['auto-fix-prepared-renewal'] = () => {
+  const f = autoFixFixture('prepared-renewal'), review = f.start().task;
+  f.done(review, 'CHANGES NEEDED\nBLOCKING code.js: fix the behavior.');
+  const author = f.task('ship'); f.save({ ...author, state: 'working' });
+  fs.writeFileSync(path.join(author.worktree, 'unfinished.txt'), 'retain uncommitted implementation');
+  setTerminal(author.terminal, { status: { state: 'blocked', app: 'pi', msg: 'Need permission' } });
+  let r = f.wait(); assert.equal(r.code, 7, r.out);
+  const before = f.task('ship'), action = before.autoFix.action;
+  assert.equal(action.status, 'prepared'); assert.equal(f.sends().length, 0);
+  setTerminal(author.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' } });
+  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' });
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
+  const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
+  assert.deepEqual(after.autoFix.action, action, 'The prepared obligation survives renewal before the next observation');
+  r = f.wait(); assert.equal(r.code, 0, r.out); assert.equal(f.task('ship').autoFix.action.status, 'delivered');
+  assert.deepEqual(after.autoFix.obligation, before.autoFix.obligation); assert.equal(after.autoFix.failedRounds, 1);
+  assert.equal(fs.readFileSync(path.join(after.worktree, 'unfinished.txt'), 'utf8'), 'retain uncommitted implementation');
+  const packet = fs.readFileSync(after.handover.brief, 'utf8');
+  assert.ok(packet.includes(action.packet)); assert.match(packet, /unfinished.txt/); assert.match(packet, /prepared/);
+  const sends = () => readWorld().log.filter(a => a[0] === 'send' && [before.terminal, after.terminal].includes(a[1]));
+  assert.equal(sends().length, 1); assert.equal(sends()[0][1], after.terminal);
+  assert.match(sends()[0][2], /Commit the fix separately, then continue the original task/);
+  assert.match(fs.readFileSync(action.packet, 'utf8'), /Commit the fix separately, then continue the original task/);
+  f.wait(); assert.equal(sends().length, 1, 'Prepared action is delivered once, to the renewed worker');
+};
+
+gapTests['auto-fix-uncertain-renewal'] = () => {
+  const f = autoFixFixture('uncertain-renewal'), review = f.start().task;
+  f.done(review, 'CHANGES NEEDED\nBLOCKING code.js: fix the behavior.');
+  setTerminal(f.ship.terminal, { sendError: true });
+  let r = f.wait(); assert.equal(r.code, 7, r.out);
+  const before = f.task('ship'), action = before.autoFix.action;
+  assert.equal(action.status, 'uncertain'); assert.equal(f.sends().length, 1);
+  fs.writeFileSync(path.join(before.worktree, 'unfinished.txt'), 'retain progress after ambiguous send');
+  setTerminal(before.terminal, { status: { state: 'idle', app: 'pi', msg: 'Context: 101% used' }, sendError: false });
+  r = f.call(['wait', 'ship', '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' });
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /context handover completed/);
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /combined fix requested/);
+  const after = f.task('ship'); assert.notEqual(after.terminal, before.terminal);
+  assert.deepEqual(after.autoFix.action, action); assert.deepEqual(after.autoFix.obligation, before.autoFix.obligation);
+  assert.equal(after.autoFix.failedRounds, 1); assert.deepEqual(after.coordinatorMessages, before.coordinatorMessages);
+  assert.equal(after.coordinatorMessages[0].delivery, 'unconfirmed');
+  assert.equal(fs.readFileSync(path.join(after.worktree, 'unfinished.txt'), 'utf8'), 'retain progress after ambiguous send');
+  const packet = fs.readFileSync(after.handover.brief, 'utf8');
+  assert.ok(packet.includes(action.packet)); assert.ok(packet.includes(before.coordinatorMessages[0].text));
+  assert.match(packet, /uncertain/); assert.match(packet, /unconfirmed/);
+  f.wait();
+  assert.equal(readWorld().log.filter(a => a[0] === 'send' && [before.terminal, after.terminal].includes(a[1])).length, 1,
+    'Renewal preserves the single ambiguous attempt; never blindly duplicate delivery');
+};
+
+gapTests['tell-working-continuation'] = () => {
+  const f = reviewLabelsFixture('tell-working-continuation'), ship = f.parent();
+  f.save({ ...ship, state: 'working' });
+  let r = f.call(['tell', ship.id, '--rework', 'BLOCKING: repair the implemented checkpoint.']);
+  assert.equal(r.code, 0, r.out);
+  let text = f.task(ship.id).coordinatorMessages.at(-1).text;
+  assert.match(text, /Commit the fix separately, then continue the original task/);
+  assert.match(text, /Report only when the task is complete, blocked or out of context/);
+  assert.doesNotMatch(text, /When you have dealt with it/);
+  r = f.call(['tell', ship.id, 'Also preserve the new requirement.']); assert.equal(r.code, 0, r.out);
+  assert.match(f.task(ship.id).coordinatorMessages.at(-1).text, /Apply this update and continue the original task/);
+  f.save({ ...f.task(ship.id), state: 'reported' });
+  r = f.call(['tell', ship.id, '--rework', 'Repair the completed result.']); assert.equal(r.code, 0, r.out);
+  text = f.task(ship.id).coordinatorMessages.at(-1).text;
+  assert.match(text, /When you have dealt with it/); assert.match(text, /again and stop/);
+};
+
+gapTests['relaunch-reported-checkpoint'] = () => {
+  const f = reviewLabelsFixture('relaunch-reported-checkpoint'), ship = f.parent('ship', {}, 'Checkpoint: outcome is not complete; continue implementation.');
+  const report = fs.readFileSync(ship.report, 'utf8');
+  fs.writeFileSync(path.join(ship.worktree, 'unfinished.txt'), 'checkpoint work');
+  const r = f.call(['relaunch', ship.id, '--agent', 'a1', '--model', 'openai-codex/checkpoint', 'Continue the incomplete outcome.']);
+  assert.equal(r.code, 0, r.out);
+  const after = f.task(ship.id); assert.equal(after.state, 'working'); assert.notEqual(after.terminal, ship.terminal);
+  assert.equal(after.worktree, ship.worktree); assert.equal(after.tells, undefined, 'No dummy rework message is required');
+  assert.equal(fs.readFileSync(ship.report, 'utf8'), report);
+  assert.equal(fs.readFileSync(path.join(ship.worktree, 'unfinished.txt'), 'utf8'), 'checkpoint work');
+  const launch = readWorld().log.filter(a => a[0] === 'run').at(-1).join(' ');
+  assert.ok(launch.includes(ship.report)); assert.ok(launch.includes('continue from there instead of starting again'));
+  f.save({ ...after, state: 'closed' });
+  assert.equal(f.call(['relaunch', ship.id, '--agent', 'pi']).code, 2, 'Closed work cannot be reopened');
+};
+
 gapTests['auto-combined-fix'] = () => {
   // Review first: no split request while CI is pending; first failure is one obligation.
   const f = autoFixFixture('review-first'), first = f.start().task; f.ci('pending');
@@ -7169,6 +7253,57 @@ gapTests['auto-combined-fix'] = () => {
   assert.equal(g.task('ship').reviewVerdict.verdict, 'APPROVE');
   const green = autoFixFixture('followup'), approved = green.start().task;
   green.done(approved, 'APPROVE\nFOLLOW-UP docs.md: backlog only.'); green.wait(); assert.equal(green.sends().length, 0);
+};
+
+gapTests['auto-fix-missing-ci'] = () => {
+  for (const draft of [true, false]) {
+    const f = autoFixFixture(`missing-ci-${draft}`), reviewer = f.start().task;
+    // Draft-only workflows may never produce the required context. An unreadable
+    // producer must stay unavailable, not become a fabricated green CI result.
+    f.control({ draft, checks: [], ...(draft ? { requiredChecks: [{ context: 'CI required' }] } : {}) });
+    f.done(reviewer, 'CHANGES NEEDED\nBLOCKING code.js: fix this behavior.\nFOLLOW-UP docs.md: separate work.');
+    let r = f.wait(); assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /combined fix requested at/);
+    assert.equal(f.sends().length, 1, 'missing CI must not strand blocking review findings');
+    const saved = f.task('ship');
+    assert.equal(saved.autoFix.ci.state, draft ? 'unavailable' : 'pending');
+    const packet = fs.readFileSync(saved.autoFix.action.packet, 'utf8');
+    assert.match(packet, /BLOCKING code.js: fix this behavior/);
+    assert.match(packet, /FOLLOW-UP docs.md: separate work/);
+    assert.match(packet, /## Failed required CI\n\nnone/);
+    assert.ok(packet.includes(`Required CI: ${saved.autoFix.ci.state}`));
+    assert.equal(saved.autoFix.lastReadiness, undefined, 'review-only rework never certifies CI');
+    f.wait(); f.ci('failure'); f.wait(); assert.equal(f.sends().length, 1, 'later CI cannot duplicate the source-head fix');
+  }
+  const partial = autoFixFixture('missing-ci-partial'), failedReview = partial.start().task;
+  partial.ci('failure'); partial.control({ requiredChecks: [...partial.control().requiredChecks, { context: 'not-created', app: 42 }] });
+  partial.done(failedReview, 'CHANGES NEEDED\nBLOCKING code.js: broken.');
+  let r = partial.wait(); assert.equal(r.code, 0, r.out); assert.equal(partial.sends().length, 1);
+  assert.match(fs.readFileSync(partial.task('ship').autoFix.action.packet, 'utf8'), /suite: https:\/\/checks.test\/2/,
+    'verified failures join review findings even while another required context is absent');
+  const stale = autoFixFixture('missing-ci-stale'), reviewer = stale.start().task;
+  stale.control({ checks: [] }); stale.done(reviewer, 'CHANGES NEEDED\nBLOCKING code.js: stale finding.');
+  stale.control({ moveAfterChecks: 'b'.repeat(40) }); stale.wait();
+  assert.equal(stale.sends().length, 0, 'review-only fallback still validates the current PR head');
+};
+
+gapTests['required-ci-unavailable-once'] = () => {
+  const f = autoFixFixture('unavailable-once'), reviewer = f.start().task;
+  f.control({ draft: true, requiredChecks: [{ context: 'CI required' }], checks: [] });
+  f.done(reviewer, 'APPROVE\nFOLLOW-UP docs.md: separate work.');
+  let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI unavailable at/);
+  r = f.wait(); assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /required CI unavailable/);
+  // The unavailable reason can change as different reads fail. It is still one
+  // unavailable notice per head, even across a temporary recovery and restart.
+  f.control({ requiredDenied: true }); r = f.wait();
+  assert.equal(r.code, 124, r.out); assert.doesNotMatch(r.out, /required CI unavailable/);
+  f.control({ requiredDenied: false }); f.ci(); f.wait();
+  f.control({ requiredDenied: true }); r = f.wait();
+  assert.doesNotMatch(r.out, /required CI unavailable/);
+  assert.match(r.out, /notice withdrawn/);
+  f.push('next-unavailable'); r = f.wait();
+  assert.match(r.out, /required CI unavailable at/);
+  assert.equal(f.sends().length, 0, 'unknown CI plus approval alone cannot request a fix');
 };
 
 gapTests['auto-fix-delivery'] = async () => {
