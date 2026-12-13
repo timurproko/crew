@@ -7871,6 +7871,34 @@ process.exit(Number(process.env.FAKE_DELIVERY_EXIT ?? 0));`);
   assert.ok(!fs.existsSync(path.join(held, 'native-build')));
 };
 
+// Returning a copy removes an empty index.lock written before the last boot; a newer or
+// non-empty lock still keeps the copy waiting.
+gapTests['tidy-stale-index-lock'] = () => {
+  const f = gapFixture('tidy-stale-index-lock', { CREW_NO_QUOTA: '1' }), t = f.spawn('locked', ['--agent', 'pi']);
+  f.guest(t); assert.equal(f.call(['finish', t.id]).code, 0); f.leave();
+  const lock = path.join(git('-C', t.worktree, 'rev-parse', '--absolute-git-dir').trim(), 'index.lock');
+  fs.writeFileSync(lock, '');
+  let r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /index\.lock exists/); assert.ok(fs.existsSync(lock), 'A lock from this boot still blocks'); assert.ok(f.task(t.id).copyToReturn);
+  fs.utimesSync(lock, new Date('2000-01-01'), new Date('2000-01-01'));
+  r = f.call(['start']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /removed an empty Git index\.lock left before the last boot/);
+  assert.ok(!fs.existsSync(lock)); assert.ok(!f.task(t.id).copyToReturn, r.out); assert.ok(!fs.existsSync(t.worktree));
+};
+// A folder under tasks/ without task.json no longer blocks spawning; an invalid record still does.
+gapTests['tidy-non-task-folder'] = () => {
+  const f = gapFixture('tidy-non-task-folder', { CREW_NO_QUOTA: '1' });
+  assert.equal(f.call(['config', 'worker-space', 'per-project']).code, 0);
+  fs.mkdirSync(path.join(f.home, 'tasks', 'stray-notes')); fs.writeFileSync(path.join(f.home, 'tasks', 'stray-notes', 'a.txt'), 'x');
+  fs.writeFileSync(path.join(f.home, 'tasks', 'loose-file'), 'x');
+  let r = f.call(['spawn', 'after-stray', '--project', 'demo', '--agent', 'pi', 'Count lines.']);
+  assert.equal(r.code, 0, r.out); assert.match(r.err, /stray-notes has no task\.json, so it is not a task; ignored/);
+  assert.equal((r.err.match(/stray-notes has no task\.json/g) ?? []).length, 1, 'One warning per command');
+  fs.mkdirSync(path.join(f.home, 'tasks', 'broken')); fs.writeFileSync(path.join(f.home, 'tasks', 'broken', 'task.json'), '{}');
+  r = f.call(['spawn', 'after-broken', '--project', 'demo', '--agent', 'pi', 'Count lines.']);
+  assert.equal(r.code, 4, r.out); assert.match(r.out, /worker-space-unavailable: cannot read task occupancy \(invalid task broken\)/);
+};
+
 let testFailure;
 try {
   const onlyGaps = process.argv.find(a => a === '--gaps' || a.startsWith('--gaps='));

@@ -41,7 +41,7 @@ homes, fake terminals and local repositories. No dependencies or lockfile are re
 ~/.crew/                the default crew home: crew.json, owner.json, backlog.md
 ~/.crew/core/           this repository, when installed from the Herdr plugin
 ~/.crew/coordinator/    the coordinator's rules (AGENTS.md, CLAUDE.md); the folder it starts in
-~/.crew/tasks/<id>/     task record, brief and report
+~/.crew/tasks/<id>/     records only: task record, brief, report, Crew packets and a few named proof files
 ~/.crew/.worktrees/<id> workers' copies, on a machine without the shared delivery workflow
 ~/.crew/state/          update and crash records
 ```
@@ -49,6 +49,18 @@ homes, fake terminals and local repositories. No dependencies or lockfile are re
 A worker's copy is never inside the home: agents read instruction files from their folder
 upwards, so a worker placed there loads the coordinator's rules and acts as a second
 coordinator.
+
+Temporary output (builds, clones, package snapshots, test output) goes in the copy's ignored
+`.artifacts/` folder, never the task folder. `crew status` warns when a task folder reaches
+256 MiB. `crew tidy` previews pruning closed task folders back to records and evidence
+(16 MiB per file, 64 MiB per task); `crew tidy --apply` (the owner only) removes the rest. It always keeps
+patches, diffs, Git bundles, Git repositories, anything `report.md` names, over-cap evidence and
+anything it could not fully inspect, and names the reason each time. Then, for each delivery
+project, it relays `delivery cleanup [--apply]`; apply waits while a task of that project still
+holds a copy. `crew end` runs `crew tidy --apply` before releasing the home.
+`coordinator/.lavish` and `coordinator/kept` are listed, never deleted. A folder under `tasks/`
+without `task.json` is ignored with a warning, and returning a copy removes an empty Git
+`index.lock` left before the machine's last boot.
 
 ## Commands
 
@@ -70,6 +82,7 @@ crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task
 crew status [--all] [--json]             tasks, terminals and elapsed time; JSON also shows delivery kind, standby eligibility and recovery
 crew status --json --discover-prs       opt-in, versioned GitHub read-only PR discovery before workers report
 crew status --json --view fleet         minimal v1 fleet and PR-lifetime history; optional --discover-prs
+crew tidy [--task-folders] [--apply]     preview pruning closed task folders and delivery cleanup; --apply (owner) removes
 crew stop <id> [--force]                 ask the worker to leave
 crew keep <id>                          opt this task out of automatic finish
 crew finish <id> [--force]               close the task; return its copy and proved-merged branch now or later

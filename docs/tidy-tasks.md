@@ -18,6 +18,6 @@ Reduced scope; see [tidy-plan.md](tidy-plan.md). One task group per PR outcome, 
       `crew end`, one-line hint at `crew start`; gap `tidy-delivery-cleanup`.
 
 ## 5. Unblock returns and spawns
-- [ ] Remove an empty pre-boot `index.lock` at return; gap `tidy-stale-index-lock`.
-- [ ] Ignore task-less folders in worker-space occupancy with a warning; gap `tidy-non-task-folder`.
-- [ ] README commands and layout.
+- [x] Remove an empty pre-boot `index.lock` at return; gap `tidy-stale-index-lock`.
+- [x] Ignore task-less folders in worker-space occupancy with a warning; gap `tidy-non-task-folder`.
+- [x] README commands and layout.
