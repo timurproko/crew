@@ -7367,6 +7367,42 @@ gapTests['auto-fix-missing-ci'] = () => {
   assert.equal(stale.sends().length, 0, 'review-only fallback still validates the current PR head');
 };
 
+gapTests['required-ci-budget'] = () => {
+  const f = autoFixFixture('ci-budget'); f.start();
+  const script = path.join(f.dir, 'slow-review-clock.mjs');
+  // Review bookkeeping can consume the fleet admission window. Advance only
+  // the clock, not real subprocess time: an admitted CI read needs its own budget.
+  fs.writeFileSync(script, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawnSync,time=Date.now;let elapsed=0;
+Date.now=()=>time()+elapsed;
+cp.spawnSync=(command,args,options)=>{const result=original(command,args,options);if(command==='git'&&args.includes('cat-file'))elapsed=10001;return result;};
+syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
+  const r = f.call(['wait', 'ship', '--timeout', '0.01'], {}, script);
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI green at/);
+  assert.equal(f.task('ship').autoFix.ci.state, 'green', 'Review work must not exhaust an admitted CI snapshot budget');
+};
+
+gapTests['required-ci-ruleset-any-producer'] = () => {
+  const f = autoFixFixture('ruleset-any-producer'); f.start();
+  // The live rules/branches endpoint omits integration_id for any-source checks.
+  f.control({ classicNone: true, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'suite' }] } }] });
+  const r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI green at/);
+  assert.equal(f.task('ship').autoFix.ci.rows[0].app, 42, 'The observed producer still needs exact-head verification');
+};
+
+gapTests['required-ci-unavailable-before-head'] = () => {
+  const f = autoFixFixture('unavailable-before-head'); f.start();
+  f.control({ requiredDenied: true });
+  let r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI unavailable at/);
+  // Failure before PR verification has no current snapshot head. It must not
+  // reannounce the same outage, or reuse the old head as actionable CI evidence.
+  f.control({ prDenied: true }); r = f.wait(); assert.doesNotMatch(r.out, /required CI unavailable/);
+  assert.equal(f.task('ship').autoFix.ci.head, undefined);
+  f.control({ prDenied: false }); r = f.wait(); assert.doesNotMatch(r.out, /required CI unavailable/);
+  f.push('new-outage-head'); r = f.wait(); assert.match(r.out, /required CI unavailable at/);
+  assert.equal(f.sends().length, 0);
+};
+
 gapTests['required-ci-unavailable-once'] = () => {
   const f = autoFixFixture('unavailable-once'), reviewer = f.start().task;
   f.control({ draft: true, requiredChecks: [{ context: 'CI required' }], checks: [] });

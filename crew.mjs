@@ -3343,16 +3343,20 @@ function cmdWait(args) {
         const task = loadTask(h, id);
         if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(firstReportLine(task))) || !['working', 'reported'].includes(task.state)) continue;
         const required = task.autoFix?.enabled === true;
-        const snapshot = required ? observeRequiredCi(task, observationDeadline) : observeTaskCi(task);
+        // The fleet deadline admits work; review polling and earlier ships must
+        // not consume this admitted snapshot's own bounded evidence-read budget.
+        const snapshot = required ? observeRequiredCi(task) : observeTaskCi(task);
         if (required && mine) lockedTaskTransaction(h, id, current => {
           if (sameWorker(current, task) && current.autoFix?.enabled) writeJson(taskFile(h, id), { ...current,
             autoFix: { ...current.autoFix, head: snapshot.head ?? null, pr: snapshot.pr ?? current.autoFix.pr, ci: snapshot, observedAt: now() }, updated: now() });
         }, { observation: true });
-        // Missing draft checks can fail at different evidence reads. Report
-        // unavailable once per verified PR/head, not once per diagnostic string.
-        const unavailable = required && snapshot.state === 'unavailable' && snapshot.pr && snapshot.head;
+        // Use the last observed identity ONLY for outage receipts when a read
+        // fails before verification. Never turn it into actionable CI evidence.
+        const unavailable = required && snapshot.state === 'unavailable';
+        const noticePr = snapshot.pr ?? canonicalPrUrl(task.reviewWatch?.pr ?? reviewPrUrl(task));
+        const noticeHead = snapshot.head ?? task.reviewWatch?.head ?? null;
         const receipt = unavailable
-          ? { id, key: `ci-unavailable:${snapshot.pr}:${snapshot.head}`, value: eventFingerprint([snapshot.pr, snapshot.head, 'unavailable']) }
+          ? { id, key: `ci-unavailable:${noticePr}:${noticeHead}`, value: eventFingerprint([noticePr, noticeHead, 'unavailable']) }
           : { id, key: 'ci', value: eventFingerprint(snapshot) };
         if (required) snapshot.text = requiredCiText(snapshot);
         if (!delivered(receipt)) addEvent({ id, text: snapshot.text, receipt });
@@ -4597,7 +4601,7 @@ function reviewApi(url, task, deadline = Date.now() + 10000) {
   const repo = `repos/${m[2]}/${m[3]}`;
   const request = args => {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw Error('GitHub evidence read budget exhausted');
+    if (remaining <= 0) throw Error('local GitHub evidence time budget exhausted');
     const r = gh(['api', '--hostname', m[1], ...args], { task, timeout: Math.min(2000, remaining) });
     if (r.code !== 0) throw Error((r.stderr || r.stdout).trim().replace(/\s+/g, ' ') || 'GitHub unavailable');
     try { return JSON.parse(r.stdout); } catch { throw Error('GitHub evidence unreadable'); }
