@@ -14,7 +14,7 @@ Reduced scope; see [tidy-plan.md](tidy-plan.md). One task group per PR outcome, 
       gap `tidy-task-folder-prune`.
 
 ## 4. Delivery delegation and session end
-- [ ] Relay `delivery cleanup [--apply]` per delivery project, skipping apply while copies are held; tidy at
+- [x] Relay `delivery cleanup [--apply]` per delivery project, skipping apply while copies are held; tidy at
       `crew end`, one-line hint at `crew start`; gap `tidy-delivery-cleanup`.
 
 ## 5. Unblock returns and spawns

@@ -7835,6 +7835,42 @@ gapTests['tidy-task-folder-prune'] = () => {
   assert.equal(f.call(['tidy', '--bogus']).code, 2);
 };
 
+// Tidy relays delivery cleanup for delivery projects only, previews while copies are held,
+// and crew end tidies before releasing even when delivery fails; start hints at leftovers.
+gapTests['tidy-delivery-cleanup'] = () => {
+  const f = gapFixture('tidy-delivery-cleanup', { CREW_NO_QUOTA: '1' });
+  const delivery = path.join(f.dir, 'fake-delivery.mjs'), log = path.join(f.dir, 'delivery-calls.jsonl');
+  fs.writeFileSync(delivery, `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n');
+console.log(process.argv.includes('--apply') ? 'removed .worktrees/merged' : 'would remove .worktrees/merged');
+process.exit(Number(process.env.FAKE_DELIVERY_EXIT ?? 0));`);
+  const env = { CREW_TOOL_DELIVERY: delivery };
+  const calls = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : [];
+  let r = f.call(['project', 'add', 'deliv', f.repo, '--workflow', 'delivery'], env); assert.equal(r.code, 0, r.out);
+  const held = path.join(f.home, 'tasks', 'held'); fs.mkdirSync(held);
+  const record = { id: 'held', project: 'deliv', kind: 'ship', state: 'working', created: new Date().toISOString() };
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify(record));
+  r = f.call(['tidy'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv:\n  would remove \.worktrees\/merged/); assert.ok(!/for demo/.test(r.out), 'Plain projects get no delivery cleanup');
+  assert.deepEqual(calls().map(c => c.args), [['cleanup']]); assert.equal(path.resolve(calls()[0].cwd), path.resolve(f.repo));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup for deliv: preview only, apply skipped while held still holds a copy/);
+  assert.deepEqual(calls().at(-1).args, ['cleanup']);
+  r = f.call(['tidy', '--apply', '--task-folders'], env); assert.equal(calls().length, 2, 'Task folders only');
+  fs.writeFileSync(path.join(held, 'task.json'), JSON.stringify({ ...record, state: 'closed', closed: new Date().toISOString() }));
+  fs.mkdirSync(path.join(held, 'node_modules'));
+  r = f.call(['tidy', '--apply'], env); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /delivery cleanup --apply for deliv:\n  removed \.worktrees\/merged/); assert.deepEqual(calls().at(-1).args, ['cleanup', '--apply']);
+  r = f.call(['tidy'], { CREW_TOOL_DELIVERY: '' }); assert.match(r.out, /deliv: skipped, the delivery command is not installed/);
+  // Start hints at leftovers; end tidies them and releases the home even when delivery fails.
+  fs.mkdirSync(path.join(held, 'native-build'));
+  r = f.call(['start'], env); assert.equal(r.code, 0, r.out); assert.match(r.out, /1 closed task folder holds more than records; preview with crew tidy/);
+  r = f.call(['end'], { ...env, FAKE_DELIVERY_EXIT: '3' }); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /held: removed 1 entry/); assert.match(r.out, /delivery cleanup for deliv failed \(exit 3\)/);
+  assert.match(r.out, /home released/); assert.ok(!fs.existsSync(path.join(f.home, 'owner.json')));
+  assert.ok(!fs.existsSync(path.join(held, 'native-build')));
+};
+
 let testFailure;
 try {
   const onlyGaps = process.argv.find(a => a === '--gaps' || a.startsWith('--gaps='));

@@ -1461,12 +1461,17 @@ function cmdStart() {
   console.log(open.length ? `unfinished tasks: ${open.map(t => `${t.id}[${t.state}]`).join(' ')}` : 'no unfinished tasks');
   autoFinishShips(h, null, new Map(), console.log, { reviewers: true });
   returnWaitingCopies(h);
+  try { const hint = tidyHint(h); if (hint) console.log(hint); } catch { /* A hint never fails start. */ }
 }
 
 function cmdEnd() {
   const h = home();
   const { mine, owner } = ownerState(h);
   if (!mine) refuse(owner ? ownershipRefusal(h, owner, 'release this home') : `This session does not hold crew home ${slash(h.dir)}; only its coordinator may release it.`, 3);
+  // Tidy before release; a failure is reported and never keeps the home held.
+  try {
+    if (runTidy(h, { apply: true }).failures) console.log('crew tidy did not finish everything; the next crew tidy --apply tries again');
+  } catch (error) { console.log(`crew tidy failed: ${error?.message ?? error}; the home is released anyway`); }
   fs.rmSync(h.owner, { force: true });
   console.log('home released');
 }
@@ -5819,13 +5824,57 @@ function tidyTaskFolders(h, apply, log = console.log) {
   }
   return { freed, changed, failures };
 }
+// Worktree cleanup belongs to the delivery workflow: crew only relays `delivery cleanup`
+// for each delivery project. Apply waits while a task of that project still holds a copy,
+// because delivery cannot know which copies a worker still uses.
+function tidyDelivery(h, apply, log = console.log) {
+  let failures = 0;
+  const tasks = allTasks(h), tools = projectTools();
+  for (const [name, project] of Object.entries(h.config.projects)) {
+    let kind;
+    try { kind = projectDelivery(project, tools); } catch (error) { kind = { error: error.message }; }
+    if (kind.error) { log(`delivery cleanup for ${name}: skipped, its kind could not be read (${kind.error})`); continue; }
+    if (kind.kind !== 'workflow') continue;
+    if (!tools.delivery) { log(`delivery cleanup for ${name}: skipped, the delivery command is not installed`); continue; }
+    const holders = tasks.filter(t => t.project === name && (t.state !== 'closed' || t.copyToReturn)).map(t => t.id);
+    const applyHere = apply && !holders.length;
+    if (apply && holders.length) log(`delivery cleanup for ${name}: preview only, apply skipped while ${holders.join(', ')} still ${holders.length === 1 ? 'holds a copy' : 'hold copies'}`);
+    else log(`delivery cleanup${applyHere ? ' --apply' : ''} for ${name}:`);
+    const r = runTool('delivery', ['cleanup', ...(applyHere ? ['--apply'] : [])], { cwd: project.path, env: { ...process.env, ...projectGithubEnvironment(project) }, timeout: 600000 });
+    const said = `${r?.stdout ?? ''}${r?.stderr ?? ''}`.replace(/\s+$/, '');
+    for (const line of said ? said.split(/\r?\n/) : []) log(`  ${line}`);
+    if (!r || r.error || r.code !== 0) { failures++; log(`  delivery cleanup for ${name} failed${r?.error ? ` (${r.error.message})` : r ? ` (exit ${r.code})` : ''}`); }
+  }
+  return { failures };
+}
+function runTidy(h, { apply, taskFolders = false, log = console.log }) {
+  const folders = tidyTaskFolders(h, apply, log);
+  const delivery = taskFolders ? { failures: 0 } : tidyDelivery(h, apply, log);
+  return { failures: folders.failures + delivery.failures };
+}
+// One cheap line for crew start: closed task folders with entries tidy may remove.
+function tidyHint(h) {
+  let names = [];
+  try { names = fs.readdirSync(h.tasks); } catch { return null; }
+  const deadline = Date.now() + 1000;
+  let folders = 0;
+  for (const id of names) {
+    if (Date.now() > deadline) break;
+    const task = validId(id) ? readJson(taskFile(h, id)) : null;
+    if (!task || task.id !== id || tidyEligible(task)) continue;
+    let entries = [];
+    try { entries = fs.readdirSync(taskDir(h, id)); } catch { continue; }
+    if (entries.some(name => !TASK_RECORDS.has(name) && !TASK_PACKET.test(name) && !TASK_LOCK.test(name) && !UNIQUE_WORK.test(name) && !EVIDENCE_FILE.test(name) && name !== 'evidence')) folders++;
+  }
+  return folders ? `${plural(folders, 'closed task folder')} ${folders === 1 ? 'holds' : 'hold'} more than records; preview with crew tidy (crew end tidies them)` : null;
+}
 function cmdTidy(args) {
   const known = ['--apply', '--task-folders'];
   const unknown = args.find(a => !known.includes(a));
   if (unknown) refuse(`Usage: crew tidy [--task-folders] [--apply] (unknown: ${unknown})`, 2);
   const h = home(), apply = args.includes('--apply');
   if (apply) requireOwner(h, 'tidy this home');
-  const result = tidyTaskFolders(h, apply);
+  const result = runTidy(h, { apply, taskFolders: args.includes('--task-folders') });
   if (result.failures) process.exitCode = 1;
 }
 
@@ -5882,6 +5931,8 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
       policyRefusal/needsPerson: passive exact refusal facts; console escapes controls, JSON retains raw text; status never sends notices
       owner wait renews strictly above context-limit in the same copy; busy dirty work defers, unknown evidence never launches a writer
   crew tidy [--task-folders] [--apply]     preview pruning closed task folders to records; --apply (owner) removes
+      then relays delivery cleanup [--apply] per delivery project (apply skipped while its copies are held);
+      --task-folders skips that; crew end runs crew tidy --apply before releasing the home
       keeps records, evidence (16 MiB/file, 64 MiB/task), patches, bundles, Git repositories, what report.md names
       and anything not fully inspected, each with its reason; coordinator/.lavish and kept are listed, never deleted
   crew stop <id> [--force]                 ask the worker to leave
