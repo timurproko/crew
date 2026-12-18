@@ -718,11 +718,12 @@ the following precedence describes legacy registrations without that selection:
 - `crew review` and `crew tell` work the same way for a workflow project's implementation.
 
 A workflow ship can also report its delivery in a shared small-change batch. Start the report
-with `Implementation: <batch PR link>` and add `Commit: <full item SHA>` on its own line
-when the item was committed outside the task branch. Otherwise Crew uses the task tip saved
-by `crew done`. GitHub must show that exact commit in the same-repository
-`chore/small-batch-<YYYYMMDD>-<n>` PR into the default branch. Wait reviews and observes CI
-at the cumulative PR head; it does not send automatic fix requests for a shared batch.
+with `Implementation: <batch PR link>`. To identify items explicitly, including ones committed
+outside the task branch, add one `Commit: <full item SHA>` line per item. GitHub must show
+all listed commits in the same-repository `chore/small-batch-<YYYYMMDD>-<n>` PR into the
+default branch. With no `Commit:` lines, Crew verifies the task tip saved by `crew done`
+instead. Wait reviews and observes CI at the cumulative PR head; it does not send automatic
+fix requests for a shared batch.
 Land records a verified draft or sealed batch without pushing the task branch. Merged cleanup
 still checks the local copy for private commits, uncommitted changes and other protections.
 

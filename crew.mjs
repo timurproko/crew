@@ -4657,11 +4657,14 @@ function verifiedSmallBatch(task, url, repository, expected, deadline) {
   if (!task.workflow || task.kind !== 'ship' || !reviewSha(expected.headRefOid)) return null;
   const text = reportText(task), first = text.split(/\r?\n/, 1)[0];
   if (!/^Implementation:/i.test(first) || canonicalPrUrl(PR_LINK.exec(first)?.[0])?.toLowerCase() !== canonicalPrUrl(url)?.toLowerCase()) return null;
-  // A worker can report its item from the batch worktree. Otherwise use the
+  // Verify every explicitly reported item. With no item lines, use the
   // task-branch tip saved by done, not today's potentially different local HEAD.
-  const commits = [...text.matchAll(/^(?:[-*] )?(?:Commit:|\*\*Commit:\*\*)[ \t]+`?([a-f0-9]{40}|[a-f0-9]{64})`?[ \t]*\r?$/gim)];
-  const item = commits.length ? (commits.length === 1 ? commits[0][1].toLowerCase() : null) : task.reportedHead;
-  if (!reviewSha(item)) return null;
+  const commits = text.matchAll(/^(?:[-*] )?(?:Commit:|\*\*Commit:\*\*)[ \t]+`?([a-f0-9]{40}|[a-f0-9]{64})`?[ \t]*\r?$/gim);
+  const missing = new Set(Array.from(commits, match => match[1].toLowerCase()));
+  if (!missing.size) {
+    if (!reviewSha(task.reportedHead)) return null;
+    missing.add(task.reportedHead);
+  }
   // PR membership, not merely ancestry: a default-branch commit cannot identify
   // an unrelated batch. Keep every page bound to the initial PR snapshot.
   let cursor = null;
@@ -4673,7 +4676,8 @@ function verifiedSmallBatch(task, url, repository, expected, deadline) {
         || pr.headRepository?.nameWithOwner?.toLowerCase() !== repository || pr.repository?.nameWithOwner?.toLowerCase() !== repository
         || !pr.baseRefName || pr.baseRefName !== pr.repository?.defaultBranchRef?.name
         || !Array.isArray(list?.nodes)) return null;
-    if (list.nodes.some(node => node?.commit?.oid === item)) return found;
+    for (const node of list.nodes) missing.delete(node?.commit?.oid);
+    if (!missing.size) return found;
     if (list.pageInfo?.hasNextPage !== true || typeof list.pageInfo.endCursor !== 'string' || !list.pageInfo.endCursor || list.pageInfo.endCursor === cursor) return null;
     cursor = list.pageInfo.endCursor;
   }
