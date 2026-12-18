@@ -7249,6 +7249,46 @@ gapTests['small-batch-delivery'] = () => {
   assert.equal(git('-C', invalid.worktree, 'rev-parse', 'HEAD').trim(), privateHead);
 };
 
+gapTests['small-batch-multiple-items'] = () => {
+  const f = reviewLabelsFixture('batch-items'), url = 'https://github.com/acme/demo/pull/247';
+  const ship = f.spawn('xrbuild-batch11', ['--kind', 'ship', '--type', 'chore', '--agent', 'pi', '--auto-review']);
+  f.save({ ...ship, workflow: 'delivery', deliveryKind: 'workflow' });
+  const remote = reviewRemote(f, ship);
+  git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${ship.branch}`);
+  const base = git('-C', ship.worktree, 'rev-parse', 'HEAD').trim();
+  const items = Array.from({ length: 7 }, (_, i) => commit(ship.worktree, { [`item-${i}.txt`]: `fix ${i}` }, `implement item ${i}`));
+  const head = items.at(-1), batch = 'chore/small-batch-20261218-2';
+  git('-C', ship.worktree, 'push', '-q', 'origin', `HEAD:refs/heads/${batch}`, 'HEAD:refs/pull/247/head');
+  const pr = recordedRestPr(247, batch, 'pull-get-open.json');
+  pr.head.sha = head; pr.base.sha = base; pr.draft = true;
+  const repository = { nameWithOwner: 'acme/demo', defaultBranchRef: { name: 'main' } };
+  const commits = shas => ({ nodes: shas.map(oid => ({ commit: { oid } })), pageInfo: { hasNextPage: false } });
+  const recorded = { url, state: 'OPEN', headRefName: batch, headRefOid: head, headRepository: repository,
+    baseRefName: 'main', repository, isDraft: true, body: pr.body, commits: commits(items) };
+  f.control({ prResponse: pr, recordedPr: { ...recorded, commits: commits(items.filter((_, i) => i !== 3)) }, head,
+    requiredChecks: [{ context: 'suite', app: 42 }],
+    checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'success' }] });
+  let r = f.done(ship, `Implementation: ${url}\nHead: ${head}\n\n${items.map((sha, i) => `${i + 1}. Item fix\n\nCommit: ${sha}`).join('\n\n')}`);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(ship.id).reportedHead, head);
+  r = f.call(['land', ship.id]); assert.notEqual(r.code, 0, r.out);
+  assert.match(r.out, /small-change batch identity or item commit could not be verified/);
+
+  f.control({ recordedPr: recorded });
+  r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`required CI green at ${head}`));
+  const review = f.task(`${ship.id}-review`);
+  assert.equal(review.reviewHead, head); assert.equal(review.pr, url);
+  assert.equal(git('-C', ship.worktree, 'rev-parse', 'HEAD').trim(), head);
+  assert.equal(git('--git-dir', remote, 'for-each-ref', `refs/heads/${ship.branch}`).trim(), '', 'The task branch was not published');
+
+  f.control({ recordedPr: { ...recorded, state: 'MERGED', mergedAt: '2026-12-18T12:00:00Z' } });
+  git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${batch}`);
+  r = f.call(['status']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /auto-finish xrbuild-batch11: finished/);
+  assert.equal(f.task(ship.id).state, 'closed');
+};
+
 gapTests['auto-fix-handovers'] = () => {
   const f = autoFixFixture('context'), review = f.start().task;
   f.done(review, 'CHANGES NEEDED\nBLOCKING code.js: fix the behavior.');
