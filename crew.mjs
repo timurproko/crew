@@ -2036,6 +2036,7 @@ export function briefText({ id, kind, task, worktree, project, report, tools = [
             `- A change the skill says needs a plan: open the plan as a draft pull request in the skill's body format, then STOP: write \`Plan: <pull request link>\` as the first line of your report, the plan in a few lines below it, and run \`crew done ${id}\`. Implement only after you are told the plan is approved.`,
             '- A small fix the skill allows without a plan: implement it in a draft pull request with the body in the skill\'s format, ticking each outcome as it lands.',
             '- Once implemented, the first line of your report is `Implementation: <pull request link>`. Every report starts with one of these two lines.',
+            '- For a small-change batch, include `Commit: <full SHA of your item>` on its own line, not the cumulative batch head.',
             '- Never mark the pull request ready and never merge it.']
           : ['- Make your changes on the branch already checked out here, commit and push them. Do not open or merge a pull request yourself; crew land handles its publication.']),
     ...(kind === 'ship' && gate ? [
@@ -3003,7 +3004,7 @@ const eventLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').
 // A check result is not a readiness certificate, even when every observed row succeeds.
 function observeTaskCi(task) {
   try {
-    const context = taskPullRequest({ ...task, pr: task.reviewWatch?.pr ?? task.pr, report: '' });
+    const context = taskPullRequest(task, undefined, observedPrUrl(task));
     if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('verified open PR unavailable');
     const head = context.pr.head.sha, rows = [];
     for (const kind of ['check-runs', 'statuses']) {
@@ -3028,7 +3029,8 @@ function observeTaskCi(task) {
     }
     const current = context.get(`pulls/${context.number}`);
     if (current.state !== 'open' || current.merged_at || current.head?.sha !== head || current.head?.ref !== context.pr.head.ref
-        || current.head?.repo?.full_name !== context.pr.head.repo.full_name) throw Error('PR head or identity changed during CI observation');
+        || current.head?.repo?.full_name !== context.pr.head.repo.full_name
+        || context.batch && !sameBatchTarget(context.pr, current)) throw Error('PR head or identity changed during CI observation');
     if (!rows.length) throw Error('no check runs or statuses; required-check readiness unknown');
     rows.sort((a, b) => a.name.localeCompare(b.name) || String(a.id).localeCompare(String(b.id)));
     return { head, rows, text: `CI results at ${head}: ${rows.map(row => `${row.name}: ${row.state}${row.link ? ` (${row.link})` : ''}`).join('; ')} (observations, not required-check readiness)` };
@@ -3039,16 +3041,17 @@ function observeTaskCi(task) {
 
 function observeRequiredCi(task, deadline = Date.now() + 10000) {
   try {
-    const context = taskPullRequest({ ...task, pr: task.reviewWatch?.pr ?? task.pr, report: '' }, deadline);
+    const context = taskPullRequest(task, deadline, observedPrUrl(task));
     if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('verified open PR unavailable');
     const revalidate = () => {
       const current = context.get(`pulls/${context.number}`);
       if (current.state !== 'open' || current.merged_at || current.head?.sha !== context.pr.head.sha
           || current.head?.ref !== context.pr.head.ref || current.head?.repo?.full_name !== context.pr.head.repo.full_name
-          || current.base?.ref !== context.pr.base?.ref) throw Error('PR head or identity changed during required CI observation');
+          || current.base?.ref !== context.pr.base?.ref
+          || context.batch && !sameBatchTarget(context.pr, current)) throw Error('PR head or identity changed during required CI observation');
     };
     const result = evaluateRequiredCi({ ...context, revalidate });
-    return { ...result, ...(result.reason ? { reason: redactGithub(result.reason) } : {}), pr: canonicalPrUrl(context.url), base: context.pr.base?.ref };
+    return { ...result, ...(result.reason ? { reason: redactGithub(result.reason) } : {}), pr: canonicalPrUrl(context.url), base: context.pr.base?.ref, ...(context.batch ? { batch: true } : {}) };
   } catch (error) { return { state: 'unavailable', reason: redactGithub(error.message), rows: [], failed: [] }; }
 }
 function automaticReviewFact(h, task, snapshot) {
@@ -3066,7 +3069,8 @@ function automaticReviewFact(h, task, snapshot) {
 }
 const ciFactKey = snapshot => eventFingerprint(snapshot ? [snapshot.pr, snapshot.head, snapshot.state, snapshot.rows] : null);
 function automaticFixRound(h, id, snapshot, recoveryEnabled) {
-  if (!ownerState(h).mine) return null;
+  // The head includes other items; failure is not authority to repair a shared batch.
+  if (snapshot.batch || !ownerState(h).mine) return null;
   return withOwnedProcessLock(path.join(taskDir(h, id), 'auto-fix.lock'), () => {
     let task = loadTask(h, id);
     if (!task.autoFix?.enabled || !task.autoReview || task.kind !== 'ship' || task.selfFix
@@ -3099,7 +3103,7 @@ function automaticFixRound(h, id, snapshot, recoveryEnabled) {
     if (!failed) return null; // readiness notices are separate from rework
     if (action?.status === 'delivered') {
       try {
-        const fresh = taskPullRequest({ ...task, pr: snapshot.pr, report: '' });
+        const fresh = taskPullRequest(task, undefined, snapshot.pr);
         if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
             || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base) return null;
       } catch { return null; }
@@ -3137,7 +3141,7 @@ function automaticFixRound(h, id, snapshot, recoveryEnabled) {
             || ciFactKey(current.autoFix?.ci) !== ciFactKey(snapshot)) throw Error('author generation/report or CI evidence changed; nothing was sent');
         sendTaskTell(h, current, `Read the combined fix packet at \`${packet}\`. Address only its BLOCKING findings and failed required CI in one fix push; FOLLOW-UP items are separate backlog work.`, true, {
           id: prepared.id, recoveryEnabled, validate: () => {
-            const fresh = taskPullRequest({ ...current, pr: snapshot.pr, report: '' });
+            const fresh = taskPullRequest(current, undefined, snapshot.pr);
             if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
                 || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base || automaticReviewFact(h, current, snapshot).fingerprint !== review.fingerprint) throw Error('PR head, identity or review changed; nothing was sent');
           },
@@ -3174,7 +3178,7 @@ function automaticReadiness(h, id, snapshot) {
       try {
         // This is a notice publication, not a mergeability certificate. Recheck
         // the locator/head immediately before publishing, never use a local ref.
-        const fresh = taskPullRequest({ ...task, pr: snapshot.pr, report: '' });
+        const fresh = taskPullRequest(task, undefined, snapshot.pr);
         if (!fresh || fresh.pr.state !== 'open' || fresh.pr.merged_at || fresh.pr.head.sha !== snapshot.head
             || canonicalPrUrl(fresh.url) !== snapshot.pr || fresh.pr.base?.ref !== snapshot.base) eligible = false;
       } catch { eligible = false; }
@@ -3697,37 +3701,47 @@ const projectOf = (h, task) => (task.projectPath ? { path: task.projectPath } : 
 // read-only by its brief; what it leaves behind is scratch. Derive protection from the exact
 // snapshot that will become the accepted baseline, never an earlier clean inspection.
 // { dirty: files or null when git could not tell, keep }.
-// PR identity/merge proof comes only from GitHub and the project's origin, never
-// from a copy's HEAD, origin spelling, existence or current pool lease.
-function recordedTaskPr(h, task) {
-  const url = canonicalPrUrl(task.pr ?? task.prFacts?.url), project = projectOf(h, task);
-  if (task.kind !== 'ship' || !url || !project?.path) return { why: 'no recorded pull request or project' };
-  const origin = run('git', ['-C', project.path, 'config', '--get', 'remote.origin.url'], { timeout: 10000 });
+// Resolve the configured origin, not a local Git URL rewrite or the report link.
+function githubOrigin(origin, timeout = 10000) {
   if (origin.code !== 0) return { why: 'project repository could not be read' };
   const remote = /^(https:\/\/|ssh:\/\/git@|git@)([a-z0-9][a-z0-9.-]*)(?:\/|:)([^\s]+)$/i.exec(origin.stdout.trim());
   if (!remote) return { why: 'project origin is not a GitHub repository' };
   let host = remote[2].toLowerCase();
   if (host !== 'github.com' && remote[1] !== 'https://') {
-    const config = run('ssh', ['-G', host], { timeout: 10000 });
+    const config = run('ssh', ['-G', host], { timeout });
     if (config.code !== 0) return { why: 'project SSH repository alias could not be resolved' };
     host = /^hostname\s+(\S+)\s*$/mi.exec(config.stdout)?.[1]?.toLowerCase();
   }
   const repository = remote[3].replace(/\.git\/?$/i, '').replace(/\/$/, '');
-  if (host !== 'github.com' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository)
-    || !url.toLowerCase().startsWith(`https://github.com/${repository.toLowerCase()}/pull/`)) return { why: 'pull request repository does not match the project' };
+  if (host !== 'github.com' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository)) return { why: 'pull request repository does not match the project' };
+  return { repository: repository.toLowerCase() };
+}
+// Only a reported workflow batch item can substitute for an exact branch match.
+function recordedTaskPr(h, task) {
+  const url = canonicalPrUrl(task.pr ?? task.prFacts?.url), project = projectOf(h, task);
+  if (task.kind !== 'ship' || !url || !project?.path) return { why: 'no recorded pull request or project' };
+  const { repository, why } = githubOrigin(run('git', ['-C', project.path, 'config', '--get', 'remote.origin.url'], { timeout: 10000 }));
+  if (why) return { why };
+  if (!url.toLowerCase().startsWith(`https://github.com/${repository}/pull/`)) return { why: 'pull request repository does not match the project' };
   const read = () => readPrAtUrl(url, 'headRefOid headRefName headRepository { nameWithOwner } mergeCommit { oid }', { project, cwd: project.path, timeout: 15000 });
   const found = read() ?? read(); // One retry for startup, transport or authentication failures.
   if (!found) return { why: 'GitHub could not be read (timeout/auth); retry or check GitHub login' };
   const pr = found.pr;
   if (!pr) return { why: 'recorded pull request was not found on GitHub' };
-  if (pr.headRefName !== branchOf(task) || pr.headRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase())
-    return { why: 'pull request branch or repository does not match the task' };
+  if (pr.headRepository?.nameWithOwner?.toLowerCase() !== repository) return { why: 'pull request branch or repository does not match the task' };
+  if (pr.headRefName !== branchOf(task)) {
+    if (!SMALL_BATCH_BRANCH.test(pr.headRefName)) return { why: 'pull request branch or repository does not match the task' };
+    const batch = verifiedSmallBatch(task, url, repository, pr, Date.now() + 10000);
+    if (!batch) return { batchUnproven: true, why: 'small-change batch identity or item commit could not be verified' };
+    rememberTaskPr(h, task, batch.facts);
+    return { state: batch.pr.state, pr: batch.pr, batch: true };
+  }
   rememberTaskPr(h, task, found.facts);
   return { state: pr.state, pr };
 }
 // Copy-disposal proof remains separately scoped to this repository and current
 // head. Detached merged copies are fine; unrelated branches and private heads are not.
-function closedPrScratch(h, task, recorded = null) {
+function closedPrScratch(h, task, recorded = null, { allowOpenBatch = false } = {}) {
   const project = projectOf(h, task);
   if (task.kind !== 'ship' || !project?.path || !fs.existsSync(path.join(task.worktree, '.git'))) return null;
   const git = (...a) => run('git', ['-C', task.worktree, ...a], { githubProject: project, timeout: 10000 });
@@ -3735,11 +3749,21 @@ function closedPrScratch(h, task, recorded = null) {
   const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
   const original = parent('rev-parse', '--path-format=absolute', '--git-common-dir');
   if (common.code !== 0 || original.code !== 0 || comparablePath(common.stdout.trim()) !== comparablePath(original.stdout.trim())) return null;
-  const { pr } = recorded ?? recordedTaskPr(h, task);
+  const { pr, batch } = recorded ?? recordedTaskPr(h, task);
   if (!pr) return null;
   const branch = git('symbolic-ref', '-q', 'HEAD');
   if (branch.code !== 0 && !(branch.code === 1 && pr.state === 'MERGED')
     || branch.code === 0 && branch.stdout.trim() !== `refs/heads/${branchOf(task)}`) return null;
+  if (batch) {
+    const head = git('rev-parse', '--verify', 'HEAD').stdout.trim();
+    // The item may have been committed in a separate batch worktree. Prove the
+    // *current* task copy also has no private commits before landing or returning it.
+    const number = Number(pr.url.split('/').filter(Boolean).at(-1));
+    if (!reviewSha(head) || head !== pr.headRefOid && (!fetchReviewHead(git, number, pr.headRefOid)
+        || git('merge-base', '--is-ancestor', head, pr.headRefOid).code !== 0))
+      return { state: pr.state, why: 'unpublished work or a local head not covered by the batch PR' };
+    return pr.state === 'OPEN' && !allowOpenBatch ? null : { head, state: pr.state };
+  }
   if (pr.state === 'OPEN') {
     const ahead = unpushedCommits(git, branchOf(task));
     if (ahead === undefined || ahead === null) return { state: pr.state, why: 'publication that could not be proved against origin' };
@@ -4451,7 +4475,8 @@ function startReview(h, id, flags = {}, expectedHead = null) {
   const delta = !!reviewBase && coverage.mode === 'delta' && (!approvedHead || approval.mode === 'delta');
   const previousReport = validId(task.reviewVerdict?.reviewer) ? path.join(taskDir(h, task.reviewVerdict.reviewer), 'report.md') : null;
   const text = [
-    `Review the work of task ${id}. It is the branch \`${branchOf(task)}\` of this repository; you are on the commit it started from.`,
+    known.batch ? `Review the work of task ${id} at the published head of batch branch \`${known.batch}\`.`
+      : `Review the work of task ${id}. It is the branch \`${branchOf(task)}\` of this repository; you are on the commit it started from.`,
     '', delta ? `- The fixed head is \`${target}\`. Review only the delta scope below; use earlier files only as context.` : `- Review the fixed head \`${target}\` with \`git log HEAD..${target}\` and \`git diff HEAD...${target}\`. Read the changed files whole where the diff is not enough.`,
     ...(delta ? [
       `- This is a DELTA review of \`${reviewBase}..${target}\`, covering only the fix, not a re-review of unchanged work. Inspect \`git log ${reviewBase}..${target}\`.`,
@@ -4602,30 +4627,60 @@ function pullRequestReviewHead(task, known) {
     const origin = run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 });
     // Legacy reported local-only projects have no remote but can still review local work.
     if (origin.code !== 0 && task.state === 'reported') { known.pr = canonicalPrUrl(url); return local; }
-    const context = taskPullRequest({ ...task, pr: url, report: '' });
+    const context = taskPullRequest(task, undefined, url);
     if (!context || context.pr.state !== 'open' || context.pr.merged_at) throw Error('no verified open PR');
     const head = context.pr.head.sha;
     known.pr = context.url;
     known.head = head;
+    if (context.batch) known.batch = context.pr.head.ref;
     const git = (...args) => run('git', ['-C', task.worktree, ...args], { githubProject: githubProjectForTask(task), timeout: 10000,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
-    if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-      git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', `refs/pull/${context.number}/head`);
-      if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) {
-        git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', head);
-        if (git('cat-file', '-e', `${head}^{commit}`).code !== 0) throw Error('exact published head could not be fetched');
-      }
-    }
+    if (!fetchReviewHead(git, context.number, head)) throw Error('exact published head could not be fetched');
     return head;
   } catch (error) {
     if (task.state === 'reported' && !known.head) return local;
     refuse(`Task ${task.id}: cannot review its pushed head (${error.message}); nothing was reviewed.`, 6);
   }
 }
-// Existing-PR publication must prove repository and branch identity; the report
-// link is only a locator. This helper does not gate review or poll CI.
-function taskPullRequest(task, deadline = Date.now() + 10000) {
-  let url = reviewPrUrl(task);
+function fetchReviewHead(git, number, head) {
+  const hasHead = () => git('cat-file', '-e', `${head}^{commit}`).code === 0;
+  for (const ref of [`refs/pull/${number}/head`, head]) {
+    if (hasHead()) return true;
+    git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', ref);
+  }
+  return hasHead();
+}
+const SMALL_BATCH_BRANCH = /^chore\/small-batch-\d{8}-[1-9]\d*$/;
+const sameBatchTarget = (pr, current) => current.base?.ref === pr.base.ref && current.base?.repo?.default_branch === pr.base.ref
+  && current.base?.repo?.full_name === pr.base.repo.full_name;
+function verifiedSmallBatch(task, url, repository, expected, deadline) {
+  if (!task.workflow || task.kind !== 'ship' || !reviewSha(expected.headRefOid)) return null;
+  const text = reportText(task), first = text.split(/\r?\n/, 1)[0];
+  if (!/^Implementation:/i.test(first) || canonicalPrUrl(PR_LINK.exec(first)?.[0])?.toLowerCase() !== canonicalPrUrl(url)?.toLowerCase()) return null;
+  // A worker can report its item from the batch worktree. Otherwise use the
+  // task-branch tip saved by done, not today's potentially different local HEAD.
+  const commits = [...text.matchAll(/^(?:[-*] )?(?:Commit:|\*\*Commit:\*\*)[ \t]+`?([a-f0-9]{40}|[a-f0-9]{64})`?[ \t]*\r?$/gim)];
+  const item = commits.length ? (commits.length === 1 ? commits[0][1].toLowerCase() : null) : task.reportedHead;
+  if (!reviewSha(item)) return null;
+  // PR membership, not merely ancestry: a default-branch commit cannot identify
+  // an unrelated batch. Keep every page bound to the initial PR snapshot.
+  let cursor = null;
+  for (let page = 0; page < 3 && Date.now() < deadline; page++) {
+    const found = readPrAtUrl(url, `headRefName headRefOid headRepository { nameWithOwner } baseRefName repository { nameWithOwner defaultBranchRef { name } } mergeCommit { oid } isDraft body commits(first:100${cursor ? `,after:${JSON.stringify(cursor)}` : ''}) { nodes { commit { oid } } pageInfo { hasNextPage endCursor } }`,
+      { task, timeout: Math.max(1, Math.min(2000, deadline - Date.now())) });
+    const pr = found?.pr, list = pr?.commits;
+    if (!pr || pr.state !== expected.state || pr.headRefName !== expected.headRefName || pr.headRefOid !== expected.headRefOid
+        || pr.headRepository?.nameWithOwner?.toLowerCase() !== repository || pr.repository?.nameWithOwner?.toLowerCase() !== repository
+        || !pr.baseRefName || pr.baseRefName !== pr.repository?.defaultBranchRef?.name
+        || !Array.isArray(list?.nodes)) return null;
+    if (list.nodes.some(node => node?.commit?.oid === item)) return found;
+    if (list.pageInfo?.hasNextPage !== true || typeof list.pageInfo.endCursor !== 'string' || !list.pageInfo.endCursor || list.pageInfo.endCursor === cursor) return null;
+    cursor = list.pageInfo.endCursor;
+  }
+  return null;
+}
+// Existing-PR publication must prove repository and branch (or batch item) identity.
+function taskPullRequest(task, deadline = Date.now() + 10000, url = reviewPrUrl(task)) {
   if (!url && task.workflow) {
     const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
     if (found.code !== 0) throw Error('implementation PR could not be read');
@@ -4637,7 +4692,15 @@ function taskPullRequest(task, deadline = Date.now() + 10000) {
   const repository = /[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/.exec(origin.stdout.trim())?.[1];
   const current = run('git', ['-C', task.worktree, 'symbolic-ref', '--short', 'HEAD'], { timeout: 2000 });
   if (current.code !== 0 || current.stdout.trim() !== branchOf(task)) throw Error('copy is not on its recorded branch');
-  if (origin.code !== 0 || repository?.toLowerCase() !== api.repository.toLowerCase() || pr.number !== api.number || canonicalPrUrl(pr.html_url)?.toLowerCase() !== canonicalPrUrl(url)?.toLowerCase() || pr.head?.ref !== branchOf(task) || pr.head?.repo?.full_name?.toLowerCase() !== api.repository.toLowerCase() || !reviewSha(pr.head?.sha)) throw Error('PR repository, branch or head identity is unproven');
+  const repo = api.repository.toLowerCase(), isBatch = pr.head?.ref !== branchOf(task) && SMALL_BATCH_BRANCH.test(pr.head?.ref);
+  const originRepo = isBatch ? githubOrigin(origin, 2000).repository : repository?.toLowerCase();
+  if (origin.code !== 0 || originRepo !== repo || pr.number !== api.number || canonicalPrUrl(pr.html_url)?.toLowerCase() !== canonicalPrUrl(url)?.toLowerCase() || pr.head?.repo?.full_name?.toLowerCase() !== repo || !reviewSha(pr.head?.sha)) throw Error('PR repository, branch or head identity is unproven');
+  if (pr.head.ref !== branchOf(task)) {
+    const batch = isBatch && api.hostname === 'github.com' && pr.state === 'open' && !pr.merged_at && pr.base?.repo?.full_name?.toLowerCase() === repo
+      && verifiedSmallBatch(task, url, repo, { state: 'OPEN', headRefName: pr.head.ref, headRefOid: pr.head.sha }, deadline);
+    if (!batch || batch.pr.baseRefName !== pr.base?.ref || pr.base.repo.default_branch !== pr.base.ref) throw Error('PR repository, branch or head identity is unproven');
+    return { ...api, url, pr, batch: true };
+  }
   return { ...api, url, pr };
 }
 function staleApproval(id) {
@@ -4645,6 +4708,7 @@ function staleApproval(id) {
 }
 const reviewSha = value => typeof value === 'string' && /^[a-f0-9]{40,64}$/.test(value);
 const approvedHeadOf = task => task.approvedHead ?? (task.reviewVerdict?.verdict === 'APPROVE' ? task.reviewVerdict.head : null);
+const observedPrUrl = task => task.reviewWatch?.pr ?? task.pr ?? task.prFacts?.url ?? task.reviewVerdict?.pr ?? null;
 function reviewPrUrl(task) {
   const text = fs.existsSync(task.report ?? '') ? fs.readFileSync(task.report, 'utf8') : '';
   // Gate reports can put their URL after a summary; workflow reports reserve line one.
@@ -5110,13 +5174,20 @@ function cmdLand(args) {
     // Delivered means the pull request holds every commit of the copy; the worker pushes them.
     if (remote.code !== 0) no('the project has no `origin`, so it has no pull request to record.');
     const behind = unpushedCommits(git, branchOf(task));
-    if (behind === undefined) no('the project\'s origin could not be reached. Try again.', 4);
-    if (behind) no(`its copy has ${behind} commit${behind === 1 ? '' : 's'} that the pushed branch ${branchOf(task)} lacks. Tell the worker: crew tell ${id} "push your last commits to the pull request"`);
-    const found = pullRequestOf(task, branchOf(task), { firstLine: true });
+    const reported = PR_LINK.exec(firstReportLine(task))?.[0];
+    const delivery = reported && behind !== 0 ? recordedTaskPr(h, { ...task, pr: reported }) : null;
+    if (delivery?.batchUnproven) no(delivery.why);
+    if (!delivery?.batch) {
+      if (behind === undefined) no('the project\'s origin could not be reached. Try again.', 4);
+      if (behind) no(`its copy has ${behind} commit${behind === 1 ? '' : 's'} that the pushed branch ${branchOf(task)} lacks. Tell the worker: crew tell ${id} "push your last commits to the pull request"`);
+    }
+    const found = reported ?? pullRequestOf(task, branchOf(task), { firstLine: true });
     if (!found) no(`the worker has not opened its pull request yet. Tell it: crew tell ${id} "open the draft pull request as the change-delivery skill says and put Implementation: <its link> in the first line of your report"`);
-    if (behind === null) {
-      const proof = closedPrScratch(h, { ...task, pr: found });
-      if (proof?.state !== 'MERGED' || proof.why) no(`its branch ${branchOf(task)} is not pushed. Tell the worker: crew tell ${id} "push your branch and open the draft pull request as the change-delivery skill says"`);
+    if (delivery?.batch || behind === null) {
+      const proof = closedPrScratch(h, { ...task, pr: found }, delivery, { allowOpenBatch: true });
+      if (delivery?.batch) {
+        if (!proof || proof.why || !['OPEN', 'MERGED'].includes(proof.state)) no(proof?.why ?? 'its copy or batch delivery could not be verified');
+      } else if (proof?.state !== 'MERGED' || proof.why) no(`its branch ${branchOf(task)} is not pushed. Tell the worker: crew tell ${id} "push your branch and open the draft pull request as the change-delivery skill says"`);
     }
     saveTask(h, { ...loadTask(h, id), pr: found, landed: now() });
     publishTaskTerminal(loadTask(h, id));
