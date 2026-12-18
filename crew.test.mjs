@@ -6208,6 +6208,9 @@ if((s.duringVerdict || s.duringFinish) && task?.state==='working' && endpoint.en
   }
 }
 if(endpoint==='graphql') {
+  if(s.recordedPr && a.some(arg=>arg.includes('pullRequests(first:1)'))) {
+    console.log(JSON.stringify({data:{repository:{nameWithOwner:'acme/demo',pullRequests:{totalCount:1},pullRequest:s.recordedPr}}})); process.exit(0);
+  }
   if(s.requiredDenied) fail('required policy denied');
   const checks=s.checks??[],statuses=s.statuses??[],requirements=s.requiredChecks??[];
   const nodes=[...checks.map(c=>({__typename:'CheckRun',databaseId:c.id,name:c.name,status:c.status.toUpperCase(),conclusion:c.conclusion?.toUpperCase()??null,
@@ -7178,6 +7181,73 @@ function autoFixFixture(name) {
   const push = name => { const head = commit(ship.worktree, { [`${name}.txt`]: name }, name); git('-C', ship.worktree, 'push', '-q', 'origin', ship.branch); f.control({ head }); return head; };
   return { ...f, ship, ci, wait, sends, push };
 }
+
+gapTests['small-batch-delivery'] = () => {
+  const f = reviewLabelsFixture('small-batch'), url = 'https://github.com/acme/demo/pull/42';
+  const ship = f.parent('ship', { workflow: 'delivery', autoReview: true, autoFix: { enabled: true } });
+  const remote = reviewRemote(f, ship);
+  git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${ship.branch}`);
+  const base = git('-C', ship.worktree, 'rev-parse', 'HEAD').trim();
+  const item = commit(ship.worktree, { 'task.txt': 'task item' }, 'implement task item');
+  const head = commit(ship.worktree, { 'other.txt': 'another item' }, 'append another item');
+  const batch = 'chore/small-batch-20261218-1';
+  git('-C', ship.worktree, 'push', '-q', 'origin', `${head}:refs/heads/${batch}`, `${head}:refs/pull/42/head`);
+  git('-C', ship.worktree, 'reset', '--hard', item);
+  const pr = recordedRestPr(42, batch, 'pull-get-open.json');
+  pr.head.sha = head; pr.base.sha = base; pr.draft = true;
+  const repository = { nameWithOwner: 'acme/demo', defaultBranchRef: { name: 'main' } };
+  const recorded = { url, state: 'OPEN', headRefName: batch, headRefOid: head, headRepository: repository,
+    baseRefName: 'main', repository, isDraft: true, body: pr.body, commits: { nodes: [item, head].map(oid => ({ commit: { oid } })), pageInfo: { hasNextPage: false } } };
+  f.control({ prResponse: pr, recordedPr: recorded, head, requiredChecks: [{ context: 'suite', app: 42 }],
+    checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'success' }] });
+  let r = f.done(ship); assert.equal(r.code, 0, r.out);
+  r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`required CI green at ${head}`));
+  assert.equal(f.task('ship-review').reviewHead, head);
+  assert.equal(f.task('ship-review').pr, url);
+  assert.equal(git('-C', ship.worktree, 'rev-parse', 'HEAD').trim(), item, 'Review does not move the task branch');
+  r = f.call(['land', ship.id]); assert.equal(r.code, 0, r.out); assert.match(r.out, /delivered ship: .*draft/);
+  assert.ok(f.task(ship.id).landed);
+  assert.equal(git('--git-dir', remote, 'for-each-ref', `refs/heads/${ship.branch}`).trim(), '', 'Land never publishes the individual branch');
+
+  const external = f.parent('external', { workflow: 'delivery' }, `Implementation: ${url}\nCommit: ${item}`);
+  r = f.done(external); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(external.id).reportedHead, base);
+  f.control({ recordedPr: { ...recorded, isDraft: false } });
+  r = f.call(['land', external.id]); assert.equal(r.code, 0, r.out); assert.match(r.out, /delivered external: .*ready/);
+
+  const unrelated = f.parent('unrelated', { workflow: 'delivery' });
+  r = f.done(unrelated); assert.equal(r.code, 0, r.out);
+  r = f.call(['land', unrelated.id]); assert.notEqual(r.code, 0, r.out);
+  assert.equal(f.task(unrelated.id).landed, undefined, 'Default-branch ancestry alone is not delivery proof');
+
+  const invalid = f.parent('invalid-batch', { workflow: 'delivery' }, `Implementation: ${url}\nCommit: ${item}`);
+  r = f.done(invalid); assert.equal(r.code, 0, r.out);
+  for (const patch of [{ baseRefName: 'other' }, { headRepository: { nameWithOwner: 'fork/demo' } }, { headRefName: 'chore/small-batch-20261218-0' }, { headRefName: 'feature/other' }]) {
+    f.control({ recordedPr: { ...recorded, ...patch } });
+    r = f.call(['land', invalid.id]); assert.notEqual(r.code, 0, r.out);
+    assert.equal(f.task(invalid.id).landed, undefined);
+  }
+  const privateHead = commit(invalid.worktree, { 'private.txt': 'not in the batch' }, 'keep private work');
+  f.control({ recordedPr: recorded });
+  r = f.call(['land', invalid.id]); assert.notEqual(r.code, 0, r.out); assert.match(r.out, /local head not covered/);
+  const review = f.task('ship-review');
+  r = f.done(review, 'CHANGES NEEDED\nBLOCKING other.txt: another batch item is incorrect.'); assert.equal(r.code, 0, r.out);
+  f.control({ head, checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: 'completed', conclusion: 'failure' }] });
+  r = f.call(['wait', ship.id, '--timeout', '0.01']); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI failed at/);
+  assert.equal(f.task(ship.id).autoFix.action, undefined, 'Batch observations do not authorize a fix to a shared branch');
+
+  f.control({ recordedPr: { ...recorded, state: 'MERGED', mergedAt: '2026-12-18T12:00:00Z' } });
+  git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${batch}`);
+  r = f.call(['status']); assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /auto-finish ship: finished/);
+  assert.match(r.out, /auto-finish external: finished/);
+  assert.equal(f.task(ship.id).state, 'closed');
+  assert.equal(f.task(external.id).state, 'closed');
+  assert.equal(f.task(unrelated.id).state, 'reported');
+  assert.equal(f.task(invalid.id).state, 'reported');
+  assert.equal(git('-C', invalid.worktree, 'rev-parse', 'HEAD').trim(), privateHead);
+};
 
 gapTests['auto-fix-handovers'] = () => {
   const f = autoFixFixture('context'), review = f.start().task;

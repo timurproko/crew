@@ -717,6 +717,15 @@ the following precedence describes legacy registrations without that selection:
   accounts, that account is used. crew never merges a project's pull request.
 - `crew review` and `crew tell` work the same way for a workflow project's implementation.
 
+A workflow ship can also report its delivery in a shared small-change batch. Start the report
+with `Implementation: <batch PR link>` and add `Commit: <full item SHA>` on its own line
+when the item was committed outside the task branch. Otherwise Crew uses the task tip saved
+by `crew done`. GitHub must show that exact commit in the same-repository
+`chore/small-batch-<YYYYMMDD>-<n>` PR into the default branch. Wait reviews and observes CI
+at the cumulative PR head; it does not send automatic fix requests for a shared batch.
+Land records a verified draft or sealed batch without pushing the task branch. Merged cleanup
+still checks the local copy for private commits, uncommitted changes and other protections.
+
 For plain projects with an existing open PR, `crew land` publishes clean committed repairs
 to the same recorded branch with an ordinary push; it never opens another PR or force-pushes.
 The worker must report again. PR/repository/branch identity and remote history are checked;
