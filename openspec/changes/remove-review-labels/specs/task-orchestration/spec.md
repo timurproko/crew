@@ -34,7 +34,7 @@ Migration: none.
 
 ### Requirement: Saved review verdicts record the reviewed head
 
-After saving an exact first-line verdict, crew SHALL record it on the reviewer and ship task with the reviewed head, the observed current head, staleness, and whether another review is needed. An APPROVE covering the current head SHALL be recorded as approved without waiting for CI. Non-covered commits after an approval SHALL keep the prior APPROVE and mark it as needing another review, never as CHANGES NEEDED. An unverifiable head SHALL NOT become a CHANGES NEEDED verdict. A missing or malformed verdict SHALL leave the recorded state unchanged. Crew SHALL NOT write GitHub labels for any of this.
+After saving an exact first-line verdict, crew SHALL record it on the reviewer and ship task with the reviewed head, the observed current head, staleness, and whether another review is needed. An APPROVE covering the current head SHALL be recorded as approved without waiting for CI. A missing or malformed verdict SHALL leave the recorded state unchanged. Crew SHALL NOT write GitHub labels for any of this.
 
 #### Scenario: Reviewer approves
 
@@ -56,6 +56,10 @@ After saving an exact first-line verdict, crew SHALL record it on the reviewer a
 - **WHEN** an APPROVE is followed only by covered delivery commits
 - **THEN** the recorded approval still covers the current head
 
+### Requirement: Approvals survive later non-covered commits
+
+Non-covered commits after an approval SHALL keep the prior APPROVE and mark it as needing another review, never as CHANGES NEEDED. An unverifiable head SHALL NOT become a CHANGES NEEDED verdict.
+
 #### Scenario: Non-covered work needs delta review
 
 - **WHEN** a relevant verdict or publication command observes non-covered commits after an approval
@@ -71,6 +75,11 @@ Crew SHALL bound terminal-metadata writes and never fail an otherwise successful
 
 - **WHEN** a metadata hook cannot label its task's recorded terminal
 - **THEN** the command continues with its normal exit result and saved facts, with one warning line and no retry
+
+#### Scenario: GitHub advisory labels are disabled
+
+- **WHEN** repository advisory-label writes are opted out or fail
+- **THEN** local terminal metadata and persisted review context still update independently
 
 #### Scenario: GitHub native approval is opted out
 
