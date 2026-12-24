@@ -1400,7 +1400,7 @@ gapTests['project-kind-ordering'] = async () => {
 gapTests['project-kind-lifecycle'] = () => {
   const tools = projectKindFixture('lifecycle-tools'), gate = path.join(tools.dir, 'no-mistakes.mjs'); fs.writeFileSync(gate, 'process.exit(0);');
   const env = { ...tools.env, CREW_TOOL_NO_MISTAKES: gate, CREW_NO_QUOTA: '1', CREW_RECOVERY_SECONDS: '0' };
-  const f = reviewLabelsFixture('kind-lifecycle', env), registry = path.join(f.home, 'crew.json');
+  const f = reviewFixture('kind-lifecycle', env), registry = path.join(f.home, 'crew.json');
   git('-C', f.repo, 'remote', 'add', 'no-mistakes', f.repo);
   const set = kind => {
     const r = crew(['project', 'set-kind', 'demo', '--kind', kind, '--home', f.home, '--expected-path', f.repo, '--json'], { cwd: root, env });
@@ -4971,7 +4971,7 @@ gapTests['coordinator-recovery'] = isolatedCore(() => {
   fs.writeFileSync(launcher, '#!/bin/sh\n'); fs.writeFileSync(quotaLog, '');
   fs.writeFileSync(quota, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(quotaLog)}, 'read\\n'); console.log('{"providers":[]}');`);
   const env = { CREW_AGENT_PATH: bin, CREW_CLAUDE_LAUNCHER: launcher, CREW_CLAUDE_ACCOUNTS: 'saved-one@example.test,saved-two@example.test', CREW_TOOL_QUOTA_AXI: quota,
-    CREW_WORKTREES: path.join(f.dir, 'copies'), CREW_CLAUDE_CONFIG: path.join(f.dir, 'claude.json'), CREW_RECOVERY_SECONDS: '0', CREW_DEAD_SECONDS: '0', DELIVERY_LABELS_ENABLED: 'false' };
+    CREW_WORKTREES: path.join(f.dir, 'copies'), CREW_CLAUDE_CONFIG: path.join(f.dir, 'claude.json'), CREW_RECOVERY_SECONDS: '0', CREW_DEAD_SECONDS: '0' };
   const call = args => f.call(args, env);
   const business = 'tymur.prokopiev@ameria.com', personal = 'masha.shmakova@gmail.com';
   const login = email => setTerminal(owner, { status: { app: 'claude-code', state: 'working' }, labels: { 'custom.claude.email': email, 'custom.claude.state': 'ok', 'custom.claude.at': String(Date.now()), 'custom.claude.session': 'coordinator-process' } });
@@ -6103,19 +6103,12 @@ gapTests.status = () => {
   assert.equal(f.call(['finish', ship.id]).code, 0); assert.equal(f.call(['finish', scout.id]).code, 0);
 };
 
-// Advisory label integration: fake GitHub records the
+// Review integration: fake GitHub records the
 // already-saved task state at every request, including label mutations.
-function reviewLabelsFixture(name, overrides = {}) {
-  const dir = path.join(root, `labels-${name}`); fs.mkdirSync(dir);
+function reviewFixture(name, overrides = {}) {
+  const dir = path.join(root, `review-${name}`); fs.mkdirSync(dir);
   const fakeGh = path.join(dir, 'gh.mjs'), state = path.join(dir, 'github.json'), log = path.join(dir, 'calls.json');
-  const under = '\u{1F916} Review', approved = '\u{1F916} Approved', changes = '\u{1F916} Rework';
-  const oldUnder = '\u{1F916} Under review', oldChanges = '\u{1F916} Changes needed';
-  const manifest = { version: 1, labels: {
-    'under-review': { name: under, previousNames: [oldUnder] },
-    'review-approved': { name: approved, previousNames: [] },
-    'review-changes-needed': { name: changes, previousNames: [oldChanges] },
-  } };
-  fs.writeFileSync(state, JSON.stringify({ labels: ['unrelated'], defined: [under, approved, changes], manifest })); fs.writeFileSync(log, '[]');
+  fs.writeFileSync(state, JSON.stringify({})); fs.writeFileSync(log, '[]');
   // Core is the fake launcher. Installation probes and quota reads must be fake too,
   // especially relaunch, which checks even a single explicitly named replacement.
   const bin = path.join(dir, 'agents'), quota = path.join(dir, 'quota.mjs'), quotaLog = path.join(dir, 'quota.jsonl');
@@ -6127,57 +6120,12 @@ function reviewLabelsFixture(name, overrides = {}) {
 const args=process.argv.slice(2), providers=args[args.indexOf('--provider')+1].split(',');
 fs.appendFileSync(${JSON.stringify(quotaLog)},JSON.stringify(args)+'\\n');
 console.log(JSON.stringify({providers:providers.map(provider=>({provider,quotaSemantics:{status:'known',effectiveAvailability:[{scope:'all_models',effectivePercentRemaining:80}]}}))}));`);
-  const env = { CREW_GH: fakeGh, CREW_REVIEW_LABELS_REPO: 'timurproko/MyWorkflows', CREW_AGENT_PATH: bin,
+  const env = { CREW_GH: fakeGh, CREW_AGENT_PATH: bin,
     CREW_TOOL_QUOTA_AXI: quota, CREW_NO_QUOTA: '0', CREW_CLAUDE_LAUNCHER: launcher, CREW_CLAUDE_ACCOUNT: '', CREW_CLAUDE_ACCOUNTS: '', ...overrides };
-  const f = gapFixture(`labels-${name}`, env);
+  const f = gapFixture(`review-${name}`, env);
   fs.mkdirSync(path.join(f.home, 'config'));
   fs.writeFileSync(path.join(f.home, 'config', 'crew-dispatch.json'), JSON.stringify({ default: [{ harness: 'pi' }] }));
   const quotaReads = () => fs.readFileSync(quotaLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
-  const finishResult = id => path.join(dir, `${id}.finish.json`), finishScript = path.join(dir, 'finish.mjs');
-  fs.writeFileSync(finishScript, `import fs from 'node:fs'; import path from 'node:path'; import {main,spawnerIdentity} from ${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)};
-const barrier=process.env.CREW_TEST_FINISH_BARRIER, taskFile=path.join(${JSON.stringify(f.home)},'tasks',process.argv[2],'task.json'), rename=fs.renameSync;let paused=false,delayed=false;
-fs.renameSync=(from,to)=>{
-  if(barrier && !paused && to===taskFile && JSON.parse(fs.readFileSync(from,'utf8')).state==='closed'){
-    paused=true;fs.writeFileSync(barrier+'.ready','ready');const deadline=Date.now()+15000;
-    while(!fs.existsSync(barrier+'.go')){if(Date.now()>deadline)throw Error('finish publication barrier timed out');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);}
-  }
-  const result=rename(from,to);
-  if(!delayed && to===taskFile && JSON.parse(fs.readFileSync(to,'utf8')).state==='closed'){
-    delayed=true;const ms=JSON.parse(fs.readFileSync(${JSON.stringify(state)},'utf8')).finishPauseMs??0;
-    if(ms)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
-  }
-  return result;
-};
-main(['finish',process.argv[2]]); const file=path.join(${JSON.stringify(dir)},process.argv[2]+'.finish.json');fs.writeFileSync(file+'.tmp',JSON.stringify({code:process.exitCode??0,owner:spawnerIdentity()}));fs.renameSync(file+'.tmp',file);`);
-  // Prewarm expensive copy/Core checks before a bounded API request, then publish
-  // closure during that request. This tests the race, not local process speed.
-  const cancelStart = path.join(dir, 'cancel-start.mjs');
-  fs.writeFileSync(cancelStart, `import fs from 'node:fs';import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
-const original=cp.spawnSync;
-cp.spawnSync=(command,args,options)=>{
-  if(command===process.execPath && args[0]===${JSON.stringify(fakeGh)}){
-    const s=JSON.parse(fs.readFileSync(${JSON.stringify(state)},'utf8')), endpoint=args.find(a=>a.startsWith('repos/'));
-    const suffix={variables:'/actions/variables',manifest:'/contents/labels/base.json',labels:'/issues/42/labels',definition:'/labels/'+encodeURIComponent(${JSON.stringify(under)})}[s.duringAt];
-    const record=${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+s.watch+'/task.json';let task;try{task=JSON.parse(fs.readFileSync(record,'utf8'))}catch{}
-    if(s.duringVerdict && task?.state==='working' && endpoint?.endsWith(suffix)){
-      // Capture the stale response first, then complete before its caller consumes it.
-      // The real done CLI is a race actor, not work inside the API's two-second budget.
-      const verdict=s.duringVerdict;s.duringVerdict=null;fs.writeFileSync(${JSON.stringify(state)},JSON.stringify(s));
-      const response=original(command,args,options);if(response.status!==0)return response;
-      fs.writeFileSync(task.report,verdict);
-      const done=original(process.execPath,[${JSON.stringify(path.join(here, 'crew.mjs'))},'done',task.id],{cwd:${JSON.stringify(f.home)},env:{...process.env,CREW_TERMINAL:task.terminal},encoding:'utf8'});
-      if(done.status!==0 || /crew: review labels (?:warning|are not being written):/.test(done.stdout+done.stderr))throw Error(done.stdout+done.stderr);
-      return response;
-    }
-    if(s.duringFinish && task?.state==='working' && endpoint?.endsWith(suffix)){
-      const barrier=${JSON.stringify(dir)}+'/'+task.id+'.finish-barrier';
-      const child=cp.spawn(process.execPath,[${JSON.stringify(finishScript)},task.id],{cwd:${JSON.stringify(f.home)},env:{...process.env,CREW_TEST_FINISH_BARRIER:barrier},stdio:'ignore',detached:true});child.unref();
-      const deadline=Date.now()+15000;while(!fs.existsSync(barrier+'.ready')){if(Date.now()>deadline)throw Error('finish did not reach publication barrier');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);}
-      if(JSON.parse(fs.readFileSync(record,'utf8')).state!=='working')throw Error('closure happened before the API request');
-    }
-  }
-  return original(command,args,options);
-};syncBuiltinESMExports();const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
   fs.writeFileSync(fakeGh, `import fs from 'node:fs'; import {spawn,spawnSync} from 'node:child_process';
 const a=process.argv.slice(2), file=${JSON.stringify(state)}, s=JSON.parse(fs.readFileSync(file,'utf8')), log=${JSON.stringify(log)};
 let task; try { task=JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+s.watch+'/task.json','utf8')); } catch {}
@@ -6188,25 +6136,6 @@ if(s.requireCredential && process.env.GH_TOKEN!=='project-secret') { console.err
 const fail = msg => { console.error(msg+'\\nsecond diagnostic line'); process.exit(1); };
 if(s.network) fail('network unavailable');
 if(a[0]==='pr') { if(s.noPr) fail('no pull requests found for branch'); console.log('https://github.com/acme/demo/pull/42'); process.exit(0); }
-// Hold a start lookup until real done has saved its verdict and finished its requests.
-const duringEndpoint={variables:'/actions/variables',manifest:'/contents/labels/base.json',labels:'/issues/42/labels',definition:'/labels/'+encodeURIComponent(${JSON.stringify(under)})}[s.duringAt];
-if((s.duringVerdict || s.duringFinish) && task?.state==='working' && endpoint.endsWith(duringEndpoint)) {
-  const verdict=s.duringVerdict, finish=s.duringFinish; s.duringVerdict=null; s.duringFinish=false; fs.writeFileSync(file,JSON.stringify(s));
-  if(verdict) fs.writeFileSync(task.report,verdict);
-  if(finish) {
-    // Wait only for the real lifecycle publication, not full copy/label cleanup
-    // inside this API's two-second budget. The test awaits completion separately.
-    const barrier=${JSON.stringify(dir)}+'/'+task.id+'.finish-barrier';
-    if(fs.existsSync(barrier+'.ready'))fs.writeFileSync(barrier+'.go','go');
-    else {const child=spawn(process.execPath,[${JSON.stringify(finishScript)},task.id],{cwd:${JSON.stringify(f.home)},env:process.env,stdio:'ignore',detached:true});child.unref();}
-    const record=${JSON.stringify(path.join(f.home, 'tasks'))}+'/'+task.id+'/task.json', deadline=Date.now()+1500;
-    while(true){let closed=false;try{closed=JSON.parse(fs.readFileSync(record)).state==='closed'}catch{}
-      if(closed)break;if(Date.now()>deadline)fail('finish did not publish closure');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);}
-  } else {
-    const done=spawnSync(process.execPath,[${JSON.stringify(path.join(here, 'crew.mjs'))},'done',task.id],{cwd:${JSON.stringify(f.home)},env:{...process.env,CREW_TERMINAL:task.terminal},encoding:'utf8'});
-    if(done.status!==0) fail(done.stdout+done.stderr);
-  }
-}
 if(endpoint==='graphql') {
   if(s.recordedPr && a.some(arg=>arg.includes('pullRequests(first:1)'))) {
     console.log(JSON.stringify({data:{repository:{nameWithOwner:'acme/demo',pullRequests:{totalCount:1},pullRequest:s.recordedPr}}})); process.exit(0);
@@ -6221,11 +6150,6 @@ if(endpoint==='graphql') {
 }
 else if(endpoint.includes('/rules/branches/')) { if(s.rulesDenied)fail('rules unavailable'); console.log(JSON.stringify(s.rules??[])); }
 else if(endpoint.endsWith('/actions/variables')) { if(s.variablesDenied) fail(s.variablesReason ?? 'variables unreadable'); console.log(JSON.stringify([{variables:s.enabled===undefined ? [] : [{name:'DELIVERY_LABELS_ENABLED',value:s.enabled}]}])); }
-else if(endpoint.endsWith('/contents/labels/base.json')) {
-  if(s.manifestDenied) fail('manifest unavailable');
-  if(s.manifestDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.manifestDelay);
-  console.log(s.manifestRaw ?? JSON.stringify(s.manifest));
-}
 else if(method==='GET' && endpoint.includes('/check-runs?')) {
   if(s.checksDenied) fail('checks unavailable');
   console.log(JSON.stringify({check_runs:(s.checks ?? [{id:1,name:'Readiness',status:'completed',conclusion:'success'}]).map(c=>({head_sha:s.head,html_url:'https://checks.test/'+c.id,...c}))}));
@@ -6253,22 +6177,16 @@ else if(method==='GET' && endpoint.includes('/pulls/')) {
   console.log(JSON.stringify(s.prResponse ?? {...recorded,state:s.prState ?? 'open',draft:s.draft ?? recorded.draft,merged_at:s.mergedAt ?? null,body:s.body ?? '## Implementation\\n- [x] The behavior is delivered and covered.\\n',head:{...recorded.head,sha:s.head,ref:s.branch ?? 'feature/ship'}}));
   if(s.prExitDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,s.prExitDelay);
 }
-else if(method==='GET' && endpoint.includes('/issues/')) console.log(JSON.stringify([s.labels.map(name=>({name}))]));
-else if(method==='GET') { const name=decodeURIComponent(endpoint.split('/').at(-1)); if(!s.defined.includes(name)) fail('shared label not defined'); console.log(JSON.stringify({name})); }
-else if(method==='DELETE') { if(s.removeDenied) fail('removal denied'); const name=decodeURIComponent(endpoint.split('/').at(-1)); s.labels=s.labels.filter(n=>n!==name); fs.writeFileSync(file,JSON.stringify(s)); console.log('{}'); }
-else if(method==='POST') { if(s.addDenied) fail('addition denied'); if(input.labels.some(n=>!s.defined.includes(n))) fail('must never create a label'); s.labels=[...new Set([...s.labels,...input.labels])]; fs.writeFileSync(file,JSON.stringify(s)); console.log('[]'); }
 else fail('unexpected fake request');`);
   const control = patch => { const s = JSON.parse(fs.readFileSync(state, 'utf8')); if (patch) fs.writeFileSync(state, JSON.stringify({ ...s, ...patch })); return patch ? control() : s; };
-  // Review start reads the PR head before the reviewer exists; label hooks come after it.
+  // Review start reads the PR head before the reviewer exists.
   const allCalls = () => JSON.parse(fs.readFileSync(log, 'utf8')), starts = [];
   const headRead = (c, i) => c.saved === undefined && starts.some(([from, to]) => i >= from && i < to);
   const calls = () => allCalls().filter((c, i) => !headRead(c, i)), headReads = () => allCalls().filter(headRead);
   const parent = (id = 'ship', fields = {}, report = 'Implementation: https://github.com/acme/demo/pull/42') => { const t = f.spawn(id, ['--kind', 'ship', '--agent', 'pi']); control({ head: git('-C', t.worktree, 'rev-parse', 'HEAD').trim(), branch: t.branch }); fs.writeFileSync(t.report, report); f.save({ ...t, ...fields, state: 'reported' }); return f.task(id); };
   const start = (id = 'ship', suffix = '', script) => { const review = `${id}-review${suffix}`; control({ watch: review }); const from = allCalls().length, r = f.call(['review', id, '--agent', 'pi'], {}, script); starts.push([from, allCalls().length]); assert.equal(r.code, 0, r.out); return { task: f.task(review), result: r }; };
   const done = (task, report) => { control({ watch: task.id }); if (report !== undefined) fs.writeFileSync(task.report, report); return crew(['done', task.id], { cwd: f.home, terminal: task.terminal, env }); };
-  const writes = () => calls().filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
-  const warnings = r => r.out.split(/\r?\n/).filter(line => /^crew: review labels (?:warning|are not being written):/.test(line));
-  return { ...f, env, under, approved, changes, oldUnder, oldChanges, manifest, control, calls, headReads, parent, start, done, writes, warnings, quotaReads, finishResult, cancelStart };
+  return { ...f, env, control, calls, headReads, parent, start, done, quotaReads };
 }
 function reviewRemote(f, task) {
   const remote = path.join(f.dir, 'remote.git');
@@ -6278,16 +6196,14 @@ function reviewRemote(f, task) {
   return remote;
 }
 gapTests['github-project-account'] = () => {
-  const f = reviewLabelsFixture('github-account', { GH_TOKEN: 'active-other-account' });
+  const f = reviewFixture('github-account', { GH_TOKEN: 'active-other-account' });
   f.control({ loggedIn: 'writer', requireCredential: true });
   let r = f.call(['project', 'add', 'demo', f.repo, '--github-account', 'writer']);
   assert.equal(r.code, 0, r.out);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'crew.json'))).projects.demo.githubAccount, 'writer');
   const ship = f.parent();
   const started = f.start();
-  assert.deepEqual(f.warnings(started.result), []);
-  assert.ok(f.writes().some(c => c.method === 'POST'), 'Pinned account writes review labels');
-  assert.ok(f.calls().filter(c => c.a[0] !== 'auth').every(c => c.projectCredential && c.host === 'github.com'), 'Every project gh request uses the pin, including the shared manifest');
+  assert.ok(f.calls().filter(c => c.a[0] !== 'auth').every(c => c.projectCredential && c.host === 'github.com'), 'Every project gh request uses the pin');
   const line = readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
   assert.ok(line.includes('writer') && line.includes('GH_TOKEN') && !line.includes('project-secret'), 'Workers resolve credentials without putting tokens in Core commands');
   const registry = path.join(f.home, 'crew.json'), config = JSON.parse(fs.readFileSync(registry));
@@ -6302,13 +6218,10 @@ gapTests['github-project-account'] = () => {
   r = f.call(['spawn', 'missing-pin', '--project', 'demo', '--agent', 'pi', 'Do not launch.']);
   assert.notEqual(r.code, 0); assert.ok(!fs.existsSync(path.join(f.home, 'tasks', 'missing-pin')));
   f.control({ network: true });
-  // Already-reported verdict checks are advisory but must not hide/repeat failure.
+  // A verdict completes even when its approval read fails.
   const reviewer = started.task;
   r = f.done(reviewer, 'APPROVE');
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /review labels are not being written:/);
-  r = f.call(['status']);
-  assert.ok(!r.out.includes('review labels are not being written:'), 'Same failure is reported once across commands');
   // Two registrations of one repository must still keep their own credentials.
   f.control({ network: false });
   assert.equal(f.call(['project', 'add', 'other', f.repo, '--github-account', 'writer']).code, 0);
@@ -6316,17 +6229,15 @@ gapTests['github-project-account'] = () => {
   assert.equal(r.code, 0, r.out);
   const other = f.task('other-ship'); fs.writeFileSync(other.report, 'Implementation: https://github.com/acme/demo/pull/42');
   f.save({ ...other, state: 'reported' });
-  const review = f.start(other.id);
-  assert.deepEqual(f.warnings(review.result), [], 'The other project does not inherit the first registration’s missing pin');
+  f.start(other.id);
 };
 
 gapTests['github-owner-default'] = () => {
-  const f = reviewLabelsFixture('github-owner', { GH_TOKEN: 'active-other-account' });
+  const f = reviewFixture('github-owner', { GH_TOKEN: 'active-other-account' });
   const ship = f.parent();
   reviewRemote(f, ship);
   f.control({ loggedIn: 'acme', requireCredential: true });
-  const { task, result } = f.start();
-  assert.deepEqual(f.warnings(result), []);
+  const { task } = f.start();
   assert.ok(f.calls().every(c => c.projectCredential), 'Owner login wins over active account without an explicit pin');
   const line = readWorld().log.filter(a => a[0] === 'run').at(-1).at(-1);
   const auth = line.slice(line.indexOf('set +x;'), line.indexOf("{ 'pi'"));
@@ -6341,7 +6252,7 @@ gapTests['github-owner-default'] = () => {
 };
 
 gapTests['github-git-account'] = () => {
-  const f = reviewLabelsFixture('github-git', { GH_TOKEN: 'active-other-account' });
+  const f = reviewFixture('github-git', { GH_TOKEN: 'active-other-account' });
   const ship = f.parent(); reviewRemote(f, ship);
   f.control({ loggedIn: 'writer', requireCredential: true });
   assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
@@ -6383,7 +6294,7 @@ gapTests['github-discovery-account'] = () => {
 };
 
 gapTests['terminal-pr-hooks'] = () => {
-  const f = reviewLabelsFixture('terminal-pr'), url = 'https://github.com/acme/demo/pull/42';
+  const f = reviewFixture('terminal-pr'), url = 'https://github.com/acme/demo/pull/42';
   const labels = t => readWorld().terminals[f.task(t.id).terminal].labels;
   const ship = f.parent('ship', { workflow: 'delivery' });
   assert.equal(f.done(ship, `Implementation: ${url}`).code, 0);
@@ -6427,7 +6338,7 @@ gapTests['terminal-pr-hooks'] = () => {
   const reset = readWorld(); delete reset.labelError; fs.writeFileSync(world, JSON.stringify(reset));
 };
 gapTests['terminal-report-conventions'] = () => {
-  const f = reviewLabelsFixture('report-conventions'), url = 'https://github.com/acme/demo/pull/42';
+  const f = reviewFixture('report-conventions'), url = 'https://github.com/acme/demo/pull/42';
   const gate = f.parent('gate', { gate: 'no-mistakes' }, 'Delivered.');
   const asked = f.calls().length;
   let r = f.done(gate, `Delivered.\nPR: ${url}`); assert.equal(r.code, 0, r.out);
@@ -6443,7 +6354,7 @@ gapTests['terminal-report-conventions'] = () => {
   assert.equal(readWorld().terminals[ship.terminal].labels['crew.finding'], finding, 'Location-first classifications retain their preview');
 };
 gapTests['terminal-review-context'] = () => {
-  const f = reviewLabelsFixture('terminal-context'), ship = f.parent();
+  const f = reviewFixture('terminal-context'), ship = f.parent();
   const labels = () => readWorld().terminals[f.task(ship.id).terminal].labels;
   assert.equal(labels()['crew.round'], '1'); assert.equal(labels()['crew.finding'], undefined);
   const first = f.start().task;
@@ -6478,7 +6389,7 @@ gapTests['terminal-review-context'] = () => {
   assert.equal(f.task(ship.id).reviewRound, before.reviewRound); assert.equal(f.task(ship.id).lastFinding, before.lastFinding);
 };
 gapTests['terminal-review-status'] = () => {
-  const f = reviewLabelsFixture('terminal-status'), ship = f.parent(), reviewer = f.start().task;
+  const f = reviewFixture('terminal-status'), ship = f.parent(), reviewer = f.start().task;
   assert.equal(f.done(reviewer, 'CHANGES NEEDED\nBLOCKING status.js: preserve this finding.').code, 0);
   setTerminal(ship.terminal, { state: 'finished' });
   const legacy = f.spawn('legacy', ['--kind', 'ship', '--agent', 'pi']), scout = f.spawn('scout', ['--agent', 'pi']);
@@ -6520,13 +6431,13 @@ gapTests['terminal-pr-discovery'] = () => {
 gapTests['coordinator-parallel-loop'] = () => {
   const f=gapFixture('parallel-coordinator'), file=path.join(f.home,'coordinator','AGENTS.md');
   const expected=fs.readFileSync(file,'utf8'), text=expected.replace(/\s+/g,' ');
-  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks','automatic-fix consent','one combined fix packet','Uncertain sends','no required checks configured','labels stay advisory','only the person merges']) assert.ok(text.includes(part),part);
+  for(const part of ['start review at once','CI and review run together','wait for neither CI nor the delivery bot','send them together','Only BLOCKING findings','crew backlog add','covers only the fix','After two rounds that still fail','required checks are green','Do not add scope to an open pull request; start a new task','not a full local suite','--auto-review','ANY selected task','--all','immediately wait again','not proof of green required checks','automatic-fix consent','one combined fix packet','Uncertain sends','no required checks configured','crew writes no labels','only the person merges']) assert.ok(text.includes(part),part);
   fs.writeFileSync(file,'old coordinator instructions');
   const r=f.call(['start']); assert.equal(r.code,0,r.out); assert.match(r.out,/coordinator rules changed/);
   assert.equal(fs.readFileSync(file,'utf8'),expected,'Existing homes receive the new baseline at crew start');
 };
 gapTests['review-fix-only'] = () => {
-  const f=reviewLabelsFixture('fix-only'), task=f.parent(), head=f.control().head;
+  const f=reviewFixture('fix-only'), task=f.parent(), head=f.control().head;
   const first=f.start().task; assert.equal(f.done(first,'CHANGES NEEDED\n\n## What I checked\nBLOCKING README.md: claimed behavior missing.').code,0);
   assert.equal(f.task('ship').approvedHead,undefined);
   const fix=commit(task.worktree,{'fix.js':'export const works=true;'},'fix blocker'); f.control({head:fix});
@@ -6534,10 +6445,10 @@ gapTests['review-fix-only'] = () => {
   assert.equal(next.reviewMode,'delta'); assert.equal(next.reviewBase,head); assert.deepEqual(next.reviewCommits,[fix]);
   assert.ok(fs.readFileSync(next.brief,'utf8').includes(slash(first.report)),'Fix-only review can recheck the previous blocker report');
   assert.equal(f.done(next,'APPROVE\n\n## What I checked\nTargeted fix inspected.\nFOLLOW-UP README.md: wording can be polished.').code,0);
-  assert.equal(f.task('ship').approvedHead,fix); assert.deepEqual(f.control().labels,['unrelated',f.approved],'Follow-ups do not manufacture a negative verdict');
+  assert.equal(f.task('ship').approvedHead,fix); assert.equal(f.task('ship').reviewVerdict.verdict,'APPROVE','Follow-ups do not manufacture a negative verdict');
 };
 gapTests['reported-review-no-ci-gate'] = () => {
-  const f=reviewLabelsFixture('reported-review'), task=f.parent('ship',{workflow:'delivery',stage:'implementation'});
+  const f=reviewFixture('reported-review'), task=f.parent('ship',{workflow:'delivery',stage:'implementation'});
   const call=()=>f.call(['review','ship','--agent','pi']);
   f.save({...task,state:'working'}); assert.equal(call().code,6, 'Working review requires verified published PR evidence'); f.save(task);
   for(const draft of [true,false]) for(const conclusion of ['success','failure','cancelled','skipped',null]) {
@@ -6547,7 +6458,7 @@ gapTests['reported-review-no-ci-gate'] = () => {
   assert.ok(!f.calls().some(c=>/check-runs|\/statuses\?|actions\/runs/.test(c.endpoint??'')),'Review never reads checks');
 };
 gapTests['reported-wait-no-ci'] = () => {
-  const f=reviewLabelsFixture('reported-wait'), task=f.parent('ship',{workflow:'delivery',stage:'implementation',checkRepair:{pending:true}});
+  const f=reviewFixture('reported-wait'), task=f.parent('ship',{workflow:'delivery',stage:'implementation',checkRepair:{pending:true}});
   const before=f.calls().length, core=readWorld().log.length, record=JSON.stringify(f.task('ship'));
   f.control({network:true});
   for(const flags of [[],['--no-fallback']]) {
@@ -6558,24 +6469,23 @@ gapTests['reported-wait-no-ci'] = () => {
   assert.ok(!readWorld().log.slice(core).some(a=>['send','run','kill','rm','label'].includes(a[0])));
 };
 gapTests['review-role-coverage'] = () => {
-  const f=reviewLabelsFixture('role-coverage',{CREW_DELIVERY_APP_SLUG:'delivery'}), ship=f.parent('ship',{workflow:'delivery',stage:'implementation'});
+  const f=reviewFixture('role-coverage',{CREW_DELIVERY_APP_SLUG:'delivery'}), ship=f.parent('ship',{workflow:'delivery',stage:'implementation'});
   commit(ship.worktree,{'openspec/changes/example/specs/thing/spec.md':'# change\n'},'scope'); const a=git('-C',ship.worktree,'rev-parse','HEAD').trim();
-  const manifest=structuredClone(f.manifest); manifest.labels['review-changes-needed']={name:'Build',previousNames:[f.changes,f.oldChanges]};
-  f.control({head:a,manifest,defined:[f.under,f.approved,'Build']});
-  const reviewer=f.start().task; assert.deepEqual(f.control().labels,['unrelated',f.under]);
+  f.control({head:a});
+  const reviewer=f.start().task;
   commit(ship.worktree,{'openspec/specs/thing/spec.md':'# synced\n'},'docs(openspec): finalize example'); const final=git('-C',ship.worktree,'rev-parse','HEAD').trim();
   f.control({head:final,body:'## Implementation\n- [x] Delivered behavior here.\n\n```openspec-implementation\n{"change":"example","archive":"openspec/changes/archive/2026-11-26-example/"}\n```',commits:{[final]:{sha:final,author:{login:'delivery[bot]'},committer:{login:'delivery[bot]'}}},checks:[{id:2,name:'Heavy suite',status:'in_progress',conclusion:null}]});
   let r=f.done(reviewer,'APPROVE\n\n## What I checked\nCommands and results.'); assert.equal(r.code,0,r.out); assert.equal(f.task('ship').reviewVerdict.stale,false);
-  assert.deepEqual(f.control().labels,['unrelated',f.approved],'Covered approval is immediate even while full CI is pending');
+  assert.equal(f.task('ship').approvedHead,a,'Covered approval is immediate even while full CI is pending');
   reviewRemote(f,ship); const wait=()=>f.call(['wait','ship','--timeout','1'],{CREW_RECOVERY_SECONDS:'0.01'});
-  assert.equal(wait().code,0); assert.deepEqual(f.control().labels,['unrelated',f.approved]);
+  assert.equal(wait().code,0);
   commit(ship.worktree,{'new.js':'unreviewed behavior'},'fix code'); const human=git('-C',ship.worktree,'rev-parse','HEAD').trim(); git('-C',ship.worktree,'push','-q','origin',ship.branch);
   f.control({head:human,checks:[{id:3,name:'Readiness',status:'completed',conclusion:'success'},{id:4,name:'OpenSpec',status:'completed',conclusion:'success'},{id:5,name:'Heavy suite',status:'in_progress',conclusion:null}]});
-  r=wait(); assert.equal(r.code,0,r.out); assert.match(r.out,/ship: reported/); assert.deepEqual(f.control().labels,['unrelated',f.approved],'Wait does not observe commits or change labels');
+  r=wait(); assert.equal(r.code,0,r.out); assert.match(r.out,/ship: reported/);
   assert.equal(f.task('ship').reviewVerdict.verdict,'APPROVE'); assert.equal(f.task('ship').approvedHead,a);
   const delta=f.start('ship','-2').task; assert.deepEqual(delta.reviewCommits,[human]); assert.equal(f.done(delta,'CHANGES NEEDED\nBLOCKING new.js: fix the behavior.').code,0);
-  assert.deepEqual(f.control().labels,['unrelated','Build']); assert.equal(f.task('ship').approvedHead,a);
-  r=f.call(['tell','ship','fix findings']); assert.equal(r.code,0,r.out); assert.deepEqual(f.control().labels,['unrelated','Build']);
+  assert.equal(f.task('ship').reviewVerdict.verdict,'CHANGES NEEDED'); assert.equal(f.task('ship').approvedHead,a);
+  r=f.call(['tell','ship','fix findings']); assert.equal(r.code,0,r.out);
   const fix=commit(ship.worktree,{'new.js':'fixed behavior'},'fix findings'); f.control({head:fix}); f.save({...f.task('ship'),state:'reported'});
   const second=f.start('ship','-3').task;
   assert.equal(second.reviewBase,human,'A second review covers only the fix after the last negative verdict');
@@ -6583,13 +6493,13 @@ gapTests['review-role-coverage'] = () => {
 };
 
 gapTests['plain-land-repairs'] = () => {
-  const f=reviewLabelsFixture('land-repairs'), task=f.parent('ship',{pr:'https://github.com/acme/demo/pull/42'}), remote=reviewRemote(f,task);
+  const f=reviewFixture('land-repairs'), task=f.parent('ship',{pr:'https://github.com/acme/demo/pull/42'}), remote=reviewRemote(f,task);
   const a=git('-C',task.worktree,'rev-parse','HEAD').trim(); f.save({...f.task('ship'),approvedHead:a,reviewVerdict:{verdict:'APPROVE',head:a,currentHead:a,stale:false,needsReview:false}});
-  f.control({remote,labels:['unrelated',f.approved]});
+  f.control({remote});
   commit(task.worktree,{'repair.js':'export const fixed=true;'},'repair'); const head=git('-C',task.worktree,'rev-parse','HEAD').trim();
   let r=f.call(['land','ship']); assert.equal(r.code,0,r.out); assert.match(r.out,/published repair commits/);
   assert.equal(git('--git-dir',remote,'rev-parse',task.branch).trim(),head); assert.equal(f.task('ship').approvedHead,a); assert.equal(f.task('ship').reviewVerdict.needsReview,true);
-  assert.deepEqual(f.control().labels,['unrelated',f.changes]); assert.ok(!f.calls().some(c=>c.a[0]==='pr'&&c.a[1]==='create'));
+  assert.ok(!f.calls().some(c=>c.a[0]==='pr'&&c.a[1]==='create'));
   r=f.call(['land','ship']); assert.equal(r.code,0,r.out); assert.match(r.out,/no new commits/);
   fs.writeFileSync(path.join(task.worktree,'dirty.txt'),'dirty'); assert.equal(f.call(['land','ship']).code,6); fs.unlinkSync(path.join(task.worktree,'dirty.txt'));
   f.control({prState:'closed'}); assert.equal(f.call(['land','ship']).code,6); f.control({prState:'open'});
@@ -6605,7 +6515,7 @@ gapTests['plain-land-repairs'] = () => {
 };
 
 gapTests['review-delta-brief'] = () => {
-  const f=reviewLabelsFixture('delta-brief',{CREW_DELIVERY_APP_SLUG:'delivery'}), ship=f.parent();
+  const f=reviewFixture('delta-brief',{CREW_DELIVERY_APP_SLUG:'delivery'}), ship=f.parent();
   assert.equal(f.call(['config','worker-space','per-project']).code,0);
   commit(ship.worktree,{'openspec/changes/example/specs/thing/spec.md':'# change\n'},'scope');
   const a=git('-C',ship.worktree,'rev-parse','HEAD').trim(); f.control({head:a});
@@ -6627,7 +6537,7 @@ gapTests['review-delta-brief'] = () => {
 };
 
 gapTests['approval-coverage'] = () => {
-  const f = reviewLabelsFixture('coverage'), task = f.parent();
+  const f = reviewFixture('coverage'), task = f.parent();
   const base = git('-C', task.worktree, 'rev-parse', 'HEAD').trim();
   commit(task.worktree, { 'openspec/changes/example/specs/thing/spec.md': '# delta\n' }, 'change scope');
   const approved = git('-C', task.worktree, 'rev-parse', 'HEAD').trim(), commits = {};
@@ -6685,242 +6595,8 @@ gapTests['approval-coverage'] = () => {
   assert.equal(f.call(['tell', 'ship', 'fix']).code, 0); assert.equal(f.task('ship').approvedHead, at);
 };
 
-gapTests['review-label-abandon'] = () => {
-  const f = reviewLabelsFixture('abandon');
-  for (const [id, prior, expected] of [['rework', f.changes, f.changes], ['approved', f.approved, f.approved], ['none', null, null], ['legacy', f.oldChanges, f.changes]]) {
-    f.parent(id); f.control({ labels: ['unrelated', ...(prior ? [prior] : [])] });
-    const { task } = f.start(id);
-    // Include a cancellation while the launch still has its preparing record.
-    if (id === 'rework') f.save({ ...task, state: 'preparing' });
-    const r = f.call(['finish', task.id]); assert.equal(r.code, 0, r.out);
-    assert.deepEqual(f.control().labels, ['unrelated', ...(expected ? [expected] : [])], 'Unfinished review restores its recorded prior verdict, or none');
-  }
-  f.parent('overlap'); f.control({ labels: ['unrelated', f.changes] });
-  const a = f.start('overlap').task, b = f.spawn('overlap-review-2', ['--agent', 'pi']);
-  // Legacy homes can already contain overlap; new review commands cannot create it.
-  f.save({ ...b, reviews: a.reviews, reviewHead: a.reviewHead, pr: a.pr, reviewLabelBefore: a.reviewLabelBefore });
-  assert.equal(f.call(['finish', a.id]).code, 0); assert.deepEqual(f.control().labels, ['unrelated', f.under], 'Activity stays while another local reviewer runs');
-  assert.equal(f.call(['finish', b.id]).code, 0); assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'The last abandoned reviewer restores the inherited prior state');
-  f.parent('legacy-record'); const legacy = f.start('legacy-record').task; delete legacy.reviewLabelBefore; f.save(legacy);
-  assert.equal(f.call(['finish', legacy.id]).code, 0); assert.deepEqual(f.control().labels, ['unrelated'], 'An older reviewer without a snapshot leaves no managed label');
-  f.parent('failed'); f.control({ labels: ['unrelated', f.changes] }); const failed = f.start('failed').task;
-  setTerminal(failed.terminal, { state: 'finished' });
-  let r = f.call(['wait', failed.id, '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' }); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Observed reviewer death clears activity');
-  f.parent('exhausted'); f.control({ labels: ['unrelated'] }); const exhausted = f.start('exhausted').task;
-  setTerminal(exhausted.terminal, { status: { state: 'error', app: 'pi' }, screen: 'usage limit reached' });
-  r = f.call(['wait', exhausted.id, '--timeout', '2'], { CREW_RECOVERY_SECONDS: '0' }); assert.equal(r.code, 7, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated'], 'Exhausted reviewer handover clears activity');
-  f.parent('verdict'); f.control({ labels: ['unrelated', f.changes] }); const verdict = f.start('verdict').task;
-  assert.equal(f.done(verdict, 'APPROVE').code, 0); const before = f.writes().length;
-  assert.equal(f.call(['finish', verdict.id]).code, 0); assert.equal(f.writes().length, before, 'A completed verdict is never restored to its previous state');
-};
-
-gapTests['review-label-cancel-start'] = async () => {
-  const f = reviewLabelsFixture('cancel-start');
-  for (const duringAt of ['variables', 'manifest', 'labels', 'definition']) {
-    f.parent(duringAt); f.control({ labels: ['unrelated', f.changes], duringFinish: true, duringAt, finishPauseMs: 3000 });
-    const { task, result } = f.start(duringAt, '', f.cancelStart);
-    await until(() => fs.existsSync(f.finishResult(task.id)));
-    const finished = JSON.parse(fs.readFileSync(f.finishResult(task.id)));
-    assert.equal(finished.code, 0, 'Real finish must complete successfully');
-    await until(() => spawnerState(finished.owner) === 'dead'); // Windows cwd handle closes only on actual child exit
-    assert.equal(f.warnings(result).length, 0, result.out);
-    assert.equal(task.state, 'closed');
-    assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Cancelling during a start lookup cannot leave or re-add activity');
-  }
-};
-
-gapTests['review-label-exclusive-actions'] = () => {
-  const f = reviewLabelsFixture('exclusive-actions');
-  f.parent(); f.control({ labels: ['unrelated', f.approved, f.changes] }); const { task } = f.start();
-  let r = f.call(['tell', 'ship', '--rework', 'Fix the implementation while review runs.']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Tell invalidates activity, not just approval');
-  assert.equal(f.call(['finish', task.id]).code, 0);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Late reviewer cleanup must not undo a follow-up');
-  f.parent('handover'); const active = f.start('handover').task;
-  f.save({ ...f.task('handover'), state: 'working' });
-  r = f.call(['relaunch', 'handover', '--agent', 'a1', '--model', 'openai-codex/test']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Relaunch invalidates an active review');
-  assert.equal(f.call(['finish', active.id]).code, 0);
-  for (const stale of [false, true]) {
-    const id = stale ? 'stale-land' : 'fresh-land', ship = f.parent(id, { pr: 'https://github.com/acme/demo/pull/42' });
-    const head = f.control().head;
-    f.save({ ...ship, reviewVerdict: { verdict: 'APPROVE', head, currentHead: head, stale: false, needsReview: false } });
-    if (stale) commit(ship.worktree, { 'repair.txt': 'new work' }, 'repair');
-    reviewRemote(f, ship);
-    f.control({ head: git('-C', ship.worktree, 'rev-parse', 'HEAD').trim(), labels: ['unrelated', f.under, f.oldUnder, f.approved, f.changes] });
-    r = f.call(['land', id]); assert.equal(r.code, 0, r.out);
-    assert.deepEqual(f.control().labels, ['unrelated', stale ? f.changes : f.approved], 'Land normalizes conflicting assignments, even manually added labels');
-  }
-};
-
-gapTests['review-label-closed-no-writes'] = () => {
-  const f = reviewLabelsFixture('closed-no-writes');
-  for (const mergedAt of [null, '2026-11-24T14:11:45Z']) {
-    const id = mergedAt ? 'merged' : 'closed'; f.parent(id); f.control({ prState: 'open', mergedAt: null, labels: ['unrelated', f.changes] });
-    const { task } = f.start(id); f.control({ prState: 'closed', mergedAt }); const labels = f.control().labels, before = f.writes().length;
-    assert.equal(f.done(task, 'APPROVE').code, 0); assert.equal(f.call(['finish', task.id]).code, 0);
-    assert.equal(f.call(['tell', id, 'Continue.']).code, 0);
-    assert.equal(f.writes().length, before); assert.deepEqual(f.control().labels, labels, 'Closed and merged PRs are never changed');
-  }
-};
-
-gapTests['review-label-manifest'] = () => {
-  const f = reviewLabelsFixture('manifest', { CREW_REVIEW_LABELS_REPO: 'another/palette' });
-  const manifest = { version: 1, labels: {
-    'under-review': { name: 'Inspect / now', reference: { id: 1 } },
-    'review-approved': { name: 'All good' },
-    'review-changes-needed': { name: 'Try again' },
-    extra: { name: 'ignored' },
-  } };
-  f.control({ manifest, defined: ['Inspect / now', 'All good', 'Try again'] }); f.parent();
-  const { task, result } = f.start(); assert.equal(f.warnings(result).length, 0, result.out);
-  assert.deepEqual(f.control().labels, ['unrelated', 'Inspect / now']);
-  assert.equal(f.done(task, 'CHANGES NEEDED').code, 0);
-  assert.deepEqual(f.control().labels, ['unrelated', 'Try again']);
-  const reads = f.calls().filter(c => c.endpoint?.includes('/contents/'));
-  assert.equal(reads.length, 2, 'Exactly one manifest request per eligible hook, without branch lookup');
-  assert.ok(reads.every(c => c.endpoint === 'repos/another/palette/contents/labels/base.json' && c.method === 'GET'));
-  assert.ok(reads.every(c => c.a.includes('Accept: application/vnd.github.raw+json') && c.a[c.a.indexOf('--hostname') + 1] === 'github.com'));
-  assert.ok(reads.every(c => c.saved === (c === reads[0] ? 'working' : 'reported')));
-};
-gapTests['review-label-fallback'] = () => {
-  const f = reviewLabelsFixture('fallback');
-  const cases = [
-    ['unavailable', { manifestDenied: true }],
-    ['invalid-json', { manifestRaw: '{' }],
-    ['null', { manifestRaw: 'null' }],
-    ['version', { manifest: { ...f.manifest, version: 2 } }],
-    ['missing-key', { manifest: { version: 1, labels: {} } }],
-    ['empty-name', { manifest: { version: 1, labels: { ...f.manifest.labels, 'under-review': { name: '' } } } }],
-    ['bad-aliases', { manifest: { version: 1, labels: { ...f.manifest.labels, 'under-review': { name: f.under, previousNames: [null] } } } }],
-    ['timeout', { manifestDelay: 5000 }],
-  ];
-  for (const [id, patch] of cases) {
-    f.control({ manifestDenied: false, manifestRaw: null, manifestDelay: 0, manifest: f.manifest, labels: ['unrelated', f.oldUnder, f.oldChanges], ...patch }); f.parent(id);
-    const at = f.calls().length, { result, task } = f.start(id);
-    assert.equal(task.state, 'working'); assert.deepEqual(f.control().labels, ['unrelated', f.under]);
-    assert.equal(f.warnings(result).length, 1, result.out); assert.match(f.warnings(result)[0], /using built-in defaults/);
-    assert.equal(f.calls().slice(at).filter(c => c.endpoint?.includes('/contents/')).length, 1, 'No manifest retry');
-  }
-  f.control({ manifestDelay: 0, manifestDenied: true, addDenied: true }); f.parent('combined');
-  const { result, task } = f.start('combined'); assert.equal(f.warnings(result).length, 1); assert.match(result.out, /using built-in defaults.*addition denied/);
-  f.control({ addDenied: false, labels: ['unrelated', f.under, f.oldUnder, f.oldChanges] });
-  const completed = f.done(task, 'APPROVE'); assert.equal(completed.code, 0); assert.equal(f.warnings(completed).length, 1);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'Verdict fallback also clears legacy assignments');
-  const invalid = reviewLabelsFixture('invalid-source', { CREW_REVIEW_LABELS_REPO: '../not/a/repository?ref=other' });
-  invalid.parent(); const started = invalid.start(); assert.equal(invalid.warnings(started.result).length, 1);
-  assert.ok(!invalid.calls().some(c => c.endpoint?.includes('/contents/')), 'Invalid override is never an API endpoint');
-  assert.deepEqual(invalid.control().labels, ['unrelated', invalid.under]);
-};
-gapTests['review-label-renames'] = () => {
-  const f = reviewLabelsFixture('renames');
-  const manifest = structuredClone(f.manifest);
-  manifest.labels['under-review'].previousNames.push('Earlier activity', f.oldUnder);
-  manifest.labels['review-approved'].previousNames.push('Earlier approval');
-  manifest.labels['review-changes-needed'].previousNames.push('Earlier rework', f.oldChanges);
-  const names = [...new Set(Object.values(manifest.labels).flatMap(l => [l.name, ...l.previousNames]))];
-  for (const verdict of ['APPROVE', 'CHANGES NEEDED']) {
-    const id = verdict === 'APPROVE' ? 'approve' : 'rework';
-    f.parent(id); f.control({ manifest, labels: ['unrelated', ...names] }); let at = f.writes().length;
-    const { task, result } = f.start(id); assert.equal(f.warnings(result).length, 0, result.out);
-    assert.deepEqual(new Set(f.control().labels), new Set(['unrelated', f.under]));
-    assert.equal(f.writes().slice(at).filter(c => c.method === 'DELETE').length, names.length - 1, 'Duplicate aliases are removed once');
-    f.control({ labels: ['unrelated', ...names] }); at = f.writes().length;
-    const r = f.done(task, verdict); assert.equal(r.code, 0); assert.equal(f.warnings(r).length, 0, r.out);
-    const desired = verdict === 'APPROVE' ? f.approved : f.changes;
-    assert.deepEqual(new Set(f.control().labels), new Set(['unrelated', desired]));
-    assert.equal(f.writes().slice(at).filter(c => c.method === 'DELETE').length, names.length - 1);
-    assert.deepEqual(f.writes().slice(at).filter(c => c.method === 'POST').map(c => c.input.labels), [[desired]]);
-  }
-  f.parent('missing-current'); f.control({ labels: ['unrelated', f.oldUnder, f.oldChanges, 'Earlier approval'], defined: [f.oldUnder, f.oldChanges, 'Earlier approval'] });
-  let at = f.writes().length;
-  const missing = f.start('missing-current'); assert.equal(f.warnings(missing.result).length, 1);
-  assert.deepEqual(f.control().labels, ['unrelated']); assert.ok(!f.writes().slice(at).some(c => c.method === 'POST'), 'No old-name fallback when the current definition is missing');
-  at = f.writes().length; f.control({ labels: ['unrelated', f.oldUnder, f.oldChanges, 'Earlier approval'] });
-  const r = f.done(missing.task, 'CHANGES NEEDED'); assert.equal(f.warnings(r).length, 0, 'Identical missing-definition failure is reported once');
-  assert.deepEqual(f.control().labels, ['unrelated']); assert.ok(!f.writes().slice(at).some(c => c.method === 'POST'));
-  // The source can change between operations: no memory or disk snapshot survives a hook.
-  f.control({ manifest: f.manifest, defined: [f.under, f.approved, f.changes] }); f.parent('future'); const task = f.start('future').task;
-  const future = { version: 1, labels: {
-    'under-review': { name: 'Next activity', previousNames: [f.under, f.oldUnder] },
-    'review-approved': { name: 'Next approval', previousNames: [f.approved] },
-    'review-changes-needed': { name: 'Next rework', previousNames: [f.changes, f.oldChanges] },
-  } };
-  f.control({ manifest: future, defined: ['Next activity', 'Next approval', 'Next rework'], labels: ['unrelated', f.under, f.oldUnder, f.oldChanges] }); at = f.calls().length;
-  assert.equal(f.done(task, 'APPROVE').code, 0); assert.deepEqual(f.control().labels, ['unrelated', 'Next approval']);
-  assert.equal(f.calls().slice(at).filter(c => c.endpoint?.includes('/contents/')).length, 1);
-};
-gapTests['review-label-swaps'] = () => {
-  const f = reviewLabelsFixture('swaps');
-  for (const [id, fields, report] of [['workflow', { workflow: 'delivery', stage: 'implementation' }, 'Implementation: https://github.com/acme/demo/pull/42'], ['gate', { gate: 'no-mistakes' }, 'https://github.com/acme/demo/pull/42'], ['plain', {}, 'Done.']]) {
-    f.parent(id, fields, report); f.control({ labels: ['unrelated', f.approved, f.changes] }); const before = f.calls().length;
-    const { task, result } = f.start(id); assert.equal(f.warnings(result).length, 0);
-    assert.deepEqual(f.control().labels, ['unrelated', f.under]); assert.ok(f.calls().slice(before).every(c => c.saved === 'working'), 'All start requests follow the saved launch state');
-    assert.ok(!('reviewAttempt' in task) && !('reviewSessionAttempt' in task));
-    const verdict = id === 'gate' ? 'CHANGES NEEDED' : 'APPROVE', at = f.calls().length;
-    const r = f.done(task, verdict+'\nDetails.'); assert.equal(r.code, 0, r.out); assert.equal(f.task(task.id).state, 'reported');
-    assert.deepEqual(f.control().labels, ['unrelated', verdict === 'APPROVE' ? f.approved : f.changes]);
-    assert.ok(f.calls().slice(at).every(c => c.saved === 'reported'), 'All verdict requests follow saved completion');
-    assert.ok(f.writes().every(c => c.method !== 'POST' || c.input.labels.length === 1));
-  }
-  f.parent('malformed'); let t = f.start('malformed').task, n = f.calls().length;
-  assert.equal(f.done(t, 'APPROVE extra').code, 0); assert.equal(f.calls().length, n); assert.ok(f.control().labels.includes(f.under));
-  f.parent('missing'); t = f.start('missing').task; n = f.calls().length; assert.equal(f.done(t).code, 2); assert.equal(f.calls().length, n); assert.equal(f.task(t.id).state, 'working');
-  f.parent('no-pr', {}, 'Done.'); f.control({ noPr: true }); n = f.writes().length; const skipped = f.start('no-pr').task; assert.equal(f.done(skipped, 'APPROVE').code, 0); assert.equal(f.writes().length, n); f.control({ noPr: false });
-  f.parent('plan', { workflow: 'delivery', stage: 'plan' }, 'Plan: https://github.com/acme/demo/pull/42'); n = f.calls().length; f.start('plan'); assert.equal(f.calls().length, n);
-  // Legacy overlap limitation: the first verdict clears activity while the other runs.
-  f.parent('overlap'); const a = f.start('overlap').task, b = f.spawn('overlap-review-2', ['--agent', 'pi']);
-  f.save({ ...b, reviews: a.reviews, reviewHead: a.reviewHead, pr: a.pr, reviewLabelBefore: a.reviewLabelBefore });
-  assert.equal(f.done(a, 'APPROVE').code, 0); assert.ok(!f.control().labels.includes(f.under)); assert.equal(f.task(b.id).state, 'working');
-  n = f.writes().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.call(['stop', b.id]).code, 0); assert.equal(f.call(['finish', b.id]).code, 0); assert.equal(f.writes().length, n, 'Abandoning the other reviewer preserves a completed verdict');
-  assert.ok(!fs.existsSync(path.join(f.home, 'state', 'review-labels')));
-  assert.ok(JSON.parse(f.call(['status', '--json']).out).tasks.every(t => !('reviewLabel' in t)));
-};
-gapTests['review-label-pr-state'] = () => {
-  const f = reviewLabelsFixture('pr-state');
-  const stateReads = at => f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42');
-  for (const [status, mergedAt, verdict] of [['merged', '2026-11-24T14:11:45Z', 'APPROVE'], ['closed', null, 'CHANGES NEEDED']]) {
-    f.parent(`before-${status}`); f.control({ prState: 'closed', mergedAt, labels: ['unrelated'] });
-    const beforeWrites = f.writes().length;
-    let at = f.calls().length;
-    const before = f.start(`before-${status}`);
-    assert.deepEqual(f.control().labels, ['unrelated'], 'A closed PR must not acquire a Review label');
-    assert.match(before.result.out, new RegExp(`already ${status}`));
-    assert.equal(before.task.state, 'working'); assert.equal(f.warnings(before.result).length, 0);
-    assert.equal(stateReads(at).length, 1, 'Review start reads PR state once');
-    at = f.calls().length;
-    assert.equal(f.done(before.task, verdict).code, 0);
-    assert.equal(stateReads(at).length, 1, 'Verdict reads PR state once');
-    assert.deepEqual(f.control().labels, ['unrelated'], 'A closed PR must not acquire a verdict label');
-    assert.ok(!f.writes().slice(beforeWrites).some(c => c.method === 'POST'));
-
-    f.parent(`during-${status}`); f.control({ prState: 'open', mergedAt: null });
-    const during = f.start(`during-${status}`);
-    assert.deepEqual(f.control().labels, ['unrelated', f.under]);
-    f.control({ prState: 'closed', mergedAt, labels: ['unrelated', f.under, f.oldUnder, f.approved, f.changes, f.oldChanges] });
-    at = f.calls().length;
-    const done = f.done(during.task, verdict);
-    assert.equal(done.code, 0, done.out); assert.equal(f.warnings(done).length, 0);
-    assert.equal(f.task(during.task.id).state, 'reported');
-    assert.deepEqual(f.control().labels, ['unrelated', f.under, f.oldUnder, f.approved, f.changes, f.oldChanges], 'Late verdict leaves closed PR labels untouched');
-    assert.equal(stateReads(at).length, 1);
-    assert.ok(!f.calls().slice(at).some(c => c.method === 'POST'));
-  }
-  for (const verdict of ['APPROVE', 'CHANGES NEEDED']) {
-    f.parent(verdict === 'APPROVE' ? 'open-approve' : 'open-rework');
-    f.control({ prState: 'open', mergedAt: null }); const at = f.calls().length;
-    const { task, result } = f.start(verdict === 'APPROVE' ? 'open-approve' : 'open-rework');
-    assert.doesNotMatch(result.out, /already (merged|closed)/);
-    assert.deepEqual(f.control().labels, ['unrelated', f.under]);
-    assert.equal(f.done(task, verdict).code, 0);
-    assert.deepEqual(f.control().labels, ['unrelated', verdict === 'APPROVE' ? f.approved : f.changes]);
-    assert.equal(stateReads(at).length, 2, 'Open PRs also get one state read per hook');
-  }
-};
 gapTests['review-github-approval'] = () => {
-  const f = reviewLabelsFixture('github-approval'); f.parent();
+  const f = reviewFixture('github-approval'); f.parent();
   const reviewer = f.start().task, head = reviewer.reviewHead;
   let r = f.done(reviewer, 'APPROVE\n\n## What I checked\nThe fixed implementation.');
   assert.equal(r.code, 0, r.out);
@@ -6946,24 +6622,20 @@ gapTests['review-github-approval'] = () => {
   const denied = f.start('denied').task; f.control({ reviewsDenied: true });
   r = f.done(denied, 'APPROVE'); assert.equal(r.code, 0, r.out);
   assert.match(r.out, /native review unavailable/);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'Evidence failure is visible but does not prevent advisory approval');
 };
 gapTests['tell-preserves-approval'] = () => {
-  const f = reviewLabelsFixture('tell-preserves'), ship = f.parent(), reviewer = f.start().task;
+  const f = reviewFixture('tell-preserves'), ship = f.parent(), reviewer = f.start().task;
   assert.equal(f.done(reviewer, 'APPROVE\n\n## What I checked\nThe fixed implementation.').code, 0);
-  const before = f.task(ship.id).reviewVerdict, writes = f.writes().length;
+  const before = f.task(ship.id).reviewVerdict;
   let r = f.call(['tell', ship.id, 'Please keep housekeeping notes in your report.']);
   assert.equal(r.code, 0, r.out);
   assert.equal(f.task(ship.id).reviewVerdict.needsReview, false, 'An informational tell must not revoke approval of an unchanged head');
   assert.notEqual(f.task(ship.id).reviewVerdict.invalidated, true);
   assert.equal(f.task(ship.id).reviewVerdict.head, before.head);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved]);
-  assert.equal(f.writes().length, writes, 'Informational follow-ups do not churn stage assignments');
   assert.equal(f.done(f.task(ship.id), 'Implementation: https://github.com/acme/demo/pull/42').code, 0);
   r = f.call(['tell', ship.id, '--rework', 'Correct the implementation.']);
   assert.equal(r.code, 0, r.out);
   assert.equal(f.task(ship.id).reviewVerdict.invalidated, true);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
 
   const moved = f.parent('moved'), next = f.start('moved').task;
   assert.equal(f.done(next, 'APPROVE').code, 0);
@@ -6971,41 +6643,30 @@ gapTests['tell-preserves-approval'] = () => {
   f.control({ head });
   r = f.call(['tell', moved.id, 'Housekeeping note.']); assert.equal(r.code, 0, r.out);
   assert.equal(f.task(moved.id).reviewVerdict.needsReview, true, 'An informational tell cannot bless a changed head');
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
 
   const blocked = f.parent('blocked'), blocking = f.start('blocked').task;
   assert.equal(f.done(blocking, 'CHANGES NEEDED\nBLOCKING later.js: wrong behavior.').code, 0);
   r = f.call(['tell', blocked.id, 'Fix the blocker.']); assert.equal(r.code, 0, r.out);
   assert.equal(f.task(blocked.id).reviewVerdict.invalidated, true, 'CHANGES NEEDED implies rework without a flag');
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
 
-  const active = f.parent('active'); f.control({ labels: ['unrelated', f.approved] });
-  const pending = f.start('active').task;
-  r = f.call(['tell', active.id, 'Keep notes in the report.']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.under], 'Information does not cancel an active review');
-  r = f.call(['finish', pending.id]); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'Abandonment does not mistake an informational tell for rework');
 };
-gapTests['review-label-current-head'] = () => {
-  const f = reviewLabelsFixture('current-head');
+gapTests['review-current-head'] = () => {
+  const f = reviewFixture('current-head');
   f.parent(); const { task } = f.start(), head = f.control().head;
   let r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out);
   assert.equal(f.task('ship').reviewVerdict.head, head, 'Verdict records the head actually reviewed');
   assert.equal(f.task(task.id).reviewVerdict.head, head);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved]);
   assert.doesNotMatch(r.out, /approval is for an older head/);
   assert.equal(f.task('ship').reviewVerdict.needsReview, false);
   let at = f.calls().length;
   r = f.call(['tell', 'ship', '--rework', 'Correct the implementation.']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Resuming a ship invalidates its approval');
-  assert.equal(f.task('ship').reviewVerdict.needsReview, true);
-  assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
+  assert.equal(f.task('ship').reviewVerdict.needsReview, true, 'Resuming a ship invalidates its approval');
+  assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 0, 'Rework invalidation reads no GitHub state');
 
   const movedShip = f.parent('moved'); const moved = f.start('moved').task, reviewed = f.control().head;
   const movedHead = commit(movedShip.worktree, { 'later.js': 'new code' }, 'later code');
   f.control({ head: movedHead }); at = f.calls().length;
   r = f.done(moved, 'APPROVE'); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
   assert.match(r.out, /approval is for an older head.*needs another review/i);
   assert.deepEqual(Object.fromEntries(['head', 'currentHead', 'stale', 'needsReview'].map(key => [key, f.task('moved').reviewVerdict[key]])), { head: reviewed, currentHead: movedHead, stale: true, needsReview: true });
   assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
@@ -7017,57 +6678,31 @@ gapTests['review-label-current-head'] = () => {
   assert.match(r.out, /approval is for an older head.*needs another review/i);
   assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 2);
 
-  f.parent('discovered', {}, 'Done.'); f.control({ labels: ['unrelated', f.approved] });
-  r = f.call(['tell', 'discovered', '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'A plain PR can be discovered before land records its URL');
-  for (const [id, patch] of [['no-label', { labels: ['unrelated'] }], ['no-pr', { noPr: true }], ['closed', { prState: 'closed', labels: ['unrelated', f.approved] }]]) {
-    f.parent(id, id === 'no-pr' ? {} : { pr: 'https://github.com/acme/demo/pull/42' }, 'Done.');
-    f.control({ noPr: false, prState: 'open', labels: ['unrelated'], ...patch }); at = f.writes().length;
-    r = f.call(['tell', id, 'Continue.']); assert.equal(r.code, 0, r.out);
-    assert.equal(f.writes().length, at, 'No PR, no Approved label, or a closed PR means no writes');
-  }
-  f.parent('relaunch'); f.control({ noPr: false, prState: 'open', labels: ['unrelated', f.approved] });
+  f.parent('relaunch'); f.control({ noPr: false, prState: 'open' });
   f.save({ ...f.task('relaunch'), state: 'working' });
   const quotaAt = f.quotaReads().length;
-  r = f.call(['relaunch', 'relaunch', '--agent', 'a1', '--model', 'openai-codex/review-label-test']); assert.equal(r.code, 0, r.out);
+  r = f.call(['relaunch', 'relaunch', '--agent', 'a1', '--model', 'openai-codex/current-head-test']); assert.equal(r.code, 0, r.out);
   assert.equal(f.task('relaunch').agent, 'a1');
-  assert.equal(f.task('relaunch').launch.model, 'openai-codex/review-label-test');
+  assert.equal(f.task('relaunch').launch.model, 'openai-codex/current-head-test');
   assert.deepEqual(f.quotaReads().slice(quotaAt), [['--provider', 'codex', '--max-age', '2m', '--json']], 'Relaunch reads only the fake candidate quota');
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes]);
-  f.parent('failed-send'); f.control({ labels: ['unrelated', f.approved] });
+  f.parent('failed-send');
   setTerminal(f.task('failed-send').terminal, { sendError: true }); at = f.calls().length;
   r = f.call(['tell', 'failed-send', 'Continue.']); assert.equal(r.code, 4, r.out);
-  assert.equal(f.calls().length, at, 'A refused follow-up never changes labels');
+  assert.equal(f.calls().length, at, 'A refused follow-up makes no GitHub request');
   assert.equal(f.task('failed-send').state, 'reported');
-  for (const [id, patch] of [['rework-network', { network: true }], ['rework-opt-out', { enabled: 'false' }], ['rework-write', { addDenied: true }]]) {
-    f.parent(id); f.control({ labels: ['unrelated', f.approved], network: false, enabled: '', addDenied: false, ...patch }); at = f.calls().length;
-    r = f.call(['tell', id, '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
-    assert.equal(f.task(id).state, 'working'); assert.equal(f.warnings(r).length, 1, r.out);
-    assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
-  }
-  f.control({ network: false, enabled: '', addDenied: false });
-  f.parent('renamed-approval');
-  const renamed = structuredClone(f.manifest);
-  renamed.labels['review-approved'] = { name: 'Approval v2', previousNames: [f.approved] };
-  renamed.labels['review-changes-needed'] = { name: 'Rework v2', previousNames: [f.changes] };
-  f.control({ manifest: renamed, defined: [f.under, 'Approval v2', 'Rework v2'], labels: ['unrelated', f.approved] });
-  r = f.call(['tell', 'renamed-approval', '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
-  assert.deepEqual(f.control().labels, ['unrelated', 'Rework v2'], 'Follow-ups use stable manifest roles and approval aliases');
-  f.control({ manifest: f.manifest, defined: [f.under, f.approved, f.changes], labels: ['unrelated'] });
-  f.parent('missing-head'); const missing = f.start('missing-head').task;
-  f.control({ prResponse: { state: 'open' } }); r = f.done(missing, 'APPROVE');
-  assert.equal(r.code, 0, r.out); assert.match(r.out, /head could not be verified.*needs another review/);
-  assert.deepEqual(f.control().labels, ['unrelated', f.under], 'Unknown head is not a negative verdict and does not invent Build');
+  f.parent('rework-network'); f.control({ network: true }); at = f.calls().length;
+  r = f.call(['tell', 'rework-network', '--rework', 'Continue.']); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task('rework-network').state, 'working');
+  assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 0, 'Rework invalidation reads no GitHub state, even when GitHub is unavailable');
 };
-gapTests['review-label-plain-land-head'] = () => {
-  const f = reviewLabelsFixture('plain-land-head'), remote = path.join(f.dir, 'origin.git');
+gapTests['review-plain-land-head'] = () => {
+  const f = reviewFixture('plain-land-head'), remote = path.join(f.dir, 'origin.git');
   git('init', '--bare', '-q', remote); git('-C', f.repo, 'remote', 'add', 'origin', remote); git('-C', f.repo, 'push', '-q', 'origin', 'HEAD');
   const ship = f.parent('ship', {}, 'Done.');
   const head = commit(ship.worktree, { 'change.txt': 'reviewed\n' }, 'reviewed change'); f.control({ head, noPr: true });
   const { task } = f.start(); let r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out);
   assert.equal(f.task('ship').reviewVerdict.head, head, 'A plain pre-PR review still records its fixed local head');
   assert.equal(f.task('ship').reviewVerdict.stale, false);
-  assert.equal(f.writes().length, 0);
   const moved = commit(ship.worktree, { 'change.txt': 'changed after approval\n' }, 'later change');
   f.control({ head: moved, noPr: false }); const at = f.calls().length;
   r = f.call(['land', 'ship']); assert.equal(r.code, 0, r.out);
@@ -7078,7 +6713,6 @@ gapTests['review-label-plain-land-head'] = () => {
   assert.equal(f.task('ship').prFacts.state, 'OPEN', 'first plain land also persists its existing approval-freshness read');
   assert.equal(f.task('ship').prFacts.url, 'https://github.com/acme/demo/pull/42');
   assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
-  assert.deepEqual(f.control().labels, ['unrelated', f.changes], 'Land marks a stale approval as Rework');
 };
 gapTests['wait-any-event'] = () => {
   const f = gapFixture('wait-any'), a = f.spawn('first', ['--agent', 'pi']), b = f.spawn('second', ['--agent', 'pi']);
@@ -7098,7 +6732,7 @@ gapTests['wait-any-event'] = () => {
 };
 
 gapTests['wait-child-review'] = () => {
-  const f = reviewLabelsFixture('wait-child'), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture('wait-child'), ship = f.parent(); reviewRemote(f, ship);
   const reviewer = f.start().task; f.save({ ...ship, state: 'working' });
   assert.equal(f.done(reviewer, 'APPROVE\n\n## What I checked\nRead diff.').code, 0);
   const inspector = f.call(['wait', ship.id, '--timeout', '0.02'], { CREW_TERMINAL: 'inspector' });
@@ -7123,7 +6757,7 @@ gapTests['wait-child-review'] = () => {
 };
 
 gapTests['wait-deferred-review-cleanup'] = async () => {
-  const f = reviewLabelsFixture('deferred-review'), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture('deferred-review'), ship = f.parent(); reviewRemote(f, ship);
   const reviewer = f.start().task; f.save({ ...ship, state: 'working' });
   const verdict = 'APPROVE\n\n## What I checked\nDeferred cleanup regression.';
   assert.equal(f.done(reviewer, verdict).code, 0);
@@ -7160,7 +6794,7 @@ gapTests['wait-deferred-review-cleanup'] = async () => {
 const log=console.log; console.log=(...args)=>{if(args.join(' ').includes('left: worker is working'))fs.writeFileSync(${JSON.stringify(barrier)},'ready');log(...args)};
 const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});main(process.argv.slice(2));`);
   // f.call supplies the isolated GitHub fixture; the async process needs it explicitly.
-  const waiter = projectProcess(f, ['wait', ship.id, '--timeout', '6'], { script, terminal: 'owner-labels-deferred-review',
+  const waiter = projectProcess(f, ['wait', ship.id, '--timeout', '6'], { script, terminal: 'owner-review-deferred-review',
     env: { ...f.env, CREW_RECOVERY_SECONDS: '0.01' } });
   try {
     await until(() => fs.existsSync(barrier));
@@ -7172,7 +6806,7 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
 };
 
 function autoFixFixture(name) {
-  const f = reviewLabelsFixture(`auto-fix-${name}`), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture(`auto-fix-${name}`), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
   const ci = (state = 'success') => f.control({ requiredChecks: [{ context: 'suite', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'suite', status: state === 'pending' ? 'in_progress' : 'completed', conclusion: state === 'pending' ? null : state }] });
   ci();
@@ -7183,7 +6817,7 @@ function autoFixFixture(name) {
 }
 
 gapTests['small-batch-delivery'] = () => {
-  const f = reviewLabelsFixture('small-batch'), url = 'https://github.com/acme/demo/pull/42';
+  const f = reviewFixture('small-batch'), url = 'https://github.com/acme/demo/pull/42';
   const ship = f.parent('ship', { workflow: 'delivery', autoReview: true, autoFix: { enabled: true } });
   const remote = reviewRemote(f, ship);
   git('--git-dir', remote, 'update-ref', '-d', `refs/heads/${ship.branch}`);
@@ -7250,7 +6884,7 @@ gapTests['small-batch-delivery'] = () => {
 };
 
 gapTests['small-batch-multiple-items'] = () => {
-  const f = reviewLabelsFixture('batch-items'), url = 'https://github.com/acme/demo/pull/247';
+  const f = reviewFixture('batch-items'), url = 'https://github.com/acme/demo/pull/247';
   const ship = f.spawn('xrbuild-batch11', ['--kind', 'ship', '--type', 'chore', '--agent', 'pi', '--auto-review']);
   f.save({ ...ship, workflow: 'delivery', deliveryKind: 'workflow' });
   const remote = reviewRemote(f, ship);
@@ -7387,7 +7021,7 @@ gapTests['auto-fix-uncertain-renewal'] = () => {
 };
 
 gapTests['tell-working-continuation'] = () => {
-  const f = reviewLabelsFixture('tell-working-continuation'), ship = f.parent();
+  const f = reviewFixture('tell-working-continuation'), ship = f.parent();
   f.save({ ...ship, state: 'working' });
   let r = f.call(['tell', ship.id, '--rework', 'BLOCKING: repair the implemented checkpoint.']);
   assert.equal(r.code, 0, r.out);
@@ -7404,7 +7038,7 @@ gapTests['tell-working-continuation'] = () => {
 };
 
 gapTests['relaunch-reported-checkpoint'] = () => {
-  const f = reviewLabelsFixture('relaunch-reported-checkpoint'), ship = f.parent('ship', {}, 'Checkpoint: outcome is not complete; continue implementation.');
+  const f = reviewFixture('relaunch-reported-checkpoint'), ship = f.parent('ship', {}, 'Checkpoint: outcome is not complete; continue implementation.');
   const report = fs.readFileSync(ship.report, 'utf8');
   fs.writeFileSync(path.join(ship.worktree, 'unfinished.txt'), 'checkpoint work');
   const r = f.call(['relaunch', ship.id, '--agent', 'a1', '--model', 'openai-codex/checkpoint', 'Continue the incomplete outcome.']);
@@ -7623,7 +7257,7 @@ gapTests['auto-fix-delivery'] = async () => {
   changed.wait(); assert.equal(changed.sends().length, 0, 'head revalidation suppresses old findings');
   const concurrent = autoFixFixture('concurrent'), concurrentReview = concurrent.start().task;
   concurrent.done(concurrentReview, 'CHANGES NEEDED\nBLOCKING file.js: incorrect.');
-  const launch = () => projectProcess(concurrent, ['wait', 'ship', '--timeout', '0.01'], { terminal: 'owner-labels-auto-fix-concurrent', env: concurrent.env });
+  const launch = () => projectProcess(concurrent, ['wait', 'ship', '--timeout', '0.01'], { terminal: 'owner-review-auto-fix-concurrent', env: concurrent.env });
   const a = launch(), b = launch();
   try { const results = await Promise.all([a.result, b.result]); for (const result of results) assert.equal(result.code, 0, result.out);
     assert.equal(concurrent.sends().length, 1, 'concurrent waits share one durable intent');
@@ -7686,7 +7320,7 @@ gapTests['auto-fix-events'] = () => {
 
 gapTests['required-ci'] = () => {
   requiredCiTests();
-  const f = reviewLabelsFixture('required-ci'), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture('required-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true, autoFix: { enabled: true, failedRounds: 0 } });
   f.control({ loggedIn: 'writer', requireCredential: true });
   assert.equal(f.call(['project', 'set', 'demo', '--github-account', 'writer']).code, 0);
@@ -7705,7 +7339,7 @@ gapTests['required-ci'] = () => {
 };
 
 gapTests['wait-ci-events'] = () => {
-  const f = reviewLabelsFixture('wait-ci'), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture('wait-ci'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, autoReview: true });
   const wait = () => f.call(['wait', ship.id, '--timeout', '0.02']);
   let r = wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /CI results at [a-f0-9]+: Readiness: success/);
@@ -7742,7 +7376,7 @@ gapTests['checkpoint-review-concurrency'] = async () => {
 };
 
 gapTests['checkpoint-review'] = () => {
-  const f = reviewLabelsFixture('checkpoint'), ship = f.parent();
+  const f = reviewFixture('checkpoint'), ship = f.parent();
   reviewRemote(f, ship);
   const pushed = f.control().head;
   f.save({ ...ship, state: 'working' }); fs.unlinkSync(ship.report);
@@ -7775,7 +7409,7 @@ gapTests['checkpoint-review'] = () => {
 };
 
 gapTests['automatic-checkpoint-review'] = () => {
-  const f = reviewLabelsFixture('auto-checkpoint'), ship = f.parent(); reviewRemote(f, ship);
+  const f = reviewFixture('auto-checkpoint'), ship = f.parent(); reviewRemote(f, ship);
   f.save({ ...ship, state: 'working', autoReview: true }); fs.unlinkSync(ship.report);
   const wait = () => f.call(['wait', ship.id, '--timeout', '0.01']);
   wait(); const first = f.task('ship-review'); assert.equal(first.reviewHead, f.control().head);
@@ -7812,7 +7446,7 @@ gapTests['automatic-checkpoint-review'] = () => {
 gapTests['review-pull-request-head'] = () => {
   // A delivery bot pushes a finalization commit after the worker, so the pull request
   // head is one commit ahead of the ship copy's branch when the review starts.
-  const f = reviewLabelsFixture('pull-request-head'), remote = path.join(f.dir, 'origin.git'), bot = path.join(f.dir, 'bot');
+  const f = reviewFixture('pull-request-head'), remote = path.join(f.dir, 'origin.git'), bot = path.join(f.dir, 'bot');
   git('init', '--bare', '-q', remote); git('-C', f.repo, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git');
   git('-C', f.repo, 'config', `url.${slash(remote)}.insteadOf`, 'https://github.com/acme/demo.git');
   git('-C', f.repo, 'push', '-q', 'origin', 'HEAD');
@@ -7839,7 +7473,7 @@ gapTests['review-pull-request-head'] = () => {
   const r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out);
   assert.doesNotMatch(r.out, /approval is for an older head/);
   assert.equal(f.task('ship').reviewVerdict.stale, false);
-  assert.deepEqual(f.control().labels, ['unrelated', f.approved], 'An approval of the pushed head is Approved');
+  assert.equal(f.task('ship').reviewVerdict.verdict, 'APPROVE', 'An approval of the pushed head is recorded');
 
   const diverged = f.parent('diverged'); commit(diverged.worktree, { 'change.txt': 'worker\n' }, 'worker change');
   f.control({ head: botPush(diverged, { 'openspec.txt': 'finalized\n' }) });
@@ -7857,7 +7491,7 @@ gapTests['review-pull-request-head'] = () => {
   assert.equal(f.task('ahead-review').reviewHead, before);
 };
 gapTests['plain-land-lifecycle-facts'] = () => {
-  const f = reviewLabelsFixture('plain-land-facts');
+  const f = reviewFixture('plain-land-facts');
   const url = 'https://github.com/acme/demo/pull/42';
   const ship = f.parent('ship', { pr: url, landed: '2020-01-01T00:00:00Z' }, 'Done.');
   const head = git('-C', ship.worktree, 'rev-parse', 'HEAD').trim();
@@ -7874,75 +7508,7 @@ gapTests['plain-land-lifecycle-facts'] = () => {
   assert.equal(f.task(ship.id).prFacts.closedAt, merged.closed_at); assert.equal(f.task(ship.id).pr, url);
   assert.equal(f.task(ship.id).state, 'closed');
   assert.equal(f.calls().slice(before).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1, 'reuse the existing read without another request');
-  assert.equal(f.writes().length, 0, 'plain land never writes labels on a merged PR');
   assert.ok(!JSON.parse(f.call(['status', '--json', '--view', 'fleet']).out).tasks.some(t => t.id === ship.id), 'offline fleet must omit the now-known old merge');
-};
-
-gapTests['review-label-pr-state-failures'] = () => {
-  const probe = path.join(root, 'state-timeouts.cjs'), observed = path.join(root, 'state-timeouts.jsonl');
-  fs.writeFileSync(probe, `const cp=require('node:child_process'),fs=require('node:fs'),original=cp.spawnSync;
-cp.spawnSync=function(command,args,options){const r=original.apply(this,arguments);
- if(args[0]?.endsWith('gh.mjs')&&args[0].includes('labels-pr-state-failures')&&args.includes('repos/acme/demo/pulls/42'))fs.appendFileSync(${JSON.stringify(observed)},JSON.stringify({timeout:options.timeout,error:r.error?.code})+'\\n');return r;};require('node:module').syncBuiltinESMExports();`);
-  const f = reviewLabelsFixture('pr-state-failures', { NODE_OPTIONS: `--require ${JSON.stringify(probe)}` });
-  const bounds = () => fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
-  for (const [id, patch] of [['denied', { prDenied: true }], ['invalid', { prResponse: { state: 'unknown' } }], ['timeout', { prDelay: 5000 }]]) {
-    f.parent(id); f.control({ prDenied: false, prResponse: null, prDelay: 0, ...patch });
-    let at = f.calls().length;
-    const { task, result } = f.start(id);
-    assert.equal(task.state, 'working'); assert.equal(f.warnings(result).length, 1, result.out);
-    assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1, 'Failed state reads are never retried');
-    assert.ok(bounds().every(r => r.timeout === 2000), 'Each state read has the actual two-second subprocess bound, independent of unrelated review setup');
-    if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT', 'The delayed state read really times out');
-    at = f.calls().length;
-    const done = f.done(task, 'APPROVE');
-    assert.equal(done.code, 0, done.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(done).length, 0, 'Identical PR-state failure is reported once: ' + done.out);
-    assert.equal(f.calls().slice(at).filter(c => c.endpoint === 'repos/acme/demo/pulls/42').length, 1);
-    assert.equal(bounds().at(-1).timeout, 2000);
-    if (patch.prDelay) assert.equal(bounds().at(-1).error, 'ETIMEDOUT');
-    assert.deepEqual(f.control().labels, ['unrelated']);
-  }
-  assert.equal(f.writes().length, 0, 'Unknown PR state never permits label mutations');
-  assert.ok(!f.calls().some(c => c.endpoint?.includes('/contents/')), 'Unknown PR state skips manifest lookup');
-};
-gapTests['review-label-start-done'] = () => {
-  const f = reviewLabelsFixture('start-done');
-  for (const duringAt of ['variables', 'manifest', 'labels', 'definition']) for (const verdict of ['APPROVE', 'CHANGES NEEDED']) {
-    const id = `${duringAt}-${verdict === 'APPROVE' ? 'approve' : 'rework'}`, label = verdict === 'APPROVE' ? f.approved : f.changes;
-    f.parent(id); f.control({ labels: ['unrelated', f.oldUnder, f.oldChanges], duringVerdict: verdict, duringAt }); const before = f.calls().length;
-    const { task, result } = f.start(id, '', f.cancelStart); assert.equal(f.warnings(result).length, 0, result.out);
-    assert.equal(task.state, 'reported'); assert.equal(f.control().duringVerdict, null);
-    assert.deepEqual(f.control().labels, ['unrelated', label], 'The delayed start must preserve its completed verdict');
-    const calls = f.calls().slice(before), writes = calls.filter(c => ['POST', 'DELETE'].includes(c.method) && !c.endpoint.endsWith('/reviews'));
-    const completedAt = calls.findIndex(c => c.saved === 'reported');
-    assert.ok(completedAt > 0 && calls.slice(0, completedAt).every(c => c.saved === 'working'), 'Start lookup begins before completion');
-    assert.ok(calls.slice(completedAt).every(c => c.saved === 'reported'));
-    assert.deepEqual(writes.filter(c => c.method === 'POST').map(c => c.input.labels), [[label]], 'No stale activity POST follows done');
-    assert.ok(writes.filter(c => c.method === 'DELETE').every(c => [f.oldUnder, f.oldChanges].includes(decodeURIComponent(c.endpoint.split('/').at(-1)))), 'No stale verdict DELETE follows done');
-    assert.equal(writes.filter(c => c.method === 'DELETE').length, 2, 'Each historical assignment is removed once');
-  }
-};
-gapTests['review-label-failures'] = () => {
-  const f = reviewLabelsFixture('failures');
-  for (const [id, patch] of [['permission', { addDenied: true }], ['network', { addDenied: false, network: true }], ['opt-out', { network: false, enabled: 'FaLsE' }], ['variables', { enabled: 'true', variablesDenied: true }], ['definition', { variablesDenied: false, defined: [] }]]) {
-    f.parent(id); f.control({ labels: ['unrelated'], ...patch }); const n = f.calls().length, { task, result } = f.start(id);
-    assert.equal(task.state, 'working'); assert.equal(f.warnings(result).length, 1, result.out);
-    assert.ok(f.calls().slice(n).every(c => c.saved === 'working'));
-    const r = f.done(task, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.task(task.id).state, 'reported'); assert.equal(f.warnings(r).length, 0, 'Identical failure is not repeated at verdict: ' + r.out);
-    if (id === 'opt-out' || id === 'variables') assert.ok(!f.calls().slice(n).some(c => ['POST', 'DELETE'].includes(c.method) || c.endpoint?.includes('/contents/')), 'Opt-out or unreadable variables skip manifest reads and writes');
-    if (id === 'definition') assert.ok(!f.calls().slice(n).some(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')), 'Missing definitions are never created');
-  }
-  f.control({ enabled: '', variablesDenied: false, defined: [f.under, f.approved, f.changes] }); f.parent('late-opt-out'); const opted = f.start('late-opt-out').task;
-  f.control({ enabled: 'false' }); const at = f.writes().length; const optedResult = f.done(opted, 'APPROVE'); assert.equal(optedResult.code, 0); assert.equal(f.warnings(optedResult).length, 0, 'Opt-out warning was already reported for this project'); assert.equal(f.writes().length, at); assert.ok(f.control().labels.includes(f.under));
-  f.control({ enabled: '' }); f.parent('partial'); const t = f.start('partial').task;
-  f.control({ defined: [f.under] }); let n = f.calls().length, r = f.done(t, 'CHANGES NEEDED'); assert.equal(r.code, 0, r.out); assert.equal(f.warnings(r).length, 0, 'Missing-definition warning was already reported');
-  assert.deepEqual(f.control().labels, ['unrelated'], 'Review is removed even if the verdict definition is missing');
-  assert.deepEqual(f.calls().slice(n).filter(c => c.method === 'POST'), []);
-  f.control({ defined: [f.under, f.approved, f.changes] }); f.parent('remove'); const review = f.start('remove').task;
-  f.control({ removeDenied: true, addDenied: true }); n = f.calls().length; r = f.done(review, 'APPROVE'); assert.equal(r.code, 0, r.out); assert.equal(f.warnings(r).length, 1, 'Multiple errors produce one warning line');
-  assert.equal(f.task(review.id).state, 'reported'); assert.ok(f.control().labels.includes(f.under));
-  assert.equal(f.calls().slice(n).filter(c => c.method === 'DELETE').length, 1); assert.equal(f.calls().slice(n).filter(c => c.method === 'POST' && !c.endpoint.endsWith('/reviews')).length, 0, 'Failed removal must not add a conflicting verdict');
-  f.control({ addDenied: false, enabled: 'true', labels: ['unrelated', f.approved, f.changes] }); f.parent('old-verdict'); const failedSwap = f.start('old-verdict'); assert.equal(f.warnings(failedSwap.result).length, 1); assert.equal(failedSwap.task.state, 'working');
-  f.control({ removeDenied: false }); n = f.calls().length; assert.equal(f.call(['start']).code, 0); assert.equal(f.calls().length, n, 'No retry after failure');
 };
 
 // Task folders are records only: briefs and coordinator rules send scratch to the copy's .artifacts/.

@@ -284,5 +284,5 @@ wait still does not read CI. `--all` retains its report barrier; intermediate no
 satisfy that barrier.
 
 These notices do not certify full GitHub mergeability. Drafts, review requirements and other
-policy remain GitHub's/person's; labels stay advisory and there is no new Ready-label writer,
+policy remain GitHub's/person's; crew writes no labels and there is no new Ready-label writer,
 delivery dispatch, policy/permission change, merge or auto-merge. The person merges.
