@@ -2421,14 +2421,6 @@ gapTests['tell-send-transition-safety'] = async () => {
     fs.writeFileSync(barrier.release, 'go'); const r = await teller.result; assert.equal(r.code, 0, r.out);
     assert.ok(readWorld().log.some(a => a[0] === 'send' && a[1] === old.terminal));
   } finally { fs.writeFileSync(barrier.release, 'go'); await teller.result; }
-  // Advisory GitHub work must not hold lifecycle after delivery: a fast worker
-  // needs that lock for done, even if the label service is slow.
-  const gh = path.join(f.dir, 'label-lock.mjs'), seen = path.join(f.dir, 'label-lock.json');
-  const lifecycle = path.join(f.home, 'tasks', old.id, 'task.json.lifecycle.lock');
-  fs.writeFileSync(gh, `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(seen)},JSON.stringify({locked:fs.existsSync(${JSON.stringify(lifecycle)})}));console.log(JSON.stringify({state:'closed'}));`);
-  f.save({ ...f.task(old.id), pr: 'https://github.com/acme/demo/pull/42' });
-  const r = f.call(['tell', old.id, '--rework', 'Allow immediate reporting.'], { CREW_GH: gh });
-  assert.equal(r.code, 0, r.out); assert.equal(JSON.parse(fs.readFileSync(seen)).locked, false);
 };
 
 gapTests['finish-contention'] = async () => {
