@@ -977,7 +977,7 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
    Wait announces head-covered approval plus green required checks, or explicitly no required
    checks configured. Pushes, reruns, explicit rework and lost evidence withdraw that notice.
    FOLLOW-UP findings remain visible by report path for separate backlog work. These are not
-   full mergeability certificates: labels stay advisory, no Ready-label writer, and only the person merges.
+   full mergeability certificates: crew writes no labels, and only the person merges.
 3. Tell the person the result in your own words. Do not paste the whole report unless asked.
 4. \`crew finish <id>\` stops the worker and removes its terminal and working copy.
    Finish only after the person has their answer; never finish a task that is still working
@@ -1004,7 +1004,7 @@ yourself; you hand each piece to a worker with the \`crew\` command and report r
      covers only the fix. After two rounds that still fail, tell the person.
   3. A PR is ready to merge when review approved its head (or only covered delivery-App commits
      follow it) and required checks are green. \`crew land <id>\` records/publishes repairs;
-     give the person the link. The Approved label alone is not proof of green CI.
+     give the person the link. A recorded approval alone is not proof of green CI.
 - Merging is the person's: never merge a project's pull request unless they told you to.
   Finish the reviewer and the task only once \`crew land\` has recorded the pull request (a
   workflow task's draft is open from its plan on; finishing it then loses the worker).
@@ -1064,7 +1064,6 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
   why; do not finish it. Wait again once they have answered.
 - A worker that failed or went quiet: read \`crew status\`, look at its terminal with
   \`hc read <terminal> --lines 80\`, then either spawn a fresh worker or tell the person.
-- If Crew says \`review labels are not being written\`, pass that warning and its reason to the person once; do not silently treat missing labels as approval.
 - \`crew project list\` shows the projects you may use. Ask before adding one.
 - Task folders under \`tasks/\` hold records only: brief, report, Crew packets and a few named proof
   files. Never tell a worker to put temporary output there; it goes in the copy's ignored
@@ -2557,9 +2556,7 @@ function relaunch(h, task, reason, flags = null) {
   projectGithubEnvironment(githubProjectForTask(task));
   // Keep kill/start/publication in one task transaction. A wait yields to a manual
   // relaunch and must never apply its old observation to the replacement worker.
-  let moved;
-  try {
-    moved = taskTransaction(h, task.id, current => {
+  const moved = taskTransaction(h, task.id, current => {
       current = reviveRelaunchedTask(h, current);
       if (!sameWorker(current, task) || flags === null && current.told !== task.told) return;
       // A stale wait may have read quota/network evidence before another wait
@@ -2570,19 +2567,7 @@ function relaunch(h, task, reason, flags = null) {
       if (refusal) return { pick: null, blockedByRefusal: true, why: refusalLine(refusal) };
       return replaceWorker(h, current, reason, flags);
     }, { observation: flags === null }) ?? { superseded: true };
-  } catch (error) {
-    if (loadTask(h, task.id).state === 'failed') reviewLabels(h, task.id, 'abandon');
-    throw error;
-  }
   if (moved.pick) publishTaskTerminal(loadTask(h, task.id), reviewPrUrl(task));
-  if (!moved.pick && !moved.superseded && !moved.blockedByRefusal) reviewLabels(h, task.id, 'abandon');
-  if (moved.pick && task.reviews && task.reviewLabelEnded) {
-    taskTransaction(h, task.id, latest => {
-      const { reviewLabelEnded, ...kept } = latest;
-      writeJson(taskFile(h, task.id), { ...kept, updated: now() });
-    });
-    reviewLabels(h, task.id);
-  }
   return moved;
 }
 function replaceWorker(h, task, reason, flags) {
@@ -2951,7 +2936,7 @@ function cmdRelaunch(args) {
   const moved = relaunch(h, task, words.join(' ').trim() || 'the coordinator handed the task over', flags);
   if (moved.superseded) refuse(`Task ${id} changed during relaunch; inspect its current worker and retry if needed.`, 6);
   if (!moved.pick) refuse(`Task ${id} was not handed over: ${moved.why}`, 8);
-  reviewLabels(h, id, 'rework');
+  recordReviewState(h, id, 'rework');
   console.log(`relaunched ${id}: ${pickLabel(moved.pick)} in terminal ${moved.address}${moved.rest.length ? `, ${moved.rest.length} more can take over` : ''}${moved.note ?? ''}; next: crew wait ${id}`);
 }
 
@@ -2976,7 +2961,7 @@ function cmdDone(args) {
   publishTaskTerminal(reported, reviewPrUrl(reported));
   if (task.reviews) {
     recordReviewContext(h, reported);
-    reviewLabels(h, id, 'verdict');
+    recordReviewState(h, id, 'verdict');
     if (loadTask(h, id).reviewVerdict?.stale) staleApproval(task.reviews);
   }
   console.log(`reported ${id}. You are finished; stop here.`);
@@ -3154,7 +3139,7 @@ function automaticFixRound(h, id, snapshot, recoveryEnabled) {
       if (['sending', 'uncertain'].includes(task.autoFix?.action?.status)) return attention(`automatic fix delivery uncertain; do not resend blindly; packet ${packet}`);
       return attention(`${eventLine(redactGithub(error.message))}; prepared packet ${packet} retained; no send attempted`);
     }
-    if (sent) reviewLabels(h, id, 'rework');
+    if (sent) recordReviewState(h, id, 'rework');
     return { text: `combined fix requested at ${snapshot.head}; packet ${packet}; one delta review plus required CI remains` };
   }, { observation: true, busyCode: 6, busyMessage: `automatic fix busy: ${id}` });
 }
@@ -3336,7 +3321,7 @@ function cmdWait(args) {
           writeJson(taskFile(h, id), { ...current, state: 'failed', error: ENDED_WITHOUT_REPORT, updated: now() });
           return true;
         }, { observation: true });
-        if (failed) { settled.set(id, 'failed'); if (mine) reviewLabels(h, id, 'abandon'); }
+        if (failed) settled.set(id, 'failed');
       } else if (handover && AGENTS[task.agent]?.seen && !t.status?.state && startedLongAgo(task) && quiet.set(id, (quiet.get(id) ?? 0) + 1).get(id) >= 2) {
         // The agent is gone and left no report: the next candidate takes the task over.
         quiet.delete(id);
@@ -3543,7 +3528,6 @@ function cmdStop(args) {
     const task = reconcileTerminalLaunches(h, recoverPreparingTask(h, loadTask(h, id)));
     const result = stopWorker(task, { force });
     if (result.stopped && task.state !== 'closed') saveTask(h, { ...loadTask(h, id), state: task.state === 'reported' ? 'reported' : 'stopped', stopped: now(), terminalLaunches: (task.terminalLaunches ?? []).map(item => ({ ...item, cancelled: item.cancelled ?? now() })) });
-    if (result.stopped) reviewLabels(h, id, 'abandon');
     console.log(`${result.stopped ? 'stopped' : 'not stopped'} ${id}: ${result.how}`);
     if (!result.stopped) process.exitCode = 6;
   }));
@@ -4218,7 +4202,6 @@ function cmdFinish(args, options = {}) {
     return finishTask(h, args, options);
   }));
   result?.complete?.();
-  reviewLabels(h, id, 'abandon');
   if ((result?.backlog || options.automatic && before.kind === 'ship') && loadTask(h, id).state === 'closed') backlogMove(h, id, 'done', [], options.automatic ? console.error : console.log);
   if (options.sweep !== false) returnWaitingCopies(h, { skip: id });
 }
@@ -4374,7 +4357,7 @@ function cmdTell(args) {
   const rework = flags.rework || task.reviewVerdict?.verdict === 'CHANGES NEEDED';
   try { withTaskLifecycle(h, id, () => sendTaskTell(h, task, message, rework), 4); } catch (error) { refuse(error.message, error.exitCode ?? error.code ?? 4); }
   // Slow advisory lookups must not exclude the worker's immediate done command.
-  reviewLabels(h, id, rework ? 'rework' : 'followup');
+  recordReviewState(h, id, rework ? 'rework' : 'followup');
   console.log(`told ${id}; next: crew wait ${id}`);
 }
 function sendTaskTell(h, task, message, rework = false, automatic = null) {
@@ -4494,7 +4477,6 @@ function startReview(h, id, flags = {}, expectedHead = null) {
   ].join('\n');
   launchWorker(h, { id: reviewId, opts, chosen: chooseWorker(h, 'review', flags, legacy, task.project), project, task: text, extra: { reviews: id, pr: known.pr ?? null, reviewHead, workerSpace, reviewMode: delta ? 'delta' : 'full', reviewBase: delta ? reviewBase : null, reviewCommits: delta ? coverage.commits : null, reviewExcluded: delta ? coverage.excluded : [] } });
   publishTaskTerminal(loadTask(h, id), known.pr);
-  reviewLabels(h, reviewId);
   console.log(`next: crew wait ${reviewId}; on CHANGES NEEDED: crew tell ${id} --rework "<the defects>", wait, and review again`);
   return reviewId;
 }
@@ -4842,28 +4824,14 @@ function recordReviewVerdict(h, task, reviewer, verdict, currentHead, pr) {
   saveTask(h, { ...loadTask(h, task.id), ...(approvedHead ? { approvedHead } : {}), reviewVerdict });
   return reviewVerdict;
 }
-// Stable semantic roles. Display names and aliases are resolved once per hook;
-// the shared manifest can rename Build without changing any transition logic.
-const REVIEW_ROLES = [
-  { role: 'review', key: 'under-review', name: '\u{1F916} Review', previousNames: ['\u{1F916} Under review'] },
-  { role: 'approved', key: 'review-approved', name: '\u{1F916} Approved', previousNames: [] },
-  { role: 'build', key: 'review-changes-needed', name: '\u{1F916} Rework', previousNames: ['\u{1F916} Changes needed'] },
-];
-// Advisory hooks only: saved launch/report, successful follow-up/handover, or plain land.
-// Each PR state/head read is bounded and attempted once, with no label retries or leases.
-function reviewLabels(h, id, action = 'start') {
-  let labelsWritten = false;
-  const errors = [], completed = action === 'verdict', rework = action === 'rework', followup = action === 'followup', check = action === 'check' || followup, abandon = action === 'abandon', starting = action === 'start';
+// Recorded review state for a ship: verdicts, approval heads and stale-approval handling.
+// Crew writes no GitHub labels. A failed GitHub read is reported once and never blocks the caller.
+function recordReviewState(h, id, action) {
+  const completed = action === 'verdict', rework = action === 'rework', followup = action === 'followup', check = action === 'check' || followup;
+  const errors = [];
   try {
     const reviewer = loadTask(h, id), verdict = completed ? fs.readFileSync(reviewer.report, 'utf8').split(/\r?\n/)[0].trim() : null;
     if (!(rework || check) && !reviewer.reviews) return;
-    if (starting && reviewer.state !== 'working' || abandon && reviewer.reviewVerdict) return;
-    if (abandon) {
-      taskTransaction(h, id, latest => {
-        if (!latest.reviewLabelEnded) writeJson(taskFile(h, id), { ...latest, reviewLabelEnded: now(), updated: now() });
-      });
-      if (allTasks(h).some(t => t.id !== id && t.reviews === reviewer.reviews && ['preparing', 'working'].includes(t.state) && !t.reviewVerdict && !t.reviewLabelEnded)) return;
-    }
     if (completed && verdict !== 'APPROVE' && verdict !== 'CHANGES NEEDED') return;
     const task = rework || check ? reviewer : loadTask(h, reviewer.reviews);
     if (task.kind !== 'ship' || task.selfFix) return;
@@ -4871,11 +4839,13 @@ function reviewLabels(h, id, action = 'start') {
     if (task.state === 'reported' && (task.stage === 'plan' || /^Plan:/i.test(first))) return;
     if (completed) recordReviewVerdict(h, task, reviewer, verdict, reviewPrUrl(task) || reviewer.pr ? null : reviewHeadOf(task));
     if (check && !task.reviewVerdict) return;
-    if (rework && task.reviewVerdict) lockedTaskTransaction(h, id, current => {
-      if (current.reviewVerdict) writeJson(taskFile(h, id), { ...current, reviewVerdict: { ...current.reviewVerdict, needsReview: true, invalidated: true } });
-    });
-    let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? reviewer.pr ?? task.reviewVerdict?.pr ?? (abandon ? reviewer.reviewLabelBefore?.pr : null);
-    if (!url && rework && run('git', ['-C', task.worktree, 'remote', 'get-url', 'origin'], { timeout: 2000 }).code !== 0) return;
+    if (rework) {
+      if (task.reviewVerdict) lockedTaskTransaction(h, id, current => {
+        if (current.reviewVerdict) writeJson(taskFile(h, id), { ...current, reviewVerdict: { ...current.reviewVerdict, needsReview: true, invalidated: true } });
+      });
+      return;
+    }
+    let url = (/^Implementation:/i.test(first) || task.gate ? PR_LINK.exec(first)?.[0] : null) ?? task.pr ?? reviewer.pr ?? task.reviewVerdict?.pr;
     if (!url) {
       const found = gh(['pr', 'view', branchOf(task), '--json', 'url', '--jq', '.url'], { task, cwd: task.worktree, timeout: 2000 });
       if (found.code !== 0 && /no pull requests? found|no pull request associated/i.test(found.stderr)) return;
@@ -4884,7 +4854,7 @@ function reviewLabels(h, id, action = 'start') {
     }
     const m = /^https:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(url);
     if (!m) throw new Error('invalid implementation PR URL');
-    const repo = `repos/${m[2]}/${m[3]}`, issue = `${repo}/issues/${m[4]}/labels`;
+    const repo = `repos/${m[2]}/${m[3]}`;
     const api = (method, endpoint, extra = [], input, timeout = 10000) => {
       const r = gh(['api', '--hostname', m[1], '--method', method, endpoint, ...extra], { task, timeout, ...(input ? { input: JSON.stringify(input) } : {}) });
       if (r.code !== 0) throw new Error(r.stderr || `${method} ${endpoint} failed`);
@@ -4905,22 +4875,19 @@ function reviewLabels(h, id, action = 'start') {
       recorded = { ...previous, currentHead, stale, coverage, needsReview: previous.verdict !== 'APPROVE' || previous.invalidated === true || !coverage.covered };
       saveTask(h, { ...loadTask(h, id), reviewVerdict: recorded });
       if (open && stale) staleApproval(id);
-      // A message is not a request for changes. Preserve activity/approval labels
-      // unless fresh head evidence actually shows that another review is needed.
+      // A message is not a request for changes. Keep the recorded approval unless
+      // fresh head evidence actually shows that another review is needed.
       if (followup && !recorded.needsReview) return;
     }
-    if (!open) {
-      if (starting) console.log(`crew: implementation PR ${url} is already ${pr.merged_at ? 'merged' : 'closed'}; review labels skipped`);
-      return;
-    }
-    const pages = JSON.parse(api('GET', `${repo}/actions/variables`, ['--paginate', '--slurp']));
-    if (!Array.isArray(pages) || !pages.length || pages.some(p => !Array.isArray(p?.variables) || p.variables.some(v => typeof v.name !== 'string' || typeof v.value !== 'string'))) throw new Error('repository variables unreadable');
-    if (pages.flatMap(p => p.variables).some(v => v.name === 'DELIVERY_LABELS_ENABLED' && v.value.toLowerCase() === 'false')) throw new Error('repository opted out with DELIVERY_LABELS_ENABLED=false');
+    if (!open) return;
     if (completed && verdict === 'APPROVE' && !recorded.stale && reviewSha(recorded.head)) {
       // Delivery trusts native head-bound approvals, but only its own App may
       // author delivery-review-v1 comments. Never imitate that App with user gh.
       // Native GitHub self-approval/permission failures remain visible/advisory.
       try {
+        const pages = JSON.parse(api('GET', `${repo}/actions/variables`, ['--paginate', '--slurp']));
+        if (!Array.isArray(pages) || !pages.length || pages.some(p => !Array.isArray(p?.variables) || p.variables.some(v => typeof v.name !== 'string' || typeof v.value !== 'string'))) throw new Error('repository variables unreadable');
+        if (pages.flatMap(p => p.variables).some(v => v.name === 'DELIVERY_LABELS_ENABLED' && v.value.toLowerCase() === 'false')) throw new Error('repository opted out of native approvals with DELIVERY_LABELS_ENABLED=false');
         const body = `Crew review ${reviewer.id} at ${recorded.head}.\n\n${fs.readFileSync(reviewer.report, 'utf8').slice(0, 20000)}`;
         const reviews = JSON.parse(api('GET', `${repo}/pulls/${m[4]}/reviews`, ['--paginate', '--slurp'])).flat();
         if (!Array.isArray(reviews)) throw Error('native reviews unreadable');
@@ -4929,82 +4896,8 @@ function reviewLabels(h, id, action = 'start') {
         }
       } catch (error) { errors.push(`durable GitHub approval: ${error.message}`); }
     }
-    const keys = REVIEW_ROLES.map(role => role.key);
-    let palette = REVIEW_ROLES;
-    try {
-      const source = process.env.CREW_REVIEW_LABELS_REPO ?? 'timurproko/MyWorkflows';
-      if (!/^[\w.-]+\/[\w.-]+$/.test(source)) throw new Error('invalid CREW_REVIEW_LABELS_REPO');
-      // Omitting ref selects the source's default branch without another API read.
-      const r = gh(['api', '--hostname', 'github.com', '--method', 'GET', `repos/${source}/contents/labels/base.json`, '--header', 'Accept: application/vnd.github.raw+json'], { task, timeout: 2000 });
-      if (r.code !== 0) throw new Error(r.stderr || r.error?.message || 'manifest request failed');
-      const manifest = JSON.parse(r.stdout), validName = n => typeof n === 'string' && n.trim().length > 0;
-      if (manifest?.version !== 1 || keys.some(key => !validName(manifest.labels?.[key]?.name) || (manifest.labels[key].previousNames !== undefined && (!Array.isArray(manifest.labels[key].previousNames) || !manifest.labels[key].previousNames.every(validName))))) throw new Error('invalid review label manifest');
-      palette = keys.map(key => ({ name: manifest.labels[key].name, previousNames: manifest.labels[key].previousNames ?? [] }));
-    } catch (error) { errors.push(`review label manifest: ${error.message}; using built-in defaults`); }
-    const current = JSON.parse(api('GET', issue, ['--paginate', '--slurp'])).flat();
-    if (!Array.isArray(current) || current.some(l => typeof l?.name !== 'string')) throw new Error('PR labels unreadable');
-    const assigned = index => current.some(l => [palette[index].name, ...palette[index].previousNames].includes(l.name));
-    if (rework && !palette.some((_, i) => assigned(i))) return;
-    // Build means work/review remains, never a fabricated negative review verdict.
-    if ((completed || check) && recorded.stale && (!currentHead || recorded.coverage?.verified === false)) throw Error('approval head could not be verified; keeping labels unchanged');
-    const needsBuild = rework || completed && (verdict !== 'APPROVE' || recorded.stale) || check && recorded.needsReview;
-    const role = needsBuild ? 'build' : completed || check ? 'approved' : 'review';
-    let desired = palette[REVIEW_ROLES.findIndex(r => r.role === role)].name;
-    if (starting) {
-      // Save stable roles before removing anything, including labels added by hand.
-      const prior = [1, 2].filter(assigned);
-      const inherited = assigned(0) ? allTasks(h).find(t => t.id !== id && t.reviews === task.id && ['preparing', 'working'].includes(t.state) && t.reviewLabelBefore?.pr === url && !t.reviewVerdict && !t.reviewLabelEnded)?.reviewLabelBefore : null;
-      const reviewLabelBefore = inherited ?? { pr: url, key: prior.length === 1 ? keys[prior[0]] : null, tells: task.tells ?? 0, reworks: task.reworks ?? 0, relaunched: task.relaunched ?? null };
-      if (loadTask(h, id).state !== 'working') return;
-      const saved = taskTransaction(h, id, latest => {
-        if (latest.state !== 'working') return false;
-        writeJson(taskFile(h, id), { ...latest, reviewLabelBefore, updated: now() });
-        return true;
-      }, { observation: true });
-      if (!saved) return; // expected cancellation/contention, not an advisory error
-    }
-    if (abandon) {
-      // Preserve newer verdicts/follow-ups; an interrupted start may have removed
-      // the old verdict without adding activity yet, so restore that empty state too.
-      if (!assigned(0) && (assigned(1) || assigned(2) || !reviewer.reviewLabelBefore)) return;
-      const before = reviewer.reviewLabelBefore, changed = before && ((before.reworks === undefined ? before.tells !== (task.tells ?? 0) : before.reworks !== (task.reworks ?? 0)) || before.relaunched !== (task.relaunched ?? null));
-      const index = changed ? 2 : keys.indexOf(before?.key);
-      desired = index > 0 ? palette[index].name : null;
-    }
-    const remove = new Set(palette.flatMap(label => [label.name, ...label.previousNames]).filter(name => name !== desired));
-    let removalFailed = false;
-    for (const name of remove) {
-      if (current.some(l => l.name === name)) {
-        // Completion during a lookup cancels the rest of this start hook, not the verdict.
-        if (starting && loadTask(h, id).state !== 'working') return;
-        try { api('DELETE', `${issue}/${encodeURIComponent(name)}`); }
-        catch (error) { removalFailed = true; errors.push(error.message); }
-      }
-    }
-    if (!desired || removalFailed) return; // Never knowingly add a conflicting managed label.
-    try {
-      if (JSON.parse(api('GET', `${repo}/labels/${encodeURIComponent(desired)}`)).name !== desired) throw new Error(`shared label not defined: ${desired}`);
-      if (starting && loadTask(h, id).state !== 'working') return;
-      api('POST', issue, ['--input', '-'], { labels: [desired] });
-      labelsWritten = true;
-    } catch (error) { errors.push(error.message); }
   } catch (error) { errors.push(error.message); }
-  finally {
-    if (errors.length) {
-      const reason = redactGithub(errors.join('; ').replace(/\s+/g, ' '));
-      if (labelsWritten) console.error(`crew: review labels warning: ${reason}`);
-      else {
-        // A polling coordinator must see a real failure, not endless advisory noise.
-        const project = readJson(taskFile(h, id))?.project ?? id;
-        const marker = path.join(h.dir, 'state', 'review-label-warnings', createHash('sha256').update(`${project}:${reason}`).digest('hex'));
-        try {
-          fs.mkdirSync(path.dirname(marker), { recursive: true });
-          fs.writeFileSync(marker, '', { flag: 'wx' });
-          console.error(`crew: review labels are not being written: ${reason}`);
-        } catch (error) { if (error.code !== 'EEXIST') console.error(`crew: review labels are not being written: ${reason}`); }
-      }
-    }
-  }
+  if (errors.length) console.error(`crew: review state not fully recorded: ${redactGithub(errors.join('; ').replace(/\s+/g, ' '))}`);
 }
 
 // The pull request a worker (or its gate) opened: a link in its report, else what GitHub has
@@ -5127,7 +5020,7 @@ function cmdLand(args) {
     publishTaskTerminal(task);
     if (finishMergedTask(h, task)) return;
     if (task.workflow || task.gate || task.state === 'closed') {
-      if (!task.workflow && !task.gate) reviewLabels(h, id, 'check');
+      if (!task.workflow && !task.gate) recordReviewState(h, id, 'check');
       console.log(`${id} already has a pull request: ${task.pr}`); return;
     }
     // Plain tasks can have new repairs to publish to this same open pull request.
@@ -5156,7 +5049,7 @@ function cmdLand(args) {
     const pushed = git('push', '--quiet', 'origin', `HEAD:refs/heads/${branchOf(task)}`);
     if (pushed.code !== 0) no(`the ordinary push was refused (${lastLine(pushed.stderr)}).`, 4);
     saveTask(h, { ...loadTask(h, id), landed: task.landed ?? now() });
-    reviewLabels(h, id, 'check');
+    recordReviewState(h, id, 'check');
     console.log(`delivered ${id} to its existing pull request: ${task.pr}${local === context.pr.head.sha ? ' (no new commits)' : ' (published repair commits)'}`);
     return;
   }
@@ -5223,7 +5116,7 @@ function cmdLand(args) {
   if (made.error || made.code !== 0 || !url) no(`its branch ${branchOf(task)} is pushed, but the pull request was not opened (${made.error?.message ?? lastLine(made.stderr || made.stdout)}). Run \`crew land ${id}\` again, or open it by hand.`, 4);
   saveTask(h, { ...loadTask(h, id), pr: url, landed: now() });
   publishTaskTerminal(loadTask(h, id));
-  reviewLabels(h, id, 'check');
+  recordReviewState(h, id, 'check');
   console.log(`delivered ${id}: ${url} (against ${base}, ${subjects.length} commit${subjects.length === 1 ? '' : 's'}). Merging it is the person's decision.`);
   backlogMove(h, id, 'done', ['--pr', url]);
   finishMergedTask(h, loadTask(h, id));
@@ -6023,7 +5916,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
       --auto-review: owner wait reviews each observed pushed head and enables one combined fix; effective required CI, exact head; no daemon
       packet in task folder, one short message; FOLLOW-UP is backlog-only; second failure/uncertain send needs a person
-      approval + green required checks (or none configured) wakes wait; stale evidence withdraws notice; person-only merge, labels advisory
+      approval + green required checks (or none configured) wakes wait; stale evidence withdraws notice; person-only merge, no labels written
       or --task-file <UTF-8 file> instead of positional task text (multiline safe)
       PowerShell: crew.ps1 forwards multiline task text without cmd.exe truncation
       who: ${PICK_USAGE}

@@ -242,141 +242,6 @@ Crew SHALL allow non-owner discovery without changing ownership, reports, delive
 - **WHEN** discovery returns a PR before a worker reports
 - **THEN** only separate observation facts and terminal PR metadata may be updated and subsequent done and land commands retain their existing report, stage and delivery checks
 
-### Requirement: Saved review starts swap advisory activity labels
-
-After saving a launched reviewer, crew SHALL best-effort add the current `under-review` name to its implementation PR and remove assigned current and historical names of both other managed roles and historical activity names. All delivery kinds SHALL use these hooks. Crew SHALL skip Plan reports and plain branches without a PR. Label writes SHALL NOT gate review. Start writes SHALL stop once the reviewer is no longer working.
-
-#### Scenario: A new review replaces an earlier verdict
-
-- **WHEN** crew successfully launches and saves a reviewer whose parent has an implementation PR carrying either other managed role
-- **THEN** crew attempts each relevant current or historical removal once and adds the current activity name once, preserving unrelated labels
-
-#### Scenario: A branch has no implementation PR
-
-- **WHEN** a plain branch has no PR at review time or the parent report is a Plan
-- **THEN** a permitted review proceeds without label changes
-
-#### Scenario: Old activity and verdict names are still assigned
-
-- **WHEN** the PR carries historical managed assignments during a new review start
-- **THEN** crew attempts removal of those assignments and adds only the current activity name
-
-#### Scenario: Completion overtakes a start lookup
-
-- **WHEN** the reviewer is no longer working before a start mutation
-- **THEN** the remaining start writes are skipped without overwriting the completed verdict
-
-### Requirement: Saved review verdicts swap advisory result labels
-
-After saving an exact first-line verdict, crew SHALL immediately select Approved for APPROVE covering the current head or Build for CHANGES NEEDED, using stable manifest roles. New non-covered commits SHALL select Build while preserving earlier approval evidence. Unverifiable approval SHALL NOT be presented as a negative verdict. CI SHALL NOT delay Approved. Missing or malformed verdicts SHALL cause no label change.
-
-#### Scenario: Reviewer approves
-
-- **WHEN** a reviewer reports APPROVE covering the current head through crew done while CI is pending
-- **THEN** completion is saved first and crew immediately attempts activity/opposite-role cleanup and the current approved name
-
-#### Scenario: Reviewer requests changes
-
-- **WHEN** a reviewer reports CHANGES NEEDED through crew done
-- **THEN** completion is saved first and crew attempts cleanup and the current Build-role name without discarding earlier approved-head evidence
-
-#### Scenario: Report is malformed or missing
-
-- **WHEN** a report lacks either exact first-line verdict or ordinary done validation refuses a missing report
-- **THEN** no label operation occurs and the ordinary command outcome is unchanged
-
-#### Scenario: Legacy assignments remain when a verdict arrives
-
-- **WHEN** a valid verdict arrives on a PR carrying historical names from the manifest
-- **THEN** crew attempts each relevant legacy removal once and never adds a historical name
-
-#### Scenario: Bot-only head advancement is still approved
-
-- **WHEN** an APPROVE is followed only by covered delivery commits
-- **THEN** crew selects Approved without reporting that the task needs rework or waiting for CI
-
-#### Scenario: Non-covered work needs delta review
-
-- **WHEN** a relevant verdict or publication command observes non-covered commits after an approval
-- **THEN** it selects the Build role, retains the prior APPROVE and says another review is needed rather than recording CHANGES NEEDED
-
-### Requirement: Review label swaps remain advisory and definition preserving
-
-Crew SHALL use signed-in gh credentials and existing shared label definitions only. Each mutation SHALL be attempted at most once per hook. Any failure SHALL produce one warning line per hook without changing review/done state or exit code. Explicit case-insensitive DELIVERY_LABELS_ENABLED=false, without trimming, or unreadable variables SHALL prevent writes. Swaps SHALL NOT replace unrelated assignments or create definitions.
-
-#### Scenario: Verdict definition is missing
-
-- **WHEN** an activity label is assigned but the selected current verdict definition is absent
-- **THEN** crew still attempts current and historical assignment cleanup, skips the verdict addition with one warning, and accepts completion normally without falling back to an old name
-
-#### Scenario: Repository opts out or variable access fails
-
-- **WHEN** the repository variable is false in any letter case or variables cannot be read
-- **THEN** the hook warns once without label writes, manifest reads or changes to the ordinary review/done outcome
-
-#### Scenario: Mutations fail
-
-- **WHEN** one or more requests fail due to permission, network or definition errors
-- **THEN** the command retains its saved task outcome, prints one warning line and does not retry
-
-#### Scenario: Activity definition is not yet synchronized
-
-- **WHEN** the manifest's current activity definition is missing in the consuming repository but its historical definition exists
-- **THEN** crew clears relevant assigned legacy labels, skips activity addition with one warning, and never adds the historical activity name
-
-### Requirement: Minimal review labels have explicit lifecycle limitations
-
-Crew SHALL retain Build, Review and Approved roles without a new approval-waiting-for-CI label. Automatic review SHALL use the existing advisory lifecycle hooks; manual-mode reported wait and status SHALL not signal labels. No background label sweep, lease or pending-label protocol SHALL be added. Abandoned reviews SHALL retain last-local-reviewer restoration safeguards. Closed/merged PRs SHALL receive no new role assignments.
-
-#### Scenario: Reviewer stops without a valid verdict
-
-- **WHEN** the last active local reviewer stops without a verdict
-- **THEN** crew removes activity and restores the saved unambiguous prior role, or none, unless a newer verdict or follow-up superseded it
-
-#### Scenario: Reviewers overlap
-
-- **WHEN** the first of two legacy overlapping reviewers on one PR reports a valid verdict
-- **THEN** its activity removal is attempted even while the second reviewer runs, while abandonment cleanup waits for the last active local reviewer
-
-#### Scenario: Status is inspected
-
-- **WHEN** ordinary or explicit PR-discovery status is read
-- **THEN** GitHub label signaling performs no requests or metadata writes and adds no pending-label display; only explicit discovery may publish verified PR terminal metadata
-
-#### Scenario: Worker is sent follow-up work
-
-- **WHEN** a successful tell or relaunch reopens a ship with an existing managed assignment on an open PR
-- **THEN** crew selects Build using today's current name for the stable changes-needed role, without inventing a fourth managed label
-
-#### Scenario: Current names change later
-
-- **WHEN** the manifest renames the changes-needed role from today's Rework name to Build
-- **THEN** all hooks use the same new name and historical aliases through one role table, without changing verdict parsing
-
-### Requirement: Review label names resolve by stable manifest key
-
-Each eligible hook SHALL read `labels/base.json` once through signed-in GitHub API access from the source repository's default branch, with a two-second timeout and no retries or disk cache. `CREW_REVIEW_LABELS_REPO` SHALL select the source, defaulting to `timurproko/MyWorkflows`. Crew SHALL resolve `name` and optional `previousNames` by keys `under-review`, `review-approved` and `review-changes-needed` in the version-1 `labels` object.
-
-#### Scenario: Shared names change without a crew release
-
-- **WHEN** a valid manifest supplies renamed labels and historical names for the three stable keys
-- **THEN** that hook uses the supplied names and aliases rather than hard-coded display names, making one manifest request after opt-out checks
-
-#### Scenario: Source repository is configured
-
-- **WHEN** `CREW_REVIEW_LABELS_REPO` names another owner/repository
-- **THEN** crew reads its default-branch manifest instead of assuming every project uses timurproko/MyWorkflows
-
-#### Scenario: Manifest cannot be used
-
-- **WHEN** the manifest request fails, times out, or returns invalid content or missing required keys
-- **THEN** crew uses built-in `🤖 Review`, `🤖 Approved` and `🤖 Rework`, with `🤖 Under review` and `🤖 Changes needed` as historical aliases, and includes the fallback diagnostic in its single warning line
-
-#### Scenario: Older manifest omits aliases
-
-- **WHEN** an otherwise valid version-1 manifest lacks `previousNames` on a key
-- **THEN** crew treats that key's historical list as empty
-
 ### Requirement: Fleet status has a minimal versioned shape
 
 Crew SHALL offer `status --json --view fleet` with exactly home, owner, tasks, prDiscovery and view at the root. The view SHALL be `{name: "fleet", version: 1}` and root prDiscovery SHALL be `{version: 1}`. Non-null owner SHALL contain only terminal and live. Every task SHALL contain only id, state, project, terminal, pr and prDiscovery; pr SHALL remain the recorded value or null. Discovery results SHALL retain the four-field version-1 shape.
@@ -1001,6 +866,11 @@ Crew SHALL bound terminal-metadata writes and never fail an otherwise successful
 - **WHEN** repository advisory-label writes are opted out or fail
 - **THEN** local terminal metadata and persisted review context still update independently
 
+#### Scenario: GitHub native approval is opted out
+
+- **WHEN** repository native-approval writes are opted out with `DELIVERY_LABELS_ENABLED=false` or fail
+- **THEN** local terminal metadata and persisted review context still update independently
+
 ### Requirement: Local worker-space support is explicitly discoverable
 
 Crew SHALL support the read-only, home-independent `crew config worker-space --capabilities --json` probe. Exit 0 SHALL return one JSON object with capability `worker-space-local-set`, version 1, modes combined and per-project, and explicitHome true. Help SHALL advertise `worker-space-local-set v1`. Clients SHALL require the successful versioned probe, not infer support from a release number.
@@ -1582,3 +1452,36 @@ Plain status and wait SHALL expose task-qualified context handover and refusal e
 
 - **WHEN** a non-owner reads ordinary/full status or minimal fleet
 - **THEN** full status may show recognized usage and saved handover facts without action, while fleet retains its exact minimal fields and no additional terminal reads
+
+### Requirement: Saved review verdicts record the reviewed head
+
+After saving an exact first-line verdict, crew SHALL record it on the reviewer and ship task with the reviewed head, the observed current head, staleness, and whether another review is needed. An APPROVE covering the current head SHALL be recorded as approved without waiting for CI. A missing or malformed verdict SHALL leave the recorded state unchanged. Crew SHALL NOT write GitHub labels for any of this.
+
+#### Scenario: Reviewer approves
+
+- **WHEN** a reviewer reports APPROVE covering the current head through crew done while CI is pending
+- **THEN** completion is saved first and the verdict records the reviewed head as approved
+
+#### Scenario: Reviewer requests changes
+
+- **WHEN** a reviewer reports CHANGES NEEDED through crew done
+- **THEN** completion is saved first and the earlier approved-head evidence is kept
+
+#### Scenario: Report is malformed or missing
+
+- **WHEN** a report lacks either exact first-line verdict or ordinary done validation refuses a missing report
+- **THEN** no verdict is recorded and the ordinary command outcome is unchanged
+
+#### Scenario: Bot-only head advancement is still approved
+
+- **WHEN** an APPROVE is followed only by covered delivery commits
+- **THEN** the recorded approval still covers the current head
+
+### Requirement: Approvals survive later non-covered commits
+
+Non-covered commits after an approval SHALL keep the prior APPROVE and mark it as needing another review, never as CHANGES NEEDED. An unverifiable head SHALL NOT become a CHANGES NEEDED verdict.
+
+#### Scenario: Non-covered work needs delta review
+
+- **WHEN** a relevant verdict or publication command observes non-covered commits after an approval
+- **THEN** the recorded approval is kept, marked as needing another review, and no CHANGES NEEDED verdict is recorded
