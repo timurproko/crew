@@ -864,27 +864,28 @@ export function coordinatorIdentity(owner, options = {}) {
       reason: 'owner-session identity probe is unavailable', configDir: null, observedAt: null };
   }
 }
-function detectCoordinatorIdentity(owner, { env = process.env, core, time = Date.now() } = {}) {
+function detectCoordinatorIdentity(owner, { env = process.env, core, time = Date.now(), allowFinishedLabels = false } = {}) {
   const mine = owner?.terminal && owner.terminal === (env.CREW_TERMINAL || env.HC_TERMINAL_ID);
   const configDir = mine && env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : owner?.coordinator?.configDir ?? null;
   const result = { terminal: owner?.terminal ?? null, harness: null, account: null, status: 'unknown', source: null, reason: 'no home owner', configDir, observedAt: null };
   const unknown = reason => ({ ...result, reason });
   if (!owner?.terminal) return unknown('no home owner');
   const seen = core ?? probe(owner.terminal, { timeout: 2000 });
-  if (['absent', 'finished'].includes(seen.state)) return unknown('owner terminal is not live');
-  if (seen.state !== 'live') return unknown('Core owner-session metadata is unavailable');
+  const retained = allowFinishedLabels && seen.state === 'finished';
+  if (!retained && ['absent', 'finished'].includes(seen.state)) return unknown('owner terminal is not live');
+  if (!retained && seen.state !== 'live') return unknown('Core owner-session metadata is unavailable');
   const app = String(seen.t?.status?.app ?? seen.t?.agent ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
   if (['a1', 'pi', 'codex'].includes(app)) return { ...result, harness: app, status: 'non-claude', source: 'core', reason: `${app} is not a Claude coordinator`, configDir: null };
   if (['claude', 'claude-code'].includes(app)) result.harness = 'claude';
   const fresh = at => Number.isFinite(at) && time - at <= 60000 && at <= time + 5000;
   const reports = [], labels = seen.t?.labels ?? {}, labelAt = Number(labels['custom.claude.at']);
-  if (seen.state === 'live' && labels['custom.claude.session'] && fresh(labelAt)) {
+  if (labels['custom.claude.session'] && fresh(labelAt)) {
     const state = labels['custom.claude.state'], account = accountEmail(labels['custom.claude.email']);
     reports.push({ at: labelAt, account: ['ok', 'mismatch'].includes(state) ? account : null,
       source: 'owner-terminal', reason: state === 'switching' ? 'account switch is in progress' : 'owner terminal has no verified Claude account' });
   }
   let marker = null;
-  if (configDir) {
+  if (!retained && configDir) {
     marker = readJson(path.join(configDir, 'account-switcher-session.json'));
     const status = readJson(path.join(configDir, 'account-switcher-status.json'));
     if (status?.isolated === true && fresh(status.at)) {
@@ -6607,11 +6608,19 @@ function inspectModelCoordinator(h) {
   try { owner = JSON.parse(dispatchBytes(h.owner, 65536).bytes); }
   catch (error) { return error.code === 'ENOENT' ? unknownModelOwner('unowned', 'no-owner') : unknownModelOwner('unknown', 'owner-record-unverified'); }
   if (typeof owner?.terminal !== 'string' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(owner.terminal) || owner.terminal.startsWith('-')) return unknownModelOwner('unknown', 'owner-record-unverified');
-  const core = modelCore(owner.terminal);
-  if (core.state === 'unknown') return unknownModelOwner('unknown', 'core-unavailable');
-  if (core.state !== 'live') return unknownModelOwner('inactive', 'owner-not-live');
+  const core = modelCore(owner.terminal), evidence = { terminal: owner.terminal, core };
+  if (core.state === 'unknown') return { ...unknownModelOwner('unknown', 'core-unavailable'), ...evidence };
+  if (core.state !== 'live') return { ...unknownModelOwner('inactive', 'owner-not-live'), ...evidence };
   const info = coordinatorIdentity(owner, { core });
-  return { ...info, state: 'live', reason: !info.harness ? 'harness-unverified' : info.harness === 'claude' && !info.account ? 'claude-login-unverified' : null };
+  return { ...info, ...evidence, state: 'live', reason: !info.harness ? 'harness-unverified' : info.harness === 'claude' && !info.account ? 'claude-login-unverified' : null };
+}
+function modelAutoIdentity(terminal, owner) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(terminal)) return null;
+  const core = terminal === owner.terminal ? owner.core : modelCore(terminal);
+  // Use only the named local terminal's verified switcher labels. Fresh
+  // retained labels on a proven finished terminal can identify an exact login
+  // for the next launch, but cannot claim the home or imply a running session.
+  return coordinatorIdentity({ terminal }, { core, env: {}, allowFinishedLabels: true });
 }
 function modelLaunchTerminal() {
   const terminal = me();
@@ -6684,7 +6693,7 @@ const modelCommands = createModelCommands({ home: modelsHome, source: modelSourc
   mutate: (h, flags) => migrateDispatch(h, { ...flags, desktop: true, guardHome: () => localWorkerSpaceHome(h.dir, h.identity) }),
   projectNameError, cleanProfile, inventory: modelInventory, executable: modelsExecutable, modelList: trustedModelList,
   catalogCache: modelCatalogCache, saveCatalog: saveModelCatalog, isolation: isolatedModelLauncher,
-  inspect: inspectModelCoordinator, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
+  inspect: inspectModelCoordinator, autoIdentity: modelAutoIdentity, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
   nativeLaunch: nativeModelLaunch, isolatedLaunch(file, account, args) {
     const launcher = isolatedModelLauncher();
     if (!launcher) localSettingRefuse('isolation-unavailable', 'Install the Claude account switcher with literal-argument launch support.', 4);
@@ -6711,8 +6720,9 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew config dispatch read --home ABSOLUTE_HOME --json [--backup ID]
   crew config dispatch catalog --home ABSOLUTE_HOME --json [--refresh [--evidence-file FILE]]
   crew config dispatch preview|apply|restore --home ABSOLUTE_HOME --input FILE|- --json
-  crew coordinator inspect|plan --home ABSOLUTE_HOME --json
-  crew coordinator launch --home ABSOLUTE_HOME --expect REVISION (--new --choice CHOICE_TOKEN | --resume SESSION)
+  crew coordinator inspect --home ABSOLUTE_HOME --json
+  crew coordinator plan --home ABSOLUTE_HOME --json [--identity-terminal TERMINAL]
+  crew coordinator launch --home ABSOLUTE_HOME --expect REVISION (--new --choice CHOICE_TOKEN [--identity-terminal TERMINAL] | --resume SESSION)
   crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION
       preview is read-only; only owner apply/restore writes a private backup and replaces the file
   crew config worker-space [combined|per-project]   show/change new-task grouping (default combined)

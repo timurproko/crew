@@ -77,15 +77,19 @@ function accountTable(h, raw, inventory = [], current = null) {
   for (const row of inventory) add(row.account, row.source, row.status, row.observedAt);
   if (current?.account) add(current.account, current.source, 'verified', new Date(current.observedAt).toISOString());
   for (const name of Object.keys(raw.coordinators ?? {})) add(name, 'policy', 'unknown');
-  for (const item of workerRows(raw)) add(item.account, 'policy', 'unknown');
+  for (const item of workerRows(raw)) if (item.account != null) add(String(item.account), 'policy', 'unknown');
   for (const c of [raw.coordinatorLaunch?.preferred, ...(raw.coordinatorLaunch?.backups ?? [])]) if (c?.accountRef !== 'auto') add(c?.accountRef, 'policy', 'unknown');
   const redact = text => typeof text === 'string' ? text
     .replace(/[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, '[private]')
     .replace(/[A-Za-z0-9._+@-]+/g, word => accounts.has(ref(word)) || accounts.has(ref(word.replace(/\.+$/, ''))) ? '[private]' : word) : text;
-  // Keep version suffixes such as model@20250514 as identifiers, not prose.
-  // Mask login-shaped whole values and known account IDs even inside a model ID.
-  const modelText = text => typeof text === 'string' ? text.split('/').map(part =>
-    EMAIL.test(part) || accounts.has(ref(part)) ? '[private]' : part).join('/') : text;
+  // Privacy is independent of model grammar. Check the entire identifier,
+  // including prefixes and punctuation, without treating numeric @tags as logins.
+  const privateIds = [...accounts.values()].map(({ value }) => value.toLowerCase());
+  const modelText = text => {
+    if (typeof text !== 'string') return text;
+    const lower = text.toLowerCase();
+    return redact(text) !== text || privateIds.some(id => lower.includes(id)) ? '[private]' : text;
+  };
   return { ref, accounts, redact, modelText, resolve(value, coordinator = false) {
     const found = valid(REF, value) && accounts.get(value);
     if (!found || (coordinator && !valid(EMAIL, found.value))) fail('unknown-account-ref', 'Choose a saved login from the catalog for this home.');
@@ -113,7 +117,7 @@ function* workerRows(raw) {
 
 function launchView(choice, table) {
   if (!choice || choice === 'auto') return choice ?? null;
-  return { harness: choice.harness, provider: choice.provider ?? null, model: table.modelText(choice.model),
+  return { harness: choice.harness, provider: table.modelText(choice.provider) ?? null, model: table.modelText(choice.model),
     accountRef: choice.accountRef === 'auto' ? 'auto' : choice.accountRef ? table.ref(choice.accountRef) : null };
 }
 function policyView(raw, table, cleanProfile) {
@@ -221,7 +225,7 @@ function editPolicy(document, changes, table, deps) {
       if (value.provider != null) invalid('Claude uses an implicit provider.');
       out.accountRef = preferred && value.accountRef === 'auto' ? 'auto' : table.resolve(value.accountRef);
     } else {
-      if (!valid(PROVIDER, value.provider) || !safeWord(value.provider) || value.accountRef != null) invalid('A1 and Pi use the provider login, not an account pin.');
+      if (!valid(PROVIDER, value.provider) || !safeModel(value.provider) || value.accountRef != null) invalid('A1 and Pi use the provider login, not an account pin.');
       out.provider = value.provider;
     }
     return out;
@@ -427,7 +431,7 @@ function quotaEvidence(data, table) {
     shape(row, ['harness', 'provider', 'model', 'accountRef', 'observedAt', 'status', 'remaining']);
     const { harness, provider, model, observedAt, status, remaining } = row, accountRef = row.accountRef ?? null;
     if (!HARNESS.includes(harness) || !valid(WORD, model) || table.modelText(model) !== model ||
-        (harness === 'claude' ? provider != null && provider !== 'anthropic' || !table.accounts.has(accountRef) : !valid(PROVIDER, provider) || table.redact(provider) !== provider || accountRef !== null) ||
+        (harness === 'claude' ? provider != null && provider !== 'anthropic' || !table.accounts.has(accountRef) : !valid(PROVIDER, provider) || table.modelText(provider) !== provider || accountRef !== null) ||
         !dateOf(observedAt) || !['ok', 'exhausted', 'signed-out', 'unavailable'].includes(status) ||
         (status === 'ok' ? !Number.isFinite(remaining) || remaining <= 0 || remaining > 100 : status === 'exhausted' ? remaining !== 0 : remaining != null)) invalid('Invalid exact-choice Usage observation.');
     const value = { harness, provider: provider ?? null, model, accountRef, observedAt, status, remaining: remaining ?? null };
@@ -468,7 +472,7 @@ function catalogView(h, state, table, opts, deps, input) {
   }
   const models = new Map(), raw = state.document?.raw ?? {};
   const add = (c, source, observedAt) => {
-    if (!valid(WORD, c.model) || c.provider != null && !valid(PROVIDER, c.provider) || table.modelText(c.model) !== c.model || table.redact(c.provider) !== c.provider) return;
+    if (!valid(WORD, c.model) || c.provider != null && !valid(PROVIDER, c.provider) || table.modelText(c.model) !== c.model || table.modelText(c.provider) !== c.provider) return;
     const key = modelKey(c), old = models.get(key);
     if (old) { if (source === 'policy') old.saved = true; return; }
     const present = canRun[c.harness], supported = compatible.has(key);
@@ -515,7 +519,9 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
   const [verb, ...rest] = args, machine = verb !== 'launch';
   try {
     if (!['inspect', 'plan', 'launch'].includes(verb)) fail('invalid-arguments', 'Choose coordinator inspect, plan or launch.');
-    const opts = options(rest, ['--home', ...(machine ? [] : ['--expect', '--choice', '--resume'])], machine ? ['--json'] : ['--new']);
+    const opts = options(rest, ['--home', ...(verb === 'inspect' ? [] : ['--identity-terminal']), ...(machine ? [] : ['--expect', '--choice', '--resume'])], machine ? ['--json'] : ['--new']);
+    const sourceTerminal = opts['--identity-terminal'];
+    if (sourceTerminal && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(sourceTerminal)) fail('invalid-arguments', 'Use a local Core terminal identity for --identity-terminal.');
     if (machine && !opts['--json'] || !machine && Boolean(opts['--new']) === Boolean(opts['--resume'])) fail('invalid-arguments', 'Use --json for inspection, or supply exactly one of --new and --resume SESSION to launch.');
     if (opts['--resume'] && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(opts['--resume'])) fail('invalid-arguments', 'Supply an exact session ID, not a path or a selector.');
     const h = requireHome(opts['--home']), current = deps.inspect(h);
@@ -542,7 +548,7 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
         const login = choice.accountRef && refs.accounts.get(choice.accountRef);
         if (c.harness === 'claude' && !c.accountRef) reason = 'claude-login-unverified';
         else if (!deps.executable(c.harness)) reason = 'missing-harness';
-        else if (!compatible.has(modelKey(c))) reason = 'coordination-unverified';
+        else if (!compatible.has(modelKey(c)) || choice.model !== c.model || c.provider && choice.provider !== c.provider) reason = 'coordination-unverified';
         else if (!allowedEffort(c.harness).includes(c.effort ?? 'auto')) reason = 'unsupported-effort';
         else if (c.harness === 'claude' && !deps.isolation()) reason = 'isolation-unavailable';
         else if (['exhausted', 'signed-out', 'unavailable'].includes(fact.status)) reason = fact.status;
@@ -556,19 +562,21 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
       } : { code: 'no-usable-choice', message: 'Review your approved coordinator choices before starting Crew.', action: 'edit-choices' };
       return { rows, selected, blocked };
     };
-    // Both planning and admission use fresh owner-bound evidence. A caller in
-    // a different terminal cannot lend its account to Claude Auto. Bind the
-    // displayed choice (not its index) so refreshed evidence cannot swap it.
-    const selection = identity => {
+    // The same Core proof terminal is usable after ownership ends. It is not
+    // inferred from the launching shell or treated as live-owner authority.
+    const usesAuto = config.coordinatorLaunch.preferred?.accountRef === 'auto';
+    const selection = owner => {
+      const identityTerminal = usesAuto ? sourceTerminal ?? owner.terminal ?? null : null;
+      const identity = identityTerminal ? deps.autoIdentity(identityTerminal, owner) : null;
       const refs = tableFor(h, state, identity), plan = resolvePlan(identity, refs, deps.catalogCache(h));
       const choice = plan.selected?.candidate;
-      const choiceToken = choice ? createHash('sha256').update(JSON.stringify([h.dir, h.config.tag, state.revision,
+      const choiceToken = choice ? createHash('sha256').update(JSON.stringify([h.dir, h.config.tag, state.revision, identityTerminal,
         routeKey({ ...choice, accountRef: choice.accountRef ? refs.ref(choice.accountRef) : null }), choice.effort ?? null])).digest('hex') : null;
-      return { ...plan, choiceToken };
+      return { ...plan, choiceToken, identityTerminal };
     };
     if (verb === 'plan') {
-      const { rows, selected, blocked, choiceToken } = selection(current);
-      return respond({ revision: state.revision, mode: 'managed', running, candidates: rows, next: selected?.index ?? null, choiceToken, blocked });
+      const { rows, selected, blocked, choiceToken, identityTerminal } = selection(current);
+      return respond({ revision: state.revision, mode: 'managed', running, candidates: rows, next: selected?.index ?? null, choiceToken, identityTerminal, blocked });
     }
     if (!valid(REV, opts['--expect'])) fail('invalid-revision', 'Use --expect with the revision from coordinator plan.');
     if (opts['--expect'] !== state.revision) fail('stale-revision', 'The coordinator policy changed; plan again.');
