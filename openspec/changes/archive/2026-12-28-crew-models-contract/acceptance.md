@@ -22,8 +22,8 @@ The maintainer integration decision accepts these scenarios:
     "Passive catalog reads do not renew credentials or call models, and failed discovery retains configured choices.",
     "Managed starts use only eligible approved choices, refuse unverified resume, and preserve the existing launch route for homes with no saved preference."
   ],
-  "archiveDigest": "52594ee4809c1ce16b4213d27cd8212d779c7c1a2ab4c9999c965d1aea6dbcf9",
-  "specDigest": "856b68a2329ad056b2e8e367da95b977dabcd6f94b80d4cb171568aebabc01cf",
+  "archiveDigest": "899188f4c20c4304ecf954d6e0d0060667773c1311e0cbcc09b6a8087a21b3ee",
+  "specDigest": "c147b32c37b3c904a035100ceee53e6869bb87a30999ebabb1a3384399dd2894",
   "tasksDigest": "71344a30326724a05b95e8adb2f10cd6ad2544883b81343aab43113f09cf5614",
   "evidenceDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "knownGaps": []
