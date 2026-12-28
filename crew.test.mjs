@@ -5102,6 +5102,43 @@ gapTests['refusal-network-regression'] = () => {
   assert.equal(f.task(quota.id).agent, 'a1'); assert.equal(f.task(quota.id).policyRefusal, undefined); assert.equal(f.task(quota.id).fallbacks.length, 1);
 };
 
+gapTests['models-windows-acl'] = async () => {
+  const { windowsDispatchAclIsPrivate } = await import('./crew.mjs');
+  const user = 'S-1-5-21-1-2-3-1000', admin = 'S-1-5-32-544', system = 'S-1-5-18', other = 'S-1-5-21-1-2-3-4321';
+  const allow = (sid, inherit = 3) => ({ sid, type: 'Allow', inherit });
+  const evidence = { user, owner: admin, protected: true, rules: [allow(user), allow(admin), allow(system), allow(system, 0)] };
+  assert.equal(windowsDispatchAclIsPrivate(evidence), true, 'An administrator-owned protected ACL may have multiple trusted entries');
+  assert.equal(windowsDispatchAclIsPrivate({ ...evidence, owner: system }), true);
+  assert.equal(windowsDispatchAclIsPrivate({ ...evidence, owner: other }), false);
+  assert.equal(windowsDispatchAclIsPrivate({ ...evidence, protected: false }), false);
+  assert.equal(windowsDispatchAclIsPrivate({ ...evidence, rules: [...evidence.rules, allow(other, 0)] }), false);
+  assert.equal(windowsDispatchAclIsPrivate({ ...evidence, rules: [allow(admin, 0)] }), false, 'Files must inherit a trusted grant');
+  if (!WINDOWS) return;
+
+  const dir = path.join(root, 'windows-dispatch-acl'), config = path.join(dir, 'config'), file = path.join(config, 'crew-dispatch.json');
+  fs.mkdirSync(config, { recursive: true }); fs.writeFileSync(file, '{"default":"pi"}\n');
+  const h = { dir }, original = previewDispatchMigration(h);
+  const { backup, revision } = migrateDispatch(h, { expect: original.revision });
+  const location = path.join(config, `.crew-dispatch-${backup}`);
+  const amend = (sids, add = true) => {
+    const script = `$ErrorActionPreference='Stop'; $d=[IO.DirectoryInfo]::new($env:ACL_FIXTURE_DIR);
+$a=$d.GetAccessControl([Security.AccessControl.AccessControlSections]::Access);
+foreach ($id in $env:ACL_FIXTURE_SIDS.Split(',')) {
+$s=[Security.Principal.SecurityIdentifier]::new($id);
+$r=[Security.AccessControl.FileSystemAccessRule]::new($s,'ReadAndExecute','None','None','Allow');
+${add ? '$a.AddAccessRule($r)' : '$a.RemoveAccessRuleSpecific($r)'}
+}; $d.SetAccessControl($a)`;
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { encoding: 'utf8', env: { ...process.env, ACL_FIXTURE_DIR: location, ACL_FIXTURE_SIDS: sids.join(',') }, timeout: 20000 });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  amend([admin, system, other]);
+  assert.throws(() => migrateDispatch(h, { expect: revision, restore: backup }), /Cannot verify private Windows/);
+  assert.equal(previewDispatchMigration(h).revision, revision);
+  amend([other], false);
+  assert.equal(migrateDispatch(h, { expect: revision, restore: backup }).revision, original.revision, 'Extra trusted native ACL entries do not prevent restore');
+};
+
 gapTests.chain = () => {
   const dir = path.join(root, 'gap-quota'); fs.mkdirSync(dir); const bin = path.join(dir, 'bin'); fs.mkdirSync(bin);
   for (const name of ['a1', 'pi', 'claude']) fs.writeFileSync(path.join(bin, name), '');

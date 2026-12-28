@@ -1952,8 +1952,19 @@ const dispatchRevision = bytes => createHash('sha256').update(bytes).digest('hex
 const sameDispatchEntry = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const sameDispatchStat = (a, b) => sameDispatchEntry(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 function dispatchDir(dir) {
+  const invalid = () => refuse('Dispatch storage must be a real local directory, not a redirected path.');
   const stat = fs.lstatSync(dir, { bigint: true });
-  if (!stat.isDirectory() || stat.isSymbolicLink() || comparablePath(fs.realpathSync(dir)) !== comparablePath(dir)) refuse('Dispatch storage must be a real local directory, not a redirected path.');
+  if (!stat.isDirectory() || stat.isSymbolicLink()) invalid();
+  const real = fs.realpathSync.native(dir);
+  if (WINDOWS && !/^[A-Za-z]:[\\/]/.test(real)) invalid();
+  if (comparablePath(real) !== comparablePath(dir)) {
+    if (!WINDOWS || !sameDispatchEntry(stat, fs.lstatSync(real, { bigint: true }))) invalid();
+    // Native realpath also expands DOS 8.3 aliases. They keep the same entry;
+    // symlinks/junctions anywhere in the input path are still redirections.
+    for (let at = path.resolve(dir); path.dirname(at) !== at; at = path.dirname(at)) {
+      if (fs.lstatSync(at).isSymbolicLink()) invalid();
+    }
+  }
   return stat;
 }
 function dispatchBytes(file) {
@@ -1968,10 +1979,19 @@ function dispatchBytes(file) {
   } finally { fs.closeSync(fd); }
 }
 
-// On Windows mode bits cannot protect account references. An empty staging
-// directory is restricted before any bytes enter it. All resulting files inherit
-// that ACL, including the atomically published file. Fail closed if unable to
-// create or verify owner-only storage; never print native ACL output.
+// Use well-known SIDs, not localized group names or a particular owner/ACE
+// count. Elevated Windows processes can create Administrators-owned objects.
+export function windowsDispatchAclIsPrivate(evidence) {
+  if (evidence?.protected !== true || typeof evidence.user !== 'string' || !/^S-1-[\d-]+$/.test(evidence.user) || !Array.isArray(evidence.rules)) return false;
+  const trusted = new Set([evidence.user, 'S-1-5-32-544', 'S-1-5-18']); // BUILTIN\Administrators, LocalSystem
+  return trusted.has(evidence.owner)
+    && evidence.rules.every(rule => rule?.type === 'Deny' || (rule?.type === 'Allow' && trusted.has(rule.sid)))
+    && evidence.rules.some(rule => rule.type === 'Allow' && Number.isInteger(rule.inherit) && (rule.inherit & 2) !== 0);
+}
+
+// On Windows mode bits cannot protect account references. Restrict an empty
+// staging directory before writing bytes and verify inheritable permissions.
+// Never print the raw identity or ACL, even when verification fails.
 function privateDispatchDir(dir, create = false) {
   if (create) fs.mkdirSync(dir, { mode: 0o700 });
   const stat = dispatchDir(dir);
@@ -1979,17 +1999,26 @@ function privateDispatchDir(dir, create = false) {
     if (stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n) !== 0n) refuse('Dispatch backup/staging directory is not private.');
     return;
   }
-  const script = `$ErrorActionPreference='Stop'; $p=$env:CREW_DISPATCH_PRIVATE_DIR;
+  const real = fs.realpathSync.native(dir);
+  const script = `$ErrorActionPreference='Stop';
+$d=[IO.DirectoryInfo]::new($env:CREW_DISPATCH_PRIVATE_DIR);
 $s=[Security.Principal.WindowsIdentity]::GetCurrent().User;
-${create ? `$a=New-Object Security.AccessControl.DirectorySecurity;
-$a.SetOwner($s); $a.SetAccessRuleProtection($true,$false);
-$r=New-Object Security.AccessControl.FileSystemAccessRule($s,'FullControl','ContainerInherit,ObjectInherit','None','Allow');
-$a.AddAccessRule($r); Set-Acl -LiteralPath $p -AclObject $a;` : ''}
-$a=Get-Acl -LiteralPath $p; $r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));
-if (!$a.AreAccessRulesProtected -or $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value -or $r.Count -ne 1 -or $r[0].IdentityReference.Value -ne $s.Value -or $r[0].AccessControlType -ne 'Allow' -or ($r[0].InheritanceFlags -band 3) -ne 3) { exit 1 }`;
+$sid=[Security.Principal.SecurityIdentifier];
+${create ? `$a=$d.GetAccessControl([Security.AccessControl.AccessControlSections]::Access);
+$a.SetAccessRuleProtection($true,$false);
+foreach ($r in $a.GetAccessRules($true,$false,$sid)) { $a.RemoveAccessRuleSpecific($r) }
+$r=[Security.AccessControl.FileSystemAccessRule]::new($s,'FullControl','ContainerInherit,ObjectInherit','None','Allow');
+$a.AddAccessRule($r); $d.SetAccessControl($a);` : ''}
+$a=$d.GetAccessControl([Security.AccessControl.AccessControlSections]'Access,Owner');
+$rules=@($a.GetAccessRules($true,$true,$sid) | ForEach-Object {
+  @{sid=$_.IdentityReference.Value; type=$_.AccessControlType.ToString(); inherit=[int]$_.InheritanceFlags}
+});
+@{user=$s.Value; owner=$a.GetOwner($sid).Value; protected=$a.AreAccessRulesProtected; rules=$rules} | ConvertTo-Json -Compress -Depth 4`;
   const result = run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    { timeout: 15000, env: { ...process.env, CREW_DISPATCH_PRIVATE_DIR: dir } });
-  if (result.code !== 0 || !sameDispatchEntry(stat, dispatchDir(dir))) refuse('Cannot verify private Windows dispatch backup/staging storage.');
+    { timeout: 20000, env: { ...process.env, CREW_DISPATCH_PRIVATE_DIR: real } });
+  let evidence;
+  if (result.code === 0) try { evidence = JSON.parse(result.stdout); } catch { /* unreadable is not proof */ }
+  if (!windowsDispatchAclIsPrivate(evidence) || !sameDispatchEntry(stat, dispatchDir(dir))) refuse('Cannot verify private Windows dispatch backup/staging storage.');
 }
 function writeDispatchBytes(file, bytes) {
   const fd = fs.openSync(file, 'wx', 0o600);
