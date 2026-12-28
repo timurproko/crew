@@ -270,6 +270,7 @@ function validateRegistry(dir, config) {
 
 const WORKER_SPACE_MODES = ['combined', 'per-project'];
 function cmdConfig(args) {
+  if (args[0] === 'dispatch-migration') return cmdDispatchMigration(args.slice(1));
   if (args[0] === 'context-limit') {
     const value = args[1];
     if (args.length > 2 || value !== undefined && (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) || !Number.isFinite(Number(value)) || Number(value) <= 0)) {
@@ -1021,7 +1022,7 @@ behind it. Crew reads the quota itself (quota-axi, each saved Claude account sep
 - \`crew agents\` shows the list as it stands now, with quota, and its numbered rules.
   \`crew agents --role ship|review|fix\` shows it for that kind of work, \`--project <name>\` for a
   project that has a list of its own.
-- Say nothing and crew chooses. When a rule's \`when\` describes the task, add \`--rule <n>\`.
+- Say nothing and crew chooses Normal. When a rule's \`when\` describes the task, add \`--rule <n>\` (\`--level creative\` is rule 1). Hard or Simple uses Normal when empty. Use \`--pick <n>\` only for an explicitly requested On demand row; never infer it.
 - When the person names an agent, model or account, pass it: \`--agent a1|pi|claude\`,
   \`--model <id>\` (for a1 and pi \`<provider>/<id>\`, e.g. \`github-copilot/...\`, which chooses the
   login), \`--effort <level>\`, \`--account <claude account>\`. The list still stands behind that
@@ -1569,7 +1570,8 @@ function workerLaunch(agent, instruction, pick, env = process.env) {
 const WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,119}$/;
 const QUOTA_FAMILY = { 'openai-codex': 'codex', openai: 'codex', 'github-copilot': 'copilot', anthropic: 'claude', xai: 'grok', zai: 'zai' };
 const ROLES = ['scout', 'ship', 'review', 'fix'];
-const PICK_FLAGS = ['agent', 'model', 'effort', 'account', 'rule'];
+const PICK_FLAGS = ['agent', 'model', 'effort', 'account', 'rule', 'level', 'pick'];
+const WORKER_LEVELS = ['hard', 'simple', 'on-demand'];
 export const pickLabel = c => [c.harness, c.model, c.effort && `(${c.effort})`, c.account && `as ${c.account}`].filter(Boolean).join(' ');
 const pickKey = c => [c.harness, c.model ?? '', c.account ?? ''].join('|');
 
@@ -1579,11 +1581,17 @@ function takeFlags(args, valued, bools = []) {
   const flags = {}, rest = [];
   for (let i = 0; i < args.length; i++) {
     const m = /^--([a-z][a-z0-9-]*)$/.exec(args[i]);
-    if (!m) rest.push(args[i]);
-    else if (bools.includes(m[1])) flags[m[1]] = true;
+    if (!m) {
+      const selector = /^--(level|pick)=/.exec(args[i]);
+      if (selector && valued.includes(selector[1])) refuse(`Use --${selector[1]} followed by a separate value.`);
+      rest.push(args[i]);
+    } else if (bools.includes(m[1])) flags[m[1]] = true;
     else if (!valued.includes(m[1])) refuse(`Unknown option: ${args[i]}`);
     else if (args[i + 1] === undefined || /^--[a-z]/.test(args[i + 1])) refuse(`${args[i]} needs a value.`);
-    else flags[m[1]] = args[++i];
+    else {
+      if (['level', 'pick'].includes(m[1]) && Object.hasOwn(flags, m[1])) refuse(`${args[i]} may only be specified once.`);
+      flags[m[1]] = args[++i];
+    }
   }
   return { flags, rest };
 }
@@ -1614,7 +1622,32 @@ export function cleanProfile(raw, where = '') {
 }
 
 const dispatchFile = h => path.join(h.dir, 'config', 'crew-dispatch.json');
-function coordinatorSections(raw, file, shared) {
+const policyObject = p => !!p && typeof p === 'object' && !Array.isArray(p);
+const profileShape = p => policyObject(p) && (Object.hasOwn(p, 'harness') || Object.hasOwn(p, 'agent'));
+function versionedList(list, fail) {
+  return (value, where, required) => {
+    if (!policyObject(value) || !Object.hasOwn(value, 'profiles')) return list(value, where, required);
+    if (!Array.isArray(value.profiles) || profileShape(value)) fail(where, 'must have an unambiguous profiles array');
+    if (value.effort !== undefined && (typeof value.effort !== 'string' || !WORD.test(value.effort))) fail(`${where}.effort`, 'must be an effort or auto');
+    const effort = value.effort === 'auto' ? undefined : value.effort;
+    return list(value.profiles, `${where}.profiles`, required).map(p => {
+      if (p.effort && p.effort !== 'auto') return p;
+      const { effort: ignored, ...rest } = p;
+      return effort === undefined ? rest : { ...rest, effort };
+    });
+  };
+}
+function levelLists(value, where, { list, roles, projects, fail }) {
+  if (value === undefined) return {};
+  if (!policyObject(value)) fail(where, 'must be an object');
+  return Object.fromEntries(Object.entries(value).map(([name, level]) => {
+    const at = `${where}.${name}`;
+    if (!WORKER_LEVELS.includes(name)) fail(where, 'contains an unknown worker level');
+    if (!policyObject(level)) fail(at, 'must be a worker level object');
+    return [name, { default: list(level.default, `${at}.default`), roles: roles(level.roles, `${at}.roles`), projects: projects(level.projects, `${at}.projects`) }];
+  }));
+}
+function coordinatorSections(raw, file, shared, versioned = false) {
   if (raw === undefined) return {};
   const fail = (where, why) => refuse(`${slash(file)}: ${where} ${why}.`);
   const guard = (where, validate) => {
@@ -1623,11 +1656,13 @@ function coordinatorSections(raw, file, shared) {
   };
   const object = (value, where, allowed) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) fail(where, 'must be an object');
-    const bad = allowed && Object.keys(value).find(key => !allowed.includes(key));
+    // Legacy owner sections keep their original allowlist. V1 checks reserved
+    // keys in auditDispatch and can carry unrelated metadata like global lists.
+    const bad = allowed && (!versioned || allowed === ROLES) && Object.keys(value).find(key => !allowed.includes(key));
     if (bad) fail(`${where}.${bad}`, 'is not a supported field');
     return value;
   };
-  const list = (value, where, required = false) => {
+  const legacyList = (value, where, required = false) => {
     if (value === null) fail(where, 'must be a profile or list of profiles');
     const entries = value === undefined ? [] : Array.isArray(value) ? value : [value];
     if (required && !entries.length) fail(where, 'must contain at least one profile');
@@ -1651,7 +1686,17 @@ function coordinatorSections(raw, file, shared) {
       });
     });
   };
+  const list = versioned ? versionedList(legacyList, fail) : legacyList;
   const roles = (value, where) => Object.fromEntries(Object.entries(value === undefined ? {} : object(value, where, ROLES)).map(([role, profiles]) => [role, list(profiles, `${where}.${role}`)]));
+  const projects = (value, where) => Object.fromEntries(Object.entries(value === undefined ? {} : object(value, where)).map(([name, project]) => {
+    const at = `${where}.${name}`;
+    if (name !== SELF_PROJECT && projectNameError(name)) fail(at, `has an invalid project name (${projectNameError(name)})`);
+    if (Array.isArray(project) || typeof project === 'string' || project?.harness || project?.agent || (versioned && policyObject(project) && Object.hasOwn(project, 'profiles'))) {
+      return [name, { default: list(project, at), roles: {} }];
+    }
+    object(project, at, ['default', 'roles']);
+    return [name, { default: list(project.default, `${at}.default`), roles: roles(project.roles, `${at}.roles`) }];
+  }));
   const sections = new Map();
   for (const [key, value] of Object.entries(object(raw, 'coordinators'))) guard(`coordinators.${key}`, () => {
     const where = `coordinators.${key}`, email = accountEmail(key);
@@ -1659,41 +1704,445 @@ function coordinatorSections(raw, file, shared) {
     if (sections.has(email)) fail(where, `duplicates coordinator ${email} after case normalization`);
     const section = object(value, where, ['default', 'roles', 'projects', 'rules', 'shared_quota']);
     if (section.shared_quota !== undefined && typeof section.shared_quota !== 'boolean') fail(`${where}.shared_quota`, 'must be a boolean');
-    const projects = Object.fromEntries(Object.entries(section.projects === undefined ? {} : object(section.projects, `${where}.projects`)).map(([name, project]) => {
-      const at = `${where}.projects.${name}`;
-      if (name !== SELF_PROJECT && projectNameError(name)) fail(at, `has an invalid project name (${projectNameError(name)})`);
-      if (Array.isArray(project) || typeof project === 'string' || project?.harness || project?.agent) return [name, { default: list(project, at), roles: {} }];
-      object(project, at, ['default', 'roles']);
-      return [name, { default: list(project.default, `${at}.default`), roles: roles(project.roles, `${at}.roles`) }];
-    }));
     if (section.rules !== undefined && !Array.isArray(section.rules)) fail(`${where}.rules`, 'must be an array');
     const rules = (section.rules ?? []).map((rule, i) => {
       const at = `${where}.rules[${i}]`; object(rule, at, ['when', 'why', 'use']);
       for (const key of ['when', 'why']) if (rule[key] !== undefined && typeof rule[key] !== 'string') fail(`${at}.${key}`, 'must be text');
       return { when: rule.when ?? '', why: rule.why ?? '', use: list(rule.use, `${at}.use`, true) };
     });
-    sections.set(email, { default: list(section.default, `${where}.default`, true), roles: roles(section.roles, `${where}.roles`), projects, rules, shared: section.shared_quota ?? shared });
+    sections.set(email, { default: list(section.default, `${where}.default`, true), roles: roles(section.roles, `${where}.roles`), projects: projects(section.projects, `${where}.projects`), rules,
+      levels: versioned ? levelLists(section.levels, `${where}.levels`, { list, roles, projects, fail }) : {}, shared: section.shared_quota ?? shared });
   });
   return Object.fromEntries(sections);
 }
 function dispatchConfig(h) {
-  const file = dispatchFile(h), none = { file, present: false, shared: false, default: [], roles: {}, rules: [], projects: {}, coordinators: {}, hasCoordinators: false };
-  if (!fs.existsSync(file)) return none;
-  let raw;
-  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { refuse(`${slash(file)} is not valid JSON (${error.message}). Correct it, or remove it to use the built-in default.`); }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) refuse(`${slash(file)} must hold one object.`);
-  const list = (value, where) => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]).map((p, i) => cleanProfile(p, `${where}[${i}] in ${slash(file)}`));
+  const file = dispatchFile(h);
+  if (!fs.existsSync(file)) return { file, present: false, shared: false, default: [], roles: {}, rules: [], projects: {}, coordinators: {}, levels: {}, hasCoordinators: false };
+  let bytes;
+  try { bytes = fs.readFileSync(file); }
+  catch { refuse(`${slash(file)} is not valid JSON or could not be read. Correct it or check the file's permissions.`); }
+  const raw = dispatchDocument(bytes, file, false);
+  if (policyObject(raw) && raw.policyVersion === 1) return validateDispatchPolicy(bytes, file).config;
+  return normalizeDispatch(raw, file);
+}
+function normalizeDispatch(raw, file) {
+  if (!policyObject(raw)) refuse(`${slash(file)} must hold one object.`);
+  const versioned = Object.hasOwn(raw, 'policyVersion');
+  if (versioned && raw.policyVersion !== 1) refuse(`${slash(file)}: unsupported policyVersion; this Crew supports version 1.`);
+  const fail = (at, why) => refuse(`${slash(file)}: ${at} ${why}.`);
+  const legacyList = (value, where) => (value === undefined || value === null ? [] : Array.isArray(value) ? value : [value]).map((p, i) => cleanProfile(p, `${where}[${i}] in ${slash(file)}`));
+  const list = versioned ? versionedList(legacyList, fail) : legacyList;
   const roles = (value, where) => {
+    if (versioned && value != null && !policyObject(value)) fail(where, 'must be an object');
     const unknown = Object.keys(value ?? {}).find(r => !ROLES.includes(r));
-    if (unknown) refuse(`${slash(file)}: ${where}.${unknown} is not a role. Roles: ${ROLES.join(', ')}`);
+    if (unknown) fail(`${where}.${unknown}`, `is not a role. Roles: ${ROLES.join(', ')}`);
     return Object.fromEntries(Object.entries(value ?? {}).map(([role, v]) => [role, list(v, `${where}.${role}`)]));
   };
-  // A project's own list: an array of profiles, or { default, roles } like the file itself.
-  const projects = Object.fromEntries(Object.entries(raw.projects ?? {}).map(([name, value]) => [name, Array.isArray(value) || typeof value !== 'object' || value === null || value.harness || value.agent
-    ? { default: list(value, `projects.${name}`), roles: {} } : { default: list(value.default, `projects.${name}.default`), roles: roles(value.roles, `projects.${name}.roles`) }]));
-  return { file, present: true, shared: raw.shared_quota === true, default: list(raw.default, 'default'),
-    roles: roles(raw.roles, 'roles'), projects, coordinators: coordinatorSections(raw.coordinators, file, raw.shared_quota === true), hasCoordinators: Object.hasOwn(raw, 'coordinators'),
+  const projects = (value, where) => {
+    if (versioned && value != null && !policyObject(value)) fail(where, 'must be an object');
+    return Object.fromEntries(Object.entries(value ?? {}).map(([name, project]) => {
+      const at = `${where}.${name}`;
+      if (!policyObject(project) || project.harness || project.agent || (versioned && Object.hasOwn(project, 'profiles'))) return [name, { default: list(project, at), roles: {} }];
+      return [name, { default: list(project.default, `${at}.default`), roles: roles(project.roles, `${at}.roles`) }];
+    }));
+  };
+  const shared = raw.shared_quota === true;
+  if (versioned && raw.shared_quota !== undefined && typeof raw.shared_quota !== 'boolean') fail('shared_quota', 'must be a boolean');
+  if (versioned && raw.rules !== undefined && !Array.isArray(raw.rules)) fail('rules', 'must be an array');
+  return { file, present: true, shared, default: list(raw.default, 'default'), roles: roles(raw.roles, 'roles'), projects: projects(raw.projects, 'projects'),
+    ...(versioned && Object.hasOwn(raw, 'coordinatorLaunch') ? { coordinatorLaunch: coordinatorLaunchPolicy(raw.coordinatorLaunch, fail) } : {}),
+    coordinators: coordinatorSections(raw.coordinators, file, shared, versioned), hasCoordinators: Object.hasOwn(raw, 'coordinators'),
+    levels: versioned ? levelLists(raw.levels, 'levels', { list, roles, projects, fail }) : {},
     rules: (Array.isArray(raw.rules) ? raw.rules : []).map((r, i) => ({ when: String(r?.when ?? ''), why: String(r?.why ?? ''), use: list(r?.use, `rules[${i}].use`) })) };
+}
+
+function coordinatorLaunchPolicy(raw, fail) {
+  const where = 'coordinatorLaunch';
+  if (!policyObject(raw)) fail(where, 'must be an object');
+  const checkChoice = (value, at, preferred) => {
+    if (!policyObject(value) || typeof value.harness !== 'string' || !Object.hasOwn(AGENTS, value.harness)) fail(at, 'must name a1, pi or claude');
+    const { harness, provider, model, accountRef } = value;
+    if (typeof model !== 'string' || !WORD.test(model)) fail(`${at}.model`, 'must name a model');
+    if (harness === 'claude') {
+      if (provider !== undefined) fail(`${at}.provider`, 'is implicit for Claude');
+      if (typeof accountRef !== 'string' || !ACCOUNT.test(accountRef) || (!preferred && accountRef === 'auto')) fail(`${at}.accountRef`, 'must name an exact Claude login (only the preferred choice accepts auto)');
+      return { harness, model, accountRef };
+    }
+    if (accountRef !== undefined) fail(`${at}.accountRef`, 'is only supported by Claude');
+    if (typeof provider !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(provider)) fail(`${at}.provider`, 'must name a provider separately from the model ID');
+    return { harness, provider, model };
+  };
+  if (raw.backups !== undefined && !Array.isArray(raw.backups)) fail(`${where}.backups`, 'must be an ordered array');
+  const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`, false));
+  const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`, true);
+  if (preferred === 'auto' && !backups.length) fail(`${where}.backups`, 'must contain a choice when preferred is auto');
+  const effort = raw.effort === undefined || raw.effort === 'auto' ? null : raw.effort;
+  if (raw.effort === null || (effort !== null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) fail(`${where}.effort`, 'must be a supported effort or auto');
+  return { preferred, backups, effort };
+}
+
+// A passive resolution; verified current identity is optional, never discovered here.
+// A missing accountRef on a resolved Claude row means ordinary unpinned launch,
+// not an invitation to expand saved accounts. Entitlement and launch are separate.
+export function resolveCoordinatorLaunch(config, identity = null) {
+  const policy = config.coordinatorLaunch;
+  if (!policy) return { mode: 'legacy', candidates: [] };
+  const { preferred, backups, effort } = policy;
+  const current = identity?.harness === 'claude' && identity.status === 'known' ? accountEmail(identity.account) : null;
+  let first = preferred === 'auto' ? [] : [preferred];
+  if (preferred !== 'auto' && preferred.harness === 'claude' && preferred.accountRef === 'auto') {
+    const { accountRef: ignored, ...choice } = preferred;
+    first = [current ? { ...choice, accountRef: current } : choice];
+  }
+  const seen = new Set(), candidates = [];
+  for (const choice of [...first, ...backups]) {
+    const key = JSON.stringify([choice.harness, choice.provider, choice.model, choice.accountRef?.toLowerCase()]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(effort ? { ...choice, effort } : { ...choice });
+  }
+  return { mode: 'configured', candidates };
+}
+
+// A JSON document and, for mutations/v1, a lossless structural check. Keep
+// accepting the original legacy reader's last-key-wins behavior on legacy reads.
+function dispatchDocument(bytes, file, strictUtf8 = true) {
+  try { return JSON.parse(strictUtf8 ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString('utf8')); }
+  catch { refuse(`${slash(file)} is not valid JSON. Correct it, or remove it to use the built-in default.`); }
+}
+function rejectDuplicateDispatchKeys(text, fail) {
+  const scopes = [];
+  let name = null;
+  // JSON.parse has already validated grammar; only strings immediately before
+  // a colon are keys. Compare decoded keys, including escaped spellings.
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^{}\[\]:,"\t\r\n ]+/gs)) {
+    if (token === '{') scopes.push(new Set());
+    else if (token === '[') scopes.push(null);
+    else if (token === '}' || token === ']') scopes.pop();
+    else if (token === ':') {
+      const here = scopes.at(-1), key = JSON.parse(name);
+      if (here.has(key)) fail('JSON object', 'contains a duplicate key');
+      here.add(key);
+    }
+    name = token;
+  }
+}
+
+// Validate known shapes everywhere, including unused projects, roles and owners.
+// Do not rebuild raw objects: old shorthand, metadata and literal number text
+// are retained exactly. Number/string coercions that had a definite legacy
+// meaning are left to cleanProfile; ambiguous aliases and container shapes refuse.
+function auditDispatch(raw, modern, fail) {
+  const record = (value, at) => { if (!policyObject(value)) fail(at, 'must be an object'); };
+  const workerLists = ['default', 'roles', 'projects'];
+  const sections = [...workerLists, 'rules', 'shared_quota'];
+  const policyKeys = [...sections, 'policyVersion', 'coordinatorLaunch', 'coordinators', 'levels', 'profiles', 'use', 'preferred', 'backups', 'accountRef'];
+  const misplaced = (at, key) => fail(`${at}.${key}`, 'is reserved or ambiguous here');
+  // Walk only recognized policy objects, not arbitrary metadata subtrees.
+  const placement = (value, at, allowed = []) => {
+    for (const key of policyKeys) if (!allowed.includes(key) && Object.hasOwn(value, key)) misplaced(at, key);
+  };
+  const list = (value, at) => {
+    if (value == null) return;
+    if (policyObject(value) && Object.hasOwn(value, 'profiles')) {
+      placement(value, at, modern ? ['profiles'] : []);
+      if (!Array.isArray(value.profiles) || profileShape(value)) fail(`${at}.profiles`, 'must be an array in an unambiguous list wrapper');
+      if (value.effort !== undefined && (typeof value.effort !== 'string' || !WORD.test(value.effort))) fail(`${at}.effort`, 'is not a usable list effort');
+      list(value.profiles, `${at}.profiles`); return;
+    }
+    (Array.isArray(value) ? value : [value]).forEach((row, i) => {
+      const p = Array.isArray(value) ? `${at}[${i}]` : at;
+      if (typeof row === 'string') { if (!Object.hasOwn(AGENTS, row)) fail(p, 'must name a supported harness'); return; }
+      record(row, p); placement(row, p);
+      for (const [a, b] of [['harness', 'agent'], ['provider', 'family']]) {
+        if (row[a] != null && row[b] != null && row[a] !== row[b]) fail(p, `has conflicting ${a} and ${b}`);
+      }
+      const harness = row.harness ?? row.agent;
+      if (typeof harness !== 'string' || !Object.hasOwn(AGENTS, harness)) fail(`${p}.harness`, 'must name a supported harness');
+      for (const key of ['provider', 'family']) if (row[key] != null && (typeof row[key] !== 'string' || !WORD.test(row[key]))) fail(`${p}.${key}`, 'is not a usable quota family');
+      for (const key of ['model', 'effort', 'account', 'floor']) if (row[key] != null && !['string', 'number'].includes(typeof row[key])) fail(`${p}.${key}`, 'must be a scalar');
+      try { cleanProfile(row); } catch { fail(p, 'contains an invalid worker profile value'); }
+    });
+  };
+  const roles = (value, at) => {
+    if (value == null) return;
+    record(value, at); placement(value, at);
+    for (const [name, rows] of Object.entries(value)) {
+      if (!ROLES.includes(name)) fail(at, 'contains an unknown role');
+      list(rows, `${at}.${name}`);
+    }
+  };
+  const lists = (value, at) => {
+    list(value.default, `${at}.default`); roles(value.roles, `${at}.roles`);
+    if (value.projects == null) return;
+    record(value.projects, `${at}.projects`);
+    if (Object.hasOwn(value.projects, 'accountRef')) misplaced(`${at}.projects`, 'accountRef');
+    Object.entries(value.projects).forEach(([name, project], i) => {
+      if (name !== SELF_PROJECT && projectNameError(name)) fail(`${at}.projects[${i + 1}]`, 'has an invalid project name');
+      const p = `${at}.projects.${name}`;
+      if (!policyObject(project) || profileShape(project) || Object.hasOwn(project, 'profiles')) list(project, p);
+      else {
+        placement(project, p, ['default', 'roles']);
+        list(project.default, `${p}.default`); roles(project.roles, `${p}.roles`);
+      }
+    });
+  };
+  const scope = (value, at, root) => {
+    record(value, at);
+    placement(value, at, [...sections, ...(root ? ['coordinators'] : []), ...(modern ? ['levels'] : []), ...(root && modern ? ['policyVersion', 'coordinatorLaunch'] : [])]);
+    if (value.shared_quota !== undefined && typeof value.shared_quota !== 'boolean') fail(`${at}.shared_quota`, 'must be a boolean');
+    lists(value, at);
+    if (value.rules !== undefined) {
+      if (!Array.isArray(value.rules)) fail(`${at}.rules`, 'must be an array');
+      value.rules.forEach((rule, i) => {
+        const p = `${at}.rules[${i}]`;
+        record(rule, p); placement(rule, p, ['use']);
+        for (const key of ['when', 'why']) if (rule[key] !== undefined && typeof rule[key] !== 'string') fail(`${p}.${key}`, 'must be text');
+        list(rule.use, `${p}.use`);
+      });
+    }
+    if (modern && value.levels !== undefined) {
+      record(value.levels, `${at}.levels`); placement(value.levels, `${at}.levels`);
+      for (const [name, level] of Object.entries(value.levels)) {
+        if (!WORKER_LEVELS.includes(name)) fail(`${at}.levels`, 'contains an unknown worker level');
+        const p = `${at}.levels.${name}`;
+        record(level, p); placement(level, p, workerLists); lists(level, p);
+      }
+    }
+  };
+  scope(raw, 'policy', true);
+  const launch = raw.coordinatorLaunch;
+  if (policyObject(launch)) {
+    placement(launch, 'coordinatorLaunch', ['preferred', 'backups']);
+    if (policyObject(launch.preferred)) placement(launch.preferred, 'coordinatorLaunch.preferred', ['accountRef']);
+    if (Array.isArray(launch.backups)) launch.backups.forEach((choice, i) => {
+      if (policyObject(choice)) placement(choice, `coordinatorLaunch.backups[${i}]`, ['accountRef']);
+    });
+  }
+  if (raw.coordinators !== undefined) {
+    record(raw.coordinators, 'coordinators');
+    if (Object.hasOwn(raw.coordinators, 'accountRef')) misplaced('coordinators', 'accountRef');
+    const accounts = new Set();
+    Object.entries(raw.coordinators).forEach(([key, value], i) => {
+      const at = `coordinators[${i + 1}]`, account = accountEmail(key);
+      if (!account || accounts.has(account)) fail(at, 'must have a valid, case-unique coordinator email key');
+      accounts.add(account); scope(value, at, false);
+    });
+  }
+}
+export function validateDispatchPolicy(bytes, file) {
+  const raw = dispatchDocument(bytes, file);
+  const fail = (at, why) => refuse(`${slash(file)}: ${at} ${why}.`);
+  const modern = policyObject(raw) && Object.hasOwn(raw, 'policyVersion');
+  if (modern && raw.policyVersion !== 1) fail('policyVersion', 'is unsupported; this Crew supports version 1');
+  const text = bytes.toString('utf8');
+  rejectDuplicateDispatchKeys(text, fail);
+  auditDispatch(raw, modern, fail);
+  // Keep the original strict coordinator checks. For migration validate owners
+  // under synthetic keys so diagnostics cannot leak a home account identifier.
+  if (raw.coordinators) {
+    Object.values(raw.coordinators).forEach((section, i) => {
+      try { coordinatorSections({ 'scope@example.test': section }, file, false, modern); }
+      catch {
+        fail(`coordinators[${i + 1}]`, 'does not satisfy the coordinator section format (check default, roles, projects, rules and profile fields)');
+      }
+    });
+  }
+  const config = normalizeDispatch(raw, file);
+  return { modern, text, raw, config };
+}
+
+const DISPATCH_REV = /^[a-f0-9]{64}$/;
+const DISPATCH_BACKUP = /^[a-f0-9-]{36}-[a-f0-9]{64}$/;
+const dispatchRevision = bytes => createHash('sha256').update(bytes).digest('hex');
+const sameDispatchEntry = (a, b) => a.dev === b.dev && a.ino === b.ino;
+const sameDispatchStat = (a, b) => sameDispatchEntry(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+function dispatchDir(dir) {
+  const invalid = () => refuse('Dispatch storage must be a real local directory, not a redirected path.');
+  const stat = fs.lstatSync(dir, { bigint: true });
+  if (!stat.isDirectory() || stat.isSymbolicLink()) invalid();
+  const real = fs.realpathSync.native(dir);
+  if (WINDOWS && !/^[A-Za-z]:[\\/]/.test(real)) invalid();
+  if (comparablePath(real) !== comparablePath(dir)) {
+    if (!WINDOWS || !sameDispatchEntry(stat, fs.lstatSync(real, { bigint: true }))) invalid();
+    // Native realpath also expands DOS 8.3 aliases. They keep the same entry;
+    // symlinks/junctions anywhere in the input path are still redirections.
+    for (let at = path.resolve(dir); path.dirname(at) !== at; at = path.dirname(at)) {
+      if (fs.lstatSync(at).isSymbolicLink()) invalid();
+    }
+  }
+  return stat;
+}
+function dispatchBytes(file) {
+  const before = fs.lstatSync(file, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n) refuse('Dispatch storage must be an ordinary file without links.');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    if (!sameDispatchStat(before, fs.fstatSync(fd, { bigint: true }))) refuse('Dispatch file changed while opening; preview again.');
+    const bytes = fs.readFileSync(fd), after = fs.lstatSync(file, { bigint: true });
+    if (!sameDispatchStat(before, after)) refuse('Dispatch file changed while reading; preview again.');
+    return { bytes, stat: after, revision: dispatchRevision(bytes) };
+  } finally { fs.closeSync(fd); }
+}
+
+// Use well-known SIDs, not localized group names or a particular owner/ACE
+// count. Elevated Windows processes can create Administrators-owned objects.
+export function windowsDispatchAclIsPrivate(evidence) {
+  if (evidence?.protected !== true || typeof evidence.user !== 'string' || !/^S-1-[\d-]+$/.test(evidence.user) || !Array.isArray(evidence.rules)) return false;
+  const trusted = new Set([evidence.user, 'S-1-5-32-544', 'S-1-5-18']); // BUILTIN\Administrators, LocalSystem
+  return trusted.has(evidence.owner)
+    && evidence.rules.every(rule => rule?.type === 'Deny' || (rule?.type === 'Allow' && trusted.has(rule.sid)))
+    && evidence.rules.some(rule => rule.type === 'Allow' && Number.isInteger(rule.inherit) && (rule.inherit & 2) !== 0);
+}
+
+// On Windows mode bits cannot protect account references. Restrict an empty
+// staging directory before writing bytes and verify inheritable permissions.
+// Never print the raw identity or ACL, even when verification fails.
+function privateDispatchDir(dir, create = false) {
+  if (create) fs.mkdirSync(dir, { mode: 0o700 });
+  const stat = dispatchDir(dir);
+  if (!WINDOWS) {
+    if (stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o077n) !== 0n) refuse('Dispatch backup/staging directory is not private.');
+    return;
+  }
+  const real = fs.realpathSync.native(dir);
+  const script = `$ErrorActionPreference='Stop';
+$d=[IO.DirectoryInfo]::new($env:CREW_DISPATCH_PRIVATE_DIR);
+$s=[Security.Principal.WindowsIdentity]::GetCurrent().User;
+$sid=[Security.Principal.SecurityIdentifier];
+${create ? `$a=$d.GetAccessControl([Security.AccessControl.AccessControlSections]::Access);
+$a.SetAccessRuleProtection($true,$false);
+foreach ($r in $a.GetAccessRules($true,$false,$sid)) { $a.RemoveAccessRuleSpecific($r) }
+$r=[Security.AccessControl.FileSystemAccessRule]::new($s,'FullControl','ContainerInherit,ObjectInherit','None','Allow');
+$a.AddAccessRule($r); $d.SetAccessControl($a);` : ''}
+$a=$d.GetAccessControl([Security.AccessControl.AccessControlSections]'Access,Owner');
+$rules=@($a.GetAccessRules($true,$true,$sid) | ForEach-Object {
+  @{sid=$_.IdentityReference.Value; type=$_.AccessControlType.ToString(); inherit=[int]$_.InheritanceFlags}
+});
+@{user=$s.Value; owner=$a.GetOwner($sid).Value; protected=$a.AreAccessRulesProtected; rules=$rules} | ConvertTo-Json -Compress -Depth 4`;
+  const result = run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    { timeout: 20000, env: { ...process.env, CREW_DISPATCH_PRIVATE_DIR: real } });
+  let evidence;
+  if (result.code === 0) try { evidence = JSON.parse(result.stdout); } catch { /* unreadable is not proof */ }
+  if (!windowsDispatchAclIsPrivate(evidence) || !sameDispatchEntry(stat, dispatchDir(dir))) refuse('Cannot verify private Windows dispatch backup/staging storage.');
+}
+function writeDispatchBytes(file, bytes) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+}
+
+// Read-only preview; no lock and no file creation. The writer never trusts a
+// preview result until it holds the lock and has checked the exact bytes again.
+export function previewDispatchMigration(h) {
+  const file = dispatchFile(h);
+  try {
+    dispatchDir(path.dirname(file));
+    const source = dispatchBytes(file);
+    const { modern } = validateDispatchPolicy(source.bytes, file);
+    return { revision: source.revision, version: modern ? 1 : 'legacy' };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { version: 'missing', revision: null };
+    if (error instanceof Refusal) throw error;
+    refuse(`Could not read the dispatch revision (${error.code ?? 'unknown error'}).`);
+  }
+}
+
+// Called after the command has checked authority for its explicit home. The
+// lock serializes cooperating writers. The final stat+byte check cannot make
+// rename a CAS against an external editor that does not take this lock.
+export function migrateDispatch(h, { expect, restore } = {}) {
+  if (typeof expect !== 'string' || !DISPATCH_REV.test(expect)) refuse('An expected revision from dispatch-migration preview is required.');
+  if (restore !== undefined && (typeof restore !== 'string' || !DISPATCH_BACKUP.test(restore))) refuse('Use the backup ID returned by dispatch-migration apply or restore.');
+  const file = dispatchFile(h), dir = path.dirname(file);
+  const backupPath = id => path.join(dir, `.crew-dispatch-${id}`);
+  let backup, phase = 'reading dispatch';
+  try {
+    const directory = dispatchDir(dir);
+    return withOwnedProcessLock(path.join(dir, 'crew-dispatch.lock'), () => {
+      const recheckDir = () => { if (!sameDispatchEntry(directory, dispatchDir(dir))) refuse('Dispatch config directory changed; preview again.'); };
+      recheckDir();
+      const source = dispatchBytes(file);
+      if (source.revision !== expect) refuse('Stale dispatch revision; preview again. No file was replaced.');
+      const { modern, text, raw } = validateDispatchPolicy(source.bytes, file);
+      let target;
+      if (restore !== undefined) {
+        const location = backupPath(restore);
+        privateDispatchDir(location);
+        target = dispatchBytes(path.join(location, 'original.json')).bytes;
+        if (dispatchRevision(target) !== restore.slice(-64)) refuse('Dispatch backup failed byte verification; nothing was replaced.');
+      } else {
+        if (modern) refuse('Dispatch policy is already version 1.');
+        const end = text.lastIndexOf('}');
+        target = Buffer.from(`${text.slice(0, end)}${Object.keys(raw).length ? ',' : ''}\n  "policyVersion": 1,\n  "levels": { "hard": {}, "simple": {}, "on-demand": {} }\n${text.slice(end)}`, 'utf8');
+      }
+      validateDispatchPolicy(target, file);
+      phase = 'saving the private backup';
+      const id = `${randomUUID()}-${source.revision}`, location = backupPath(id), backupFile = path.join(location, 'original.json');
+      privateDispatchDir(location, true);
+      writeDispatchBytes(backupFile, source.bytes);
+      if (!dispatchBytes(backupFile).bytes.equals(source.bytes)) refuse('Private dispatch backup failed byte verification.');
+      backup = id;
+      const replace = (bytes, guard) => {
+        const stage = path.join(location, `${randomUUID()}.tmp`);
+        try {
+          writeDispatchBytes(stage, bytes);
+          const staged = dispatchBytes(stage);
+          if (!staged.bytes.equals(bytes)) refuse('Dispatch staging file failed byte verification.');
+          const deadline = Date.now() + 1000;
+          for (;;) {
+            recheckDir(); guard();
+            try { fs.renameSync(stage, file); return staged.stat; }
+            catch (error) {
+              if (!WINDOWS || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || Date.now() >= deadline) throw error;
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+            }
+          }
+        } finally { try { fs.rmSync(stage, { force: true }); } catch { /* private backup directory remains */ } }
+      };
+      phase = 'replacing dispatch';
+      const installed = replace(target, () => {
+        const current = dispatchBytes(file);
+        if (!sameDispatchStat(current.stat, source.stat) || current.revision !== expect) refuse('Stale dispatch revision; preview again. No file was replaced.');
+      });
+      try {
+        const current = dispatchBytes(file);
+        if (!sameDispatchEntry(installed, current.stat) || !current.bytes.equals(target)) refuse('Published dispatch did not verify.');
+        validateDispatchPolicy(current.bytes, file);
+      } catch {
+        let restored = false;
+        try {
+          replace(source.bytes, () => {
+            const current = dispatchBytes(file);
+            if (!sameDispatchEntry(installed, current.stat) || !current.bytes.equals(target)) refuse('A newer dispatch edit must not be overwritten.');
+          });
+          restored = dispatchBytes(file).bytes.equals(source.bytes);
+        } catch { /* retain the backup and report uncertainty */ }
+        refuse(restored ? 'Published dispatch did not verify; original bytes restored.' : 'Published dispatch did not verify; no unverified rollback was attempted or confirmed. Inspect before restoring.');
+      }
+      return { backup, revision: dispatchRevision(target) };
+    }, { reentrant: false, busyMessage: 'Dispatch migration is locked by another writer; retry after it finishes.' });
+  } catch (error) {
+    const why = error instanceof Refusal ? error.message : `Could not finish ${phase} (${error.code ?? 'unknown error'}).`;
+    refuse(`${why}${backup ? ` Private backup: ${backup}.` : ''}`, error instanceof Refusal ? error.exitCode : 2);
+  }
+}
+function cmdDispatchMigration(args) {
+  const [action, ...rest] = args;
+  const [first, second, third] = rest;
+  const preview = action === 'preview' && !rest.length;
+  const apply = action === 'apply' && rest.length === 2 && first === '--expect';
+  const restore = action === 'restore' && rest.length === 3 && second === '--expect';
+  if (!preview && !apply && !restore) refuse('Usage: crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION');
+  const h = home();
+  if (preview) {
+    const { revision, version } = previewDispatchMigration(h);
+    console.log(revision ? `Dispatch policy: ${version}; revision: ${revision}` : 'No dispatch file; using built-in defaults. Nothing to convert.');
+    return;
+  }
+  requireOwner(h, `${action} dispatch migration`);
+  const result = migrateDispatch(h, { expect: apply ? second : third, ...(restore ? { restore: first } : {}) });
+  console.log(`Dispatch ${apply ? 'converted to version 1' : 'restored'}; revision: ${result.revision}\nPrivate backup: ${result.backup}`);
 }
 
 // The Claude logins the account-switcher plugin has saved, asked from its own helper.
@@ -1718,16 +2167,34 @@ function workChain(h, role, flags, legacy, project = null, env = process.env) {
   const { terminal, harness, account, status, source: identitySource, reason } = identity;
   const coordinator = { terminal, harness, account, status, source: identitySource,
     reason: reason ?? (!section ? account ? `no coordinator section for ${account}` : 'no matching coordinator section' : null), section: sectionPath };
-  const own = ownEntry(config.projects, project) ?? null;
+  if (['rule', 'level', 'pick'].filter(key => flags[key] !== undefined).length > 1) refuse('Choose only one of --rule, --level and --pick.');
+  const level = flags.level;
+  if (level !== undefined && !['normal', 'creative', 'hard', 'simple'].includes(level)) refuse('--level must be normal, creative, hard or simple; use --pick for On demand.');
   // The project's own list comes before the general one, a role's list before a default.
-  const [configured, from] = own?.roles[role]?.length ? [own.roles[role], `projects.${project}.roles.${role}`] : own?.default.length ? [own.default, `projects.${project}`]
-    : config.roles[role]?.length ? [config.roles[role], `roles.${role}`] : [config.default, config.default.length ? 'default' : 'built-in'];
-  let base;
-  if (flags.rule !== undefined) {
-    const rule = config.rules[Number(flags.rule) - 1];
-    if (!rule) refuse(`No rule ${flags.rule} in ${slash(config.file)}${config.rules.length ? ` (it has ${config.rules.length}; see \`crew agents\`)` : ' (it has none)'}.`);
+  const scopedList = policy => {
+    if (!policy) return [[], 'built-in'];
+    const own = ownEntry(policy.projects, project);
+    return own?.roles[role]?.length ? [own.roles[role], `projects.${project}.roles.${role}`] : own?.default.length ? [own.default, `projects.${project}`]
+      : policy.roles[role]?.length ? [policy.roles[role], `roles.${role}`] : [policy.default, policy.default.length ? 'default' : 'built-in'];
+  };
+  let [base, from] = scopedList(config);
+  const ruleNumber = level === 'creative' ? '1' : flags.rule;
+  if (ruleNumber !== undefined) {
+    const rule = config.rules[Number(ruleNumber) - 1];
+    if (!rule) refuse(`No rule ${ruleNumber} in ${slash(config.file)}${config.rules.length ? ` (it has ${config.rules.length}; see \`crew agents\`)` : ' (it has none)'}.`);
     base = rule.use;
-  } else base = configured;
+    from = `rule ${ruleNumber}`;
+  } else if (flags.pick !== undefined) {
+    const [available, location] = scopedList(config.levels['on-demand']);
+    if (!/^[1-9]\d*$/.test(flags.pick)) refuse('--pick must be a positive one-based On demand row number.');
+    const picked = available[Number(flags.pick) - 1];
+    if (!picked) refuse(`No On demand row ${flags.pick} in the applicable policy (it has ${available.length}).`);
+    base = [picked];
+    from = `levels.on-demand.${location} pick ${flags.pick}`;
+  } else if (level === 'hard' || level === 'simple') {
+    const [available, location] = scopedList(config.levels[level]);
+    if (available.length) { base = available; from = `levels.${level}.${location}`; }
+  }
   const named = ['agent', 'model', 'effort', 'account'].some(key => flags[key] !== undefined);
   // --agent starts a clean choice, so an account or model of another agent is never carried
   // over; --model, --effort or --account alone adjust the first configured profile.
@@ -1747,7 +2214,7 @@ function workChain(h, role, flags, legacy, project = null, env = process.env) {
     const each = expand && profile.harness === 'claude' && !profile.account && accounts.length ? accounts.map(account => ({ ...profile, account })) : [profile];
     for (const c of each) { if (!seen.has(pickKey(c))) { seen.add(pickKey(c)); candidates.push(c); } }
   }
-  const source = flags.rule !== undefined ? `rule ${flags.rule}` : named ? 'named' : from;
+  const source = named && ruleNumber === undefined && flags.pick === undefined ? 'named' : from;
   return { candidates, config, coordinator, source: section ? `${sectionPath}.${source}` : source };
 }
 
@@ -1840,7 +2307,7 @@ function agentInstalled(harness, env = process.env) {
 // each group otherwise keeps the person's preference. Known exclusions apply to this
 // selection, never to the saved original chain. One known to be under its own `floor` is kept but goes behind the
 // others, in order: it is saved for when nobody else can work, so a floor never stops work.
-// Ordinary initial selection skips reads for one candidate; agents and relaunch check it.
+// Legacy singleton launches skip checks; named levels/picks, agents and relaunch check even one.
 function usableCandidates(candidates, { shared = false, always = false, env = process.env } = {}) {
   const check = candidates.length > 1 || always, facts = check ? quotaFacts(candidates, { shared, env }) : new Map();
   if (check) for (const c of candidates) if (!agentInstalled(c.harness, env)) facts.set(pickKey(c), { status: 'missing', note: `${AGENTS[c.harness].command} is not installed on this machine` });
@@ -1856,15 +2323,17 @@ const candidateChecks = rows => ({ checkedAt: now(), facts: Object.fromEntries(r
 function chooseWorker(h, role, flags, legacy, project = null) {
   const { candidates, config, coordinator, source } = workChain(h, role, flags, legacy, project);
   if (config.hasCoordinators) console.log(coordinatorLine(coordinator, source));
-  const { rows, usable } = usableCandidates(candidates, { shared: config.shared });
+  const { rows, usable } = usableCandidates(candidates, { shared: config.shared, always: flags.level !== undefined || flags.pick !== undefined });
   if (!usable.length) refuse(`Nobody can take this work now:\n${candidateLines(rows)}\nAdd another profile to ${slash(config.file)}, or name one: --agent <agent> [--model <id>] [--account <account>].`, 8);
   const taken = rows.find(r => pickKey(r) === pickKey(usable[0]));
   for (const r of rows) { if (r === taken) break; console.log(`passed over ${pickLabel(r)}: ${r.fact.note}`); }
   if (taken.fact.status === 'low') console.log(`${pickLabel(taken)} is under its floor (${taken.fact.note}), but nobody above their floor can take the work`);
   return { pick: usable[0], rest: candidates.filter(c => pickKey(c) !== pickKey(usable[0])), candidates, checks: candidateChecks(rows), available: usable.length - 1, source,
-    dispatch: { coordinator, source, sharedQuota: config.shared } };
+    dispatch: dispatchSnapshot(config, coordinator, source) };
 }
 
+const dispatchSnapshot = (config, coordinator, source) => ({ coordinator, source, sharedQuota: config.shared,
+  ...(config.hasCoordinators ? { hasCoordinators: true } : {}) });
 const coordinatorLine = (c, source) => `coordinator ${c.account ?? (c.status === 'non-claude' ? c.harness : 'account unknown')} (${c.reason ?? c.source}); using ${c.section === 'global' ? 'global dispatch' : c.section} (${source})`;
 function cmdAgents(args) {
   const h = home();
@@ -2086,7 +2555,7 @@ function cmdSpawn(args) {
   launchWorker(h, { id, opts, chosen: chooseWorker(h, opts.kind, flags, 'a1', opts.project), project, task,
     extra: flags['auto-review'] ? { autoReview: true, autoFix: { enabled: true, failedRounds: 0 } } : {} });
 }
-const PICK_USAGE = `[--agent ${Object.keys(AGENTS).join('|')}] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]`;
+const PICK_USAGE = `[--agent ${Object.keys(AGENTS).join('|')}] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n> | --level normal|creative|hard|simple | --pick <n>] [--no-fallback]`;
 
 // Starts the terminal in which `pick` works on a task. The agent starts with one instruction
 // as its argument, so nothing is typed into it and there is no race with its startup. The
@@ -2581,16 +3050,16 @@ function replaceWorker(h, task, reason, flags) {
   task = { ...task, workerSpace: resolveWorkerSpace(h, task) };
   const before = task.launch ?? { harness: task.agent }, tried = new Set([...(task.tried ?? []), pickKey(before)]);
   const role = roleOf(task), named = flags && [...PICK_FLAGS, 'no-fallback'].some(key => flags[key] !== undefined);
-  const config = dispatchConfig(h);
-  // Saved chains and their measurement policy stay frozen. Only a deliberate selection
-  // (or a legacy task without a chain) asks the *current* coordinator policy again.
-  const rebuilt = named || !task.chain ? workChain(h, role, flags ?? {}, task.agent, task.project) : null;
-  const dispatch = rebuilt ? { coordinator: rebuilt.coordinator, source: rebuilt.source, sharedQuota: rebuilt.config.shared } : task.dispatch;
-  if (config.hasCoordinators && dispatch) console.log(`${rebuilt ? '' : 'saved task policy: '}${coordinatorLine(dispatch.coordinator, dispatch.source)}`);
+  // Saved chains and measurement preferences stay frozen even if the current file
+  // was deleted or became invalid. Only reselection or missing old evidence reads it.
+  const rebuilt = named || !(task.candidates ?? task.chain) ? workChain(h, role, flags ?? {}, task.agent, task.project) : null;
+  const dispatch = rebuilt ? dispatchSnapshot(rebuilt.config, rebuilt.coordinator, rebuilt.source) : task.dispatch;
+  const scoped = !!dispatch?.coordinator?.section && dispatch.coordinator.section !== 'global';
+  const historical = !rebuilt && typeof dispatch?.sharedQuota !== 'boolean' && !scoped ? dispatchConfig(h) : null;
+  if (dispatch?.coordinator && (dispatch.hasCoordinators || scoped || historical?.hasCoordinators)) console.log(`${rebuilt ? '' : 'saved task policy: '}${coordinatorLine(dispatch.coordinator, dispatch.source)}`);
   const original = rebuilt ? rebuilt.candidates : task.candidates ?? task.chain;
   const candidates = original.filter(c => named ? pickKey(c) !== pickKey(before) : !tried.has(pickKey(c)));
-  const scoped = dispatch && dispatch.coordinator.section !== 'global';
-  const { rows, usable } = usableCandidates(candidates, { shared: scoped ? dispatch.sharedQuota : config.shared, always: true }), checks = candidateChecks(rows);
+  const { rows, usable } = usableCandidates(candidates, { shared: dispatch?.sharedQuota ?? historical?.shared ?? false, always: true }), checks = candidateChecks(rows);
   if (!usable.length) {
     store({ ...task, candidateChecks: checks });
     const why = rows.length ? `nobody else can take it:\n${candidateLines(rows)}` : 'there is no other candidate in its chain';
@@ -5909,6 +6378,8 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew project remove <name>               forget a project with no unfinished tasks
   crew start | crew end                    take or release the home for this session
   crew config context-limit [positive-percent]   show/change owner-set context renewal limit (default 100)
+  crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION
+      preview is read-only; only owner apply/restore writes a private backup and replaces the file
   crew config worker-space [combined|per-project]   show/change new-task grouping (default combined)
   crew config worker-space --capabilities --json   discover worker-space-local-set v1 (no home needed)
   crew config worker-space --set-local <mode> --home <absolute-home> --json   local worker-space-only preference; no ownership needed
@@ -5962,13 +6433,14 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew update | crew rollback              bring this machine's crew up to date, or back one step
 
   Choices: --agent starts clean; model/effort/account alone modify the first selected profile.
-  --rule replaces the list by its one-based number; descriptions are not matched to tasks.
+  --rule chooses a numbered rule; --level creative is rule 1. No prose matching.
+  --level hard or simple uses scoped Normal if empty; --pick chooses one configured On demand row by number.
   --no-fallback keeps one profile before Claude account expansion; also name --account for one login.
   Lists override legacy defaults: spawn a1, review CREW_REVIEW_AGENT or author, fix CREW_FIX_AGENT or a1.
   Only floors rearrange candidates: normal/unknown before low, order kept within groups.
   Profiles sharing agent/model/account are one attempt even if effort or floor differs.
   Profile provider selects the quota family, not the launch provider; floors use applicable effective availability.
-  Initial selection skips reads for one candidate; agents/hand-over check even one. Shared quota,
+  Legacy singleton launches skip checks; --level, --pick, agents and hand-over check even one. Shared quota,
   CREW_NO_QUOTA=1 or missing quota-axi skips quota reads, not applicable installation checks.
   Legacy gate detection needs both remote and tool; otherwise workflow/plain. An explicit
   project kind wins over legacy detection and refuses if its required tool/remote is unavailable.
