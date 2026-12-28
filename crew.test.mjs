@@ -5506,6 +5506,63 @@ gapTests['refusal-network-regression'] = () => {
   assert.equal(f.task(quota.id).agent, 'a1'); assert.equal(f.task(quota.id).policyRefusal, undefined); assert.equal(f.task(quota.id).fallbacks.length, 1);
 };
 
+gapTests['models-windows-acl-retry'] = () => {
+  if (!WINDOWS) return;
+  const f = gapFixture('windows-acl-retry'), config = path.join(f.home, 'config'), file = path.join(config, 'crew-dispatch.json');
+  const script = path.join(f.dir, 'privacy.mjs'), log = path.join(f.dir, 'privacy-attempts.jsonl');
+  const original = '{"default":"pi"}\n', expect = createHash('sha256').update(original).digest('hex');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(script, `import cp from 'node:child_process';import fs from 'node:fs';import assert from 'node:assert/strict';import {syncBuiltinESMExports} from 'node:module';
+const spawn=cp.spawnSync, mode=process.env.TEST_ACL_FAULT;let attempts=0;
+cp.spawnSync=(command,args,options)=>{
+  const dir=options.env?.CREW_DISPATCH_PRIVATE_DIR;
+  if(command!=='powershell.exe'||!dir)return spawn(command,args,options);
+  assert.equal(options.windowsHide,true);assert.deepEqual(fs.readdirSync(dir),[],'No bytes written before privacy is proven');
+  fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({dir,timeout:options.timeout})+'\\n');
+  attempts++;
+  if(mode==='non-private'){
+    const script=Buffer.from(args.at(-1),'base64').toString('utf16le').replace('SetAccessRuleProtection($true,$false)','SetAccessRuleProtection($false,$false)');
+    const result=spawn(command,[...args.slice(0,-1),Buffer.from(script,'utf16le').toString('base64')],options);
+    assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout).protected,false);
+    return result;
+  }
+  if(attempts===1&&mode==='start-fails')return spawn(command+'-not-installed',args,options);
+  if(attempts===1||mode==='twice'){
+    const result=spawn(command,['-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30'],{...options,timeout:100});
+    assert.equal(result.error?.code,'ETIMEDOUT');assert.equal(result.stdout,'');
+    if(mode==='replaced'){fs.renameSync(dir,dir+'-old');fs.mkdirSync(dir);}
+    return result;
+  }
+  return spawn(command,args,options);
+};syncBuiltinESMExports();
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  for (const [mode, code, message, count] of [
+    ['once', 0, /converted to version 1/, 2],
+    ['start-fails', 0, /converted to version 1/, 2],
+    ['twice', 2, /Windows did not answer the privacy check in time; nothing was changed, try again/, 2],
+    ['non-private', 2, /Cannot verify private Windows dispatch backup\/staging storage/, 1],
+    ['replaced', 2, /Cannot verify private Windows dispatch backup\/staging storage/, 1],
+  ]) {
+    fs.writeFileSync(file, original); fs.writeFileSync(log, '');
+    const before = fs.readdirSync(config);
+    const result = f.call(['config', 'dispatch-migration', 'apply', '--expect', expect], { TEST_ACL_FAULT: mode }, script);
+    assert.equal(result.code, code, `${mode}: ${result.out}`); assert.match(result.out, message);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(calls.length, count); assert.equal(calls[0].timeout, 20000);
+    if (count === 2) { assert.ok(calls[1].timeout > calls[0].timeout); assert.equal(calls[1].dir, calls[0].dir); }
+    if (code === 0) {
+      assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).policyVersion, 1);
+      assert.equal(fs.readFileSync(path.join(calls[0].dir, 'original.json'), 'utf8'), original);
+    } else {
+      assert.equal(fs.readFileSync(file, 'utf8'), original);
+      if (mode === 'replaced') {
+        assert.deepEqual(fs.readdirSync(calls[0].dir), [], 'A replaced directory is neither used nor removed');
+        assert.deepEqual(fs.readdirSync(`${calls[0].dir}-old`), []);
+      } else assert.deepEqual(fs.readdirSync(config), before, 'Refusal leaves no backup or staging directory');
+    }
+  }
+};
+
 gapTests['models-windows-acl'] = async () => {
   const { windowsDispatchAclIsPrivate } = await import('./crew.mjs');
   const user = 'S-1-5-21-1-2-3-1000', admin = 'S-1-5-32-544', system = 'S-1-5-18', other = 'S-1-5-21-1-2-3-4321';

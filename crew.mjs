@@ -149,7 +149,7 @@ function run(command, args, options = {}) {
     const git = command === 'git', started = Date.now();
     const r = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...(git ? { detached: !WINDOWS, killSignal: 'SIGKILL' } : {}), ...rest, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) });
     if (git && ['ETIMEDOUT', 'ENOBUFS'].includes(r.error?.code)) killGitChildren(r.pid, started, Date.now());
-    return { code: r.status, stdout: fd === null ? (r.status === 0 ? r.stdout ?? '' : redactGithub(r.stdout ?? '')) : fs.readFileSync(stdoutFile, 'utf8'), stderr: redactGithub(r.stderr ?? ''), error: r.error ?? null };
+    return { code: r.status, stdout: fd === null ? (r.status === 0 ? r.stdout ?? '' : redactGithub(r.stdout ?? '')) : fs.readFileSync(stdoutFile, 'utf8'), stderr: redactGithub(r.stderr ?? ''), error: r.error ?? null, pid: r.pid };
   } finally { if (fd !== null) fs.closeSync(fd); }
 }
 
@@ -2093,6 +2093,10 @@ export function windowsDispatchAclIsPrivate(evidence) {
     && evidence.rules.some(rule => rule.type === 'Allow' && Number.isInteger(rule.inherit) && (rule.inherit & 2) !== 0);
 }
 
+class DispatchPrivacyUnavailable extends Refusal {
+  constructor() { super('Windows did not answer the privacy check in time; nothing was changed, try again.'); }
+}
+
 // On Windows mode bits cannot protect account references. Restrict an empty
 // staging directory before writing bytes and verify inheritable permissions.
 // Never print the raw identity or ACL, even when verification fails.
@@ -2118,11 +2122,23 @@ $rules=@($a.GetAccessRules($true,$true,$sid) | ForEach-Object {
   @{sid=$_.IdentityReference.Value; type=$_.AccessControlType.ToString(); inherit=[int]$_.InheritanceFlags}
 });
 @{user=$s.Value; owner=$a.GetOwner($sid).Value; protected=$a.AreAccessRulesProtected; rules=$rules} | ConvertTo-Json -Compress -Depth 4`;
-  const result = run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    { timeout: 20000, env: { ...process.env, CREW_DISPATCH_PRIVATE_DIR: real } });
-  let evidence;
-  if (result.code === 0) try { evidence = JSON.parse(result.stdout); } catch { /* unreadable is not proof */ }
-  if (!windowsDispatchAclIsPrivate(evidence) || !sameDispatchEntry(stat, dispatchDir(dir))) refuse('Cannot verify private Windows dispatch backup/staging storage.');
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+  const env = { ...process.env, CREW_DISPATCH_PRIVATE_DIR: real };
+  const unverified = () => refuse('Cannot verify private Windows dispatch backup/staging storage.');
+  try {
+    for (const timeout of [20000, 60000]) {
+      const result = run('powershell.exe', args, { timeout, env });
+      let evidence;
+      try { evidence = JSON.parse(result.stdout); } catch { /* unreadable is not proof */ }
+      if (!result.error && result.code === 0 && windowsDispatchAclIsPrivate(evidence) && sameDispatchEntry(stat, dispatchDir(dir))) return;
+      if (evidence !== undefined || !result.error || (result.error.code !== 'ETIMEDOUT' && result.pid !== 0)) unverified();
+      if (!sameDispatchEntry(stat, dispatchDir(dir))) unverified();
+    }
+    throw new DispatchPrivacyUnavailable();
+  } catch (error) {
+    if (create) try { if (sameDispatchEntry(stat, dispatchDir(dir))) fs.rmdirSync(dir); } catch { /* Keep changed, nonempty or unreadable directories. */ }
+    throw error;
+  }
 }
 function writeDispatchBytes(file, bytes) {
   const fd = fs.openSync(file, 'wx', 0o600);
@@ -2250,7 +2266,8 @@ export function migrateDispatch(h, { expect, restore, transform, desktop = false
       if (error.reason) { error.backup = backup; throw error; }
       const code = /locked by another writer/.test(why) ? 'dispatch-busy' : phase === 'reading backup' ? 'invalid-backup'
         : phase === 'replacing dispatch' ? 'verify-storage' : phase === 'saving the private backup' ? 'backup-failed' : 'io-error';
-      const failure = new LocalSettingRefusal(code, `Could not finish ${phase}; ${backup ? 'inspect the current revision before retrying' : 'check policy storage and retry'}.`, 4);
+      const failure = new LocalSettingRefusal(code, error instanceof DispatchPrivacyUnavailable ? why
+        : `Could not finish ${phase}; ${backup ? 'inspect the current revision before retrying' : 'check policy storage and retry'}.`, 4);
       failure.backup = backup;
       throw failure;
     }
@@ -6685,7 +6702,7 @@ const modelCommands = createModelCommands({ home: modelsHome, source: modelSourc
       return { ...backup, observedAt: new Date(Number(backup.stat.mtimeNs / 1000000n)).toISOString() };
     } catch (error) {
       if (error.reason) throw error;
-      localSettingRefuse('invalid-backup', 'The backup is unavailable, modified or not private in this home.', 4);
+      localSettingRefuse('invalid-backup', error instanceof DispatchPrivacyUnavailable ? error.message : 'The backup is unavailable, modified or not private in this home.', 4);
     }
   },
   validate: (bytes, h) => validateDispatchPolicy(bytes, dispatchFile(h)), convert: convertedDispatch,
