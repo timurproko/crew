@@ -1836,10 +1836,11 @@ function auditDispatch(raw, modern, fail) {
   const record = (value, at) => { if (!policyObject(value)) fail(at, 'must be an object'); };
   const workerLists = ['default', 'roles', 'projects'];
   const sections = [...workerLists, 'rules', 'shared_quota'];
-  const policyKeys = [...sections, 'policyVersion', 'coordinatorLaunch', 'coordinators', 'levels', 'profiles', 'use', 'preferred', 'backups'];
+  const policyKeys = [...sections, 'policyVersion', 'coordinatorLaunch', 'coordinators', 'levels', 'profiles', 'use', 'preferred', 'backups', 'accountRef'];
+  const misplaced = (at, key) => fail(`${at}.${key}`, 'is reserved or ambiguous here');
   // Walk only recognized policy objects, not arbitrary metadata subtrees.
   const placement = (value, at, allowed = []) => {
-    for (const key of policyKeys) if (!allowed.includes(key) && Object.hasOwn(value, key)) fail(`${at}.${key}`, 'is reserved or ambiguous here');
+    for (const key of policyKeys) if (!allowed.includes(key) && Object.hasOwn(value, key)) misplaced(at, key);
   };
   const list = (value, at) => {
     if (value == null) return;
@@ -1875,6 +1876,7 @@ function auditDispatch(raw, modern, fail) {
     list(value.default, `${at}.default`); roles(value.roles, `${at}.roles`);
     if (value.projects == null) return;
     record(value.projects, `${at}.projects`);
+    if (Object.hasOwn(value.projects, 'accountRef')) misplaced(`${at}.projects`, 'accountRef');
     Object.entries(value.projects).forEach(([name, project], i) => {
       if (name !== SELF_PROJECT && projectNameError(name)) fail(`${at}.projects[${i + 1}]`, 'has an invalid project name');
       const p = `${at}.projects.${name}`;
@@ -1912,13 +1914,14 @@ function auditDispatch(raw, modern, fail) {
   const launch = raw.coordinatorLaunch;
   if (policyObject(launch)) {
     placement(launch, 'coordinatorLaunch', ['preferred', 'backups']);
-    if (policyObject(launch.preferred)) placement(launch.preferred, 'coordinatorLaunch.preferred');
+    if (policyObject(launch.preferred)) placement(launch.preferred, 'coordinatorLaunch.preferred', ['accountRef']);
     if (Array.isArray(launch.backups)) launch.backups.forEach((choice, i) => {
-      if (policyObject(choice)) placement(choice, `coordinatorLaunch.backups[${i}]`);
+      if (policyObject(choice)) placement(choice, `coordinatorLaunch.backups[${i}]`, ['accountRef']);
     });
   }
   if (raw.coordinators !== undefined) {
     record(raw.coordinators, 'coordinators');
+    if (Object.hasOwn(raw.coordinators, 'accountRef')) misplaced('coordinators', 'accountRef');
     const accounts = new Set();
     Object.entries(raw.coordinators).forEach(([key, value], i) => {
       const at = `coordinators[${i + 1}]`, account = accountEmail(key);

@@ -556,7 +556,7 @@ gapTests['models-dispatch'] = isolatedCore(() => {
     CREW_CLAUDE_LAUNCHER: path.join(f.dir, 'fake-claude.sh'), CREW_CLAUDE_ACCOUNTS: 'one@example.test,two@example.test', CREW_CLAUDE_ACCOUNT: 'two@example.test' };
   const legacy = { default: [{ agent: 'a1', model: 'openai-codex/normal', floor: '50' }, { harness: 'pi', model: 'github-copilot/empty' },
     { harness: 'claude', model: 'sonnet' }, { harness: 'a1', model: 'openai-codex/normal', effort: 'low' }], roles: { review: 'pi', fix: 'a1' },
-    projects: { demo: { default: 'claude', roles: { ship: { agent: 'pi', model: 'project/ship' } }, custom: { levels: 'uninterpreted note' } }, 'crew:self': 'pi' },
+    projects: { demo: { default: 'claude', roles: { ship: { agent: 'pi', model: 'project/ship' } }, custom: { levels: 'uninterpreted note', accountRef: 'metadata only' } }, 'crew:self': 'pi' },
     rules: [{ when: 'Creative work: naming, copy, visuals', use: { agent: 'pi', effort: 'high' } }, { when: 'Second', use: ['a1', 'claude'] }],
     coordinators: { [account]: { default: { harness: 'claude', model: 'literal' }, roles: { review: 'a1' }, projects: { demo: { default: 'pi', roles: { ship: 'a1' } } },
       rules: [{ use: 'claude' }, { use: 'pi' }], shared_quota: true } }, custom: { unicode: 'cartes et idées', exact: '  hand edit  ' } };
@@ -637,8 +637,36 @@ gapTests['models-dispatch'] = isolatedCore(() => {
     fs.writeFileSync(file, JSON.stringify({ policyVersion: 1, default: 'a1', ...patch }));
     const r = f.call(['agents', '--json'], env); assert.equal(r.code, 2, r.out); assert.ok(r.out.includes(`${at} is reserved`), r.out);
   }
+  const pin = { harness: 'claude', model: 'sonnet', accountRef: 'worker@example.test' };
+  f.status(account);
+  for (const [at, shape, v1Only] of [
+    ['policy.accountRef', { accountRef: pin.accountRef }],
+    ['default[0].accountRef', { default: [pin] }],
+    ['roles.review.accountRef', { roles: { review: pin } }],
+    ['projects.demo.default.accountRef', { projects: { demo: { default: pin } } }],
+    ['rules[0].use.accountRef', { rules: [{ use: pin }] }],
+    ['levels.hard.default.profiles[0].accountRef', { levels: { hard: { default: { profiles: [pin] } } } }, true],
+    ['coordinators[1].default.accountRef', { coordinators: { [account]: { default: pin } } }],
+    ['projects.accountRef', { projects: { accountRef: pin } }],
+    ['coordinators.accountRef', { coordinators: { accountRef: { default: pin } } }],
+    ['coordinatorLaunch.accountRef', { coordinatorLaunch: { preferred: pin, accountRef: pin.accountRef } }, true],
+  ]) {
+    const check = r => { assert.equal(r.code, 2, r.out); assert.ok(r.out.includes(`${at} is reserved`), r.out); };
+    for (const versioned of v1Only ? [true] : [false, true]) {
+      const bytes = JSON.stringify({ default: 'a1', ...shape, ...(versioned ? { policyVersion: 1 } : {}) });
+      fs.writeFileSync(file, bytes);
+      check(f.call(['config', 'dispatch-migration', 'preview'], env));
+      check(f.call(['config', 'dispatch-migration', 'apply', '--expect', createHash('sha256').update(bytes).digest('hex')], env));
+      if (versioned) check(f.call(['agents', '--json'], env));
+      assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(dir), configFiles, 'Misplaced account references never create a backup');
+  fs.writeFileSync(file, JSON.stringify({ default: [pin] }));
+  assert.deepEqual(show([]).candidates.map(p => p.account), ['two@example.test', 'one@example.test'], 'Ordinary legacy reads retain their account expansion');
+
   // Unrecognized metadata itself is not a policy scope, even when it contains a familiar key.
-  const scopedMetadata = { default: { harness: 'a1', annotation: { policyVersion: 'note' } }, annotation: { levels: 'note' } };
+  const scopedMetadata = { default: { harness: 'a1', annotation: { policyVersion: 'note', accountRef: 'metadata only' } }, annotation: { levels: 'note' } };
   fs.writeFileSync(file, JSON.stringify({ policyVersion: 1, default: 'a1', coordinators: { [account]: scopedMetadata } }));
   f.status(account);
   assert.equal(show([]).source, `coordinators.${account}.default`);
