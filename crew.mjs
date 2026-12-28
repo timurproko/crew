@@ -76,6 +76,7 @@ export const bashPath = p => { const s = slash(p); return /^[A-Za-z]:\//.test(s)
 const now = () => new Date().toISOString();
 
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
+const windowsSharingError = error => WINDOWS && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code);
 function writeJson(file, value, { retrySharing = true, exclusive = false } = {}) {
   const tmp = `${file}.${exclusive ? randomUUID() : process.pid}.tmp`;
   let created = !exclusive;
@@ -94,7 +95,7 @@ function writeJson(file, value, { retrySharing = true, exclusive = false } = {})
         // Windows readers/virus scanners can briefly deny replacement. Keep both
         // snapshots (and the caller's registry lock) intact until rename succeeds.
         // Never unlink the destination: readers must always see complete JSON.
-        if (!retrySharing || !WINDOWS || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || remaining <= 0) throw error;
+        if (!retrySharing || !windowsSharingError(error) || remaining <= 0) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(20, remaining));
       }
     }
@@ -595,12 +596,21 @@ function withPlacementGate(h, action, options = {}) {
       // writer may have released/replaced its file while the OS query ran. If
       // the dead claim still matches, neither it nor another reclaimer can now
       // remove it before us, and a fresh writer cannot claim an existing file.
-      const registry = path.join(dir, 'projects.lock'), claim = readJson(registry);
-      if (claim?.token && spawnerState(claim) === 'dead') {
+      const registry = path.join(dir, 'projects.lock'), deadline = Date.now() + 1000;
+      for (;;) {
+        const claim = readJson(registry);
+        if (!claim?.token || spawnerState(claim) !== 'dead') break;
         const current = readJson(registry);
-        if (current?.token === claim.token && current.pid === claim.pid && current.started === claim.started) {
-          const stat = fs.lstatSync(registry);
-          if (stat.isFile() && stat.nlink === 1) fs.unlinkSync(registry);
+        if (current?.token !== claim.token || current.pid !== claim.pid || current.started !== claim.started) break;
+        const stat = fs.lstatSync(registry);
+        if (!stat.isFile() || stat.nlink !== 1) break;
+        try { fs.unlinkSync(registry); break; }
+        catch (error) {
+          if (!windowsSharingError(error)) throw error;
+          if (options.observation) return;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) refuse(`Crew home ${slash(dir)}: project registry is locked at ${slash(registry)} (${error.code}); retry. Nothing was changed.`, 3);
+          sleep(Math.min(20, remaining));
         }
       }
     }
@@ -635,7 +645,7 @@ function withOwnedProcessLock(lock, action, { observation = false, waitMs = 2000
         // Always try an atomic claim before expiring: the previous owner may
         // have released while its OS identity was being queried.
         if (Date.now() >= deadline) { if (observation) return; busy(); }
-        if (!['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR'].includes(error.code)) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR'].includes(error.code) && !windowsSharingError(error)) {
           refuse(`worker-space-unavailable: cannot acquire placement gate (${error.code}); retry.`, 4);
         }
         if (!fs.existsSync(lock)) {
@@ -646,19 +656,24 @@ function withOwnedProcessLock(lock, action, { observation = false, waitMs = 2000
         }
         let files;
         try { files = fs.readdirSync(lock); } catch { /* Legacy/unreadable gates are never guessed dead. */ }
-        if (files?.length === 0) {
-          // Reclaim may itself have died after unlinking its dead owner's nonce.
-          // Atomic publication never exposes an empty live-owned directory.
-          try { fs.rmdirSync(lock); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EACCES', 'EPERM'].includes(e.code)) throw e; }
-          continue;
-        }
-        if (files?.length === 1 && /^owner-[a-f0-9-]+\.json$/.test(files[0]) && spawnerState(readJson(path.join(lock, files[0]))) === 'dead') {
-          // Only one contender can unlink this exact nonce. Never recursively
-          // delete the shared path: a new live owner may already have acquired it.
+        const claimFile = files?.length === 1 && /^owner-[a-f0-9-]+\.json$/.test(files[0]) ? path.join(lock, files[0]) : null;
+        if (files?.length === 0 || (claimFile && spawnerState(readJson(claimFile)) === 'dead')) {
+          // Only one contender can unlink this exact nonce. An empty gate may
+          // remain after an interrupted reclaim. Use non-recursive removal so
+          // a new, populated live gate can never be deleted by a late contender.
           try {
-            fs.unlinkSync(path.join(lock, files[0]));
-            try { fs.rmdirSync(lock); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EACCES', 'EPERM'].includes(e.code)) throw e; }
-          } catch (e) { if (e.code !== 'ENOENT') throw e; }
+            if (claimFile) fs.unlinkSync(claimFile);
+            try { fs.rmdirSync(lock); } catch (e) { if (!['ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e; }
+          } catch (error) {
+            if (error.code !== 'ENOENT') {
+              if (!windowsSharingError(error)) throw error;
+              if (observation) return;
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) busy();
+              // Re-read and prove the current owner dead again before retrying.
+              sleep(Math.min(20, remaining));
+            }
+          }
           continue;
         }
         if (observation) return;
@@ -677,7 +692,7 @@ function withOwnedProcessLock(lock, action, { observation = false, waitMs = 2000
       for (;;) {
         try { fs.renameSync(lock, candidate); break; }
         catch (error) {
-          if (!WINDOWS || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+          if (!windowsSharingError(error)) throw error;
           const remaining = deadline - Date.now();
           if (remaining <= 0) refuse(`worker-space-busy: cannot retire owned lock ${slash(lock)} (${error.code}); the operation may have completed. The populated claim is retained; retry after this writer exits.`, 4);
           // Keep the same populated claim through transient Windows sharing.

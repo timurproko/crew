@@ -3417,6 +3417,61 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   const recovered = await projectProcess(f, ['done', task.id], { terminal: task.terminal, env: f.env }).result;
   assert.equal(recovered.code, 2, recovered.out); assert.match(recovered.out, /Write your result/); assert.ok(!fs.existsSync(lock));
 };
+gapTests['lock-reclaim-sharing'] = async () => {
+  if (!WINDOWS) return; // Sharing retries are specific to Windows.
+  const f = joinSpaceFixture('reclaim-sharing'), task = f.spawn('working');
+  const gate = path.join(f.home, 'worker-spaces.lock'), registry = path.join(f.home, 'projects.lock');
+  const ownerFile = path.join(gate, `owner-${randomUUID()}.json`), pid = 99999999;
+  const claim = JSON.stringify({ ...spawnerIdentity(), pid, token: randomUUID() });
+  for (const [mode, method, file, error, count, exit, message] of [
+    ['once', 'unlinkSync', ownerFile, 'EPERM', 2, 2, /Write your result/],
+    ['persistent', 'unlinkSync', ownerFile, 'EPERM', 2, 4, /worker-space-busy/],
+    ['observation', 'unlinkSync', ownerFile, 'EPERM', 1, 0, /^$/],
+    ['empty', 'rmdirSync', gate, 'EBUSY', 3, 2, /Write your result/],
+    ['registry-once', 'unlinkSync', registry, 'EPERM', 2, 2, /Write your result/],
+    ['registry-persistent', 'unlinkSync', registry, 'EPERM', 2, 3, /projects\.lock/],
+  ]) {
+    const script = path.join(f.dir, `${mode}.mjs`), proof = path.join(f.dir, `${mode}.json`);
+    const claimFile = file === registry ? registry : ownerFile;
+    if (claimFile === ownerFile) fs.mkdirSync(gate, { recursive: true });
+    fs.writeFileSync(claimFile, claim);
+    fs.writeFileSync(script, `import fs from 'node:fs';import assert from 'node:assert/strict';
+const file=${JSON.stringify(file)}, gate=${JSON.stringify(gate)}, method=${JSON.stringify(method)}, mode=${JSON.stringify(mode)};
+const remove=fs[method], rm=fs.rmSync, rename=fs.renameSync, clock=Date.now, kill=process.kill;
+let attempts=0, checks=0, offset=0;
+Date.now=()=>clock()+offset;
+process.kill=(pid,...args)=>{if(pid===${pid}){checks++;throw Object.assign(Error('dead owner'),{code:'ESRCH'});}return kill(pid,...args);};
+fs.rmSync=(target,...args)=>{assert.notEqual(target,gate,'Never recursively delete the shared gate');return rm(target,...args);};
+fs.renameSync=(from,to,...args)=>{if(mode==='empty' && to===gate && fs.existsSync(gate))throw Object.assign(Error('gate still exists'),{code:'EEXIST'});return rename(from,to,...args);};
+fs[method]=(target,...args)=>{
+  if(target===file){
+    attempts++;
+    if(method==='unlinkSync'){
+      assert.equal(fs.readFileSync(file,'utf8'),${JSON.stringify(claim)});
+      assert.equal(checks,attempts,'Prove death again before every retry');
+    }
+    if(attempts<${count} || mode.includes('persistent') || mode==='observation'){
+      if(mode.includes('persistent'))offset+=mode.startsWith('registry')?600:16000;
+      throw Object.assign(Error('injected reclaim sharing'),{code:${JSON.stringify(error)}});
+    }
+  }
+  return remove(target,...args);
+};
+const {main,rememberTaskPr}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});
+if(mode==='observation')rememberTaskPr(${JSON.stringify({ dir: f.home, tasks: path.join(f.home, 'tasks') })},${JSON.stringify(task)},{url:'https://github.com/acme/demo/pull/42',state:'OPEN'});
+else await main(process.argv.slice(2));
+fs.writeFileSync(${JSON.stringify(proof)},JSON.stringify(attempts));`);
+    const result = await projectProcess(f, ['done', task.id], { script, terminal: task.terminal, env: f.env }).result;
+    assert.equal(result.code, exit, `${mode}: ${result.out}`); assert.match(result.out, message);
+    assert.equal(JSON.parse(fs.readFileSync(proof, 'utf8')), count, `${mode}: reclaim attempts`);
+    if (mode.includes('persistent') || mode === 'observation') {
+      assert.equal(fs.readFileSync(claimFile, 'utf8'), claim, 'An unsuccessful reclaim leaves the original claim intact');
+      fs.unlinkSync(claimFile);
+      if (claimFile === ownerFile) fs.rmdirSync(gate);
+    } else assert.ok(!fs.existsSync(file));
+    assert.equal(f.task(task.id).state, 'working'); assert.equal(f.task(task.id).prFacts, undefined);
+  }
+};
 gapTests['preparation-recovery'] = async () => {
   const before = fs.readFileSync(world, 'utf8');
   try {
