@@ -141,7 +141,9 @@ if (a[0] === 'run') { const address = 't' + (++w.seq); const labels = {}; a.forE
   w.terminals[address] = { address, state: 'live', labels, status: null, ...(w.workerAgents ? { agent: 'pi' } : {}), cwd: a[a.indexOf('--cwd') + 1] }; adopt(address, labels); save(); console.log(JSON.stringify({ address })); }
 else if (a[0] === 'get' && w.silent) { save(); console.error('Core transport unavailable'); process.exit(1); }
 else if (a[0] === 'kill' && w.unkillable) { save(); }
-else if (a[0] === 'get') { const t = w.terminals[a.at(-1)]; if (t?.steps?.length) Object.assign(t, t.steps.shift()); save(); if (!t) { console.error(JSON.stringify({ error: { kind: 'not_found' } })); process.exit(3); } console.log(JSON.stringify(t)); }
+else if (a[0] === 'get') { const t = w.terminals[a.at(-1)]; if (t?.steps?.length) Object.assign(t, t.steps.shift());
+  if (t?.writeOnGet) { fs.writeFileSync(t.writeOnGet.file, t.writeOnGet.text); delete t.writeOnGet; }
+  save(); if (!t) { console.error(JSON.stringify({ error: { kind: 'not_found' } })); process.exit(3); } console.log(JSON.stringify(t)); }
 else if (a[0] === 'kill') { const t = w.terminals[a.at(-1)]; if (t) t.state = 'finished'; if (w.writeOnKill) fs.writeFileSync(w.writeOnKill, 'written while stopping'); if (w.silentAfterKill) w.silent = true; save(); }
 else if (a[0] === 'rm') { if (!w.failRm) { forget(a.at(-1)); delete w.terminals[a.at(-1)]; } if (w.silentLsAfterRm) w.silentLs = true; if (w.silentAfterRm) w.silent = true; save(); }
 else if (a[0] === 'ls' && w.silentLs) { save(); console.error('Core transport unavailable'); process.exit(1); }
@@ -859,7 +861,7 @@ const parse = JSON.parse; JSON.parse = (...args) => {
   f.status(other); shown = JSON.parse(f.call(['agents', '--json']).out); assert.equal(shown.candidates[0].model, '123'); assert.equal(shown.candidates[0].floor, 50);
 });
 gapTests['repair-scope'] = () => {
-  for (const file of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
+  for (const file of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'models-contract.mjs', 'README.md', 'bin/crew', 'bin/crew.cmd', 'docs/guide.md']) assert.ok(repairFile(file), file);
   for (const file of ['.github/workflows/ci.yml', 'AGENTS.md', 'CLAUDE.md', 'package.json', 'scripts/build.mjs', 'LICENSE', '.gitignore', '.gitattributes', 'openspec/specs/tool-maintenance/spec.md', 'crew/crew.mjs', 'other.mjs', 'bin-other/file']) assert.ok(!repairFile(file), file);
 };
 function repairFixture(name, sharedOrigin) {
@@ -867,7 +869,7 @@ function repairFixture(name, sharedOrigin) {
   const owner = `repair-owner-${name}`;
   fs.mkdirSync(seed, { recursive: true }); git('-C', seed, 'init', '-q', '-b', 'main');
   // Copy only the tool, never checkout metadata, infrastructure or nested scratch clones.
-  for (const name of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
+  for (const name of ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'models-contract.mjs', 'README.md', 'bin', 'docs']) fs.cpSync(path.join(here, name), path.join(seed, name), { recursive: true });
   commit(seed, { 'package.json': '{"private":true}\n', 'docs/selftest.mjs': "import fs from 'node:fs'; process.exit(fs.existsSync(new URL('./broken', import.meta.url)) ? 1 : 0);\n" }, 'baseline');
   if (!sharedOrigin) git('clone', '-q', '--bare', seed, origin);
   git('clone', '-q', slash(origin), repo);
@@ -1135,6 +1137,188 @@ function gapFixture(name, extra = {}) {
   const leave = () => { const w = readWorld(); delete w.terminals[`guest-${name}`]; fs.writeFileSync(world, JSON.stringify(w)); };
   return { dir, home, repo, call, task, save, spawn, guest, leave };
 }
+function desktopModels(name) {
+  const f = gapFixture(name), config = path.join(f.home, 'config'), request = path.join(f.dir, 'request.json');
+  const file = path.join(config, 'crew-dispatch.json'), homeFlags = ['--home', f.home, '--json'];
+  const put = text => { fs.mkdirSync(config, { recursive: true }); fs.writeFileSync(file, typeof text === 'string' ? text : JSON.stringify(text)); };
+  const invoke = (args, value, env) => {
+    if (value !== undefined) fs.writeFileSync(request, JSON.stringify(value));
+    const result = f.call(['config', 'dispatch', ...args, ...homeFlags, ...(value === undefined ? [] : ['--input', request])], env);
+    assert.equal(result.err, '', result.err);
+    return { ...result, json: JSON.parse(result.stdout) };
+  };
+  return { ...f, config, file, put, invoke, homeFlags };
+}
+gapTests['models-desktop-dispatch'] = () => {
+  const f = desktopModels('desktop-models'), account = 'fixture-user@example.test', env = { CREW_CLAUDE_ACCOUNTS: account };
+  const noHome = f.call(['config', 'dispatch', '--capabilities', '--json']);
+  assert.equal(JSON.parse(noHome.stdout).capability, 'dispatch');
+  const missing = f.invoke(['read']);
+  assert.equal(missing.json.policyVersion, 'missing'); assert.equal(missing.json.revision, null);
+  assert.equal(fs.existsSync(f.config), false);
+  const bad = f.invoke(['apply'], { expect: null, changes: [{ op: 'set-list', list: { profiles: [{ harness: 'bogus' }] } }] });
+  assert.equal(bad.json.error.code, 'invalid-change'); assert.equal(fs.existsSync(f.config), false);
+  const normal = { op: 'set-list', scope: {}, list: { profiles: [{ harness: 'a1', model: 'openai-codex/gpt-6.2-sol' }] } };
+  const created = f.invoke(['apply'], { expect: null, changes: [normal] });
+  assert.equal(created.code, 0, created.out); assert.equal(f.invoke(['read']).json.policyVersion, 1);
+  const restoredMissing = f.invoke(['restore'], { expect: created.json.revision, backup: created.json.backup });
+  assert.equal(restoredMissing.code, 0, restoredMissing.out); assert.equal(restoredMissing.json.revision, null); assert.equal(fs.existsSync(f.file), false);
+  const original = ` {"default":[{"harness":"claude","model":"sonnet","account":"${account}","hand":1234567890123456789}],"rules":[{"when":"For ${account}","use":"pi"}],"unknown":{"integer":9007199254740993123,"note":"${account}"}}\r\n`;
+  f.put(original);
+  const read = f.invoke(['read'], undefined, env);
+  assert.equal(read.code, 0, read.out); assert.equal(read.json.policyVersion, 'legacy');
+  assert.ok(!read.out.includes(account) && !read.out.includes('fixture-user') && !read.out.includes('unknown"'));
+  const saved = read.json.policy.global.default.profiles[0], ref = saved.accountRef;
+  assert.match(ref, /^acct_[a-f0-9]+$/);
+  assert.equal(read.json.policy.global.rules[0].when, 'For [private]');
+  const changes = [
+    { ...normal, list: { profiles: [{ ...saved, floor: 42 }, ...normal.list.profiles] } },
+    { ...normal, scope: { level: 'hard', project: 'demo', role: 'ship' } },
+    { op: 'create-coordinator', accountRef: ref, default: normal.list },
+    { op: 'set-rule', number: 2, rule: { when: 'Independent rule', use: normal.list } },
+    { op: 'set-coordinator-launch', value: { preferred: { harness: 'claude', model: 'sonnet', accountRef: ref }, backups: [] } },
+  ];
+  const preview = f.invoke(['preview'], { changes }, env);
+  assert.equal(preview.code, 0, preview.out); assert.equal(preview.json.revision, read.json.revision);
+  assert.equal(preview.json.policy.global.default.profiles[0].floor, 42);
+  assert.equal(preview.json.policy.coordinators[0].accountRef, ref);
+  assert.equal(preview.json.policy.global.levels.hard.projects.demo.roles.ship.profiles[0].harness, 'a1');
+  assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+  const foreign = desktopModels('foreign-ref');
+  assert.equal(foreign.invoke(['preview'], { changes: [changes.at(-1)] }, env).json.error.code, 'unknown-account-ref');
+  const lock = path.join(f.config, 'crew-dispatch.lock'); fs.writeFileSync(lock, 'legacy');
+  assert.equal(f.invoke(['apply'], { expect: preview.json.revision, changes }, env).json.error.code, 'dispatch-busy');
+  fs.unlinkSync(lock);
+  const applied = f.invoke(['apply'], { expect: preview.json.revision, changes }, env);
+  assert.equal(applied.code, 0, applied.out);
+  const text = fs.readFileSync(f.file, 'utf8');
+  for (const n of ['1234567890123456789', '9007199254740993123', account]) assert.ok(text.includes(n));
+  assert.deepEqual(f.invoke(['read'], undefined, env).json.policy, preview.json.policy);
+  const cleared = f.invoke(['preview'], { changes: [{ ...changes[1], list: null }] }, env);
+  assert.equal(cleared.code, 0, cleared.out); assert.equal(cleared.json.policy.global.levels.hard, undefined);
+  const historical = f.invoke(['read', '--backup', applied.json.backup], undefined, env);
+  assert.equal(historical.json.historical, true); assert.deepEqual(historical.json.policy, read.json.policy);
+  const stale = f.invoke(['restore'], { expect: preview.json.revision, backup: applied.json.backup });
+  assert.equal(stale.json.error.code, 'stale-revision'); assert.equal(fs.readFileSync(f.file, 'utf8'), text);
+  const restore = f.invoke(['restore'], { expect: applied.json.revision, backup: applied.json.backup });
+  assert.equal(restore.code, 0, restore.out); assert.equal(fs.readFileSync(f.file, 'utf8'), original);
+  f.put('{"policyVersion":2}'); assert.equal(f.invoke(['read']).json.error.code, 'unsupported-policy');
+  f.put(`{"default":"pi","bad":"${'x'.repeat(262144)}"}`); assert.equal(f.invoke(['read']).json.error.code, 'limit-exceeded');
+  fs.writeFileSync(path.join(f.dir, 'request.json'), '{"changes":[],"changes":[]}');
+  f.put(original);
+  const duplicate = f.call(['config', 'dispatch', 'preview', ...f.homeFlags, '--input', path.join(f.dir, 'request.json')]);
+  assert.equal(JSON.parse(duplicate.stdout).error.code, 'invalid-input');
+  const malformedHome = f.call(['config', 'dispatch', 'read', '--home', path.join(f.dir, 'missing'), '--json']);
+  assert.equal(JSON.parse(malformedHome.stdout).error.code, 'home-not-found');
+};
+
+function fakeModelAgent(dir, name, body) {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  return file;
+}
+gapTests['models-desktop-catalog'] = () => {
+  const f = desktopModels('model-catalog'), bin = path.join(f.dir, 'fake agents'), log = path.join(f.dir, 'calls');
+  const account = 'sample-login@example.test', other = 'sample-login@example.invalid';
+  const env = { CREW_AGENT_PATH: bin, CREW_CLAUDE_ACCOUNTS: `${account},${other}` };
+  const script = name => `printf '%s\\n' "$*" >> ${shq(bashPath(log))}; [ "$1" = --list-models ] || exit 81; ${name}`;
+  fakeModelAgent(bin, 'a1', script("printf '%s\\n' 'custom-vendor/extra-model'"));
+  fakeModelAgent(bin, 'pi', script("printf '%s\\n' 'provider  model    context  max-out  thinking images' 'custom-vendor  pi-model  128K  16K  yes no'"));
+  f.put({ default: [{ harness: 'pi', model: 'custom-vendor/saved-model', account: undefined }, { harness: 'claude', model: 'sonnet', account }] });
+  const passive = f.invoke(['catalog'], undefined, env);
+  assert.equal(passive.code, 0, passive.out); assert.equal(fs.existsSync(log), false);
+  assert.ok(passive.json.models.some(m => m.saved && m.model === 'saved-model'));
+  assert.ok(passive.json.accounts.every(a => a.label.includes('@') && a.source === 'local-inventory'));
+  const evidence = path.join(f.dir, 'evidence.json'), observedAt = new Date().toISOString();
+  fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol', observedAt, status: 'ok', remaining: 34 }] }));
+  const refreshed = f.invoke(['catalog', '--refresh', '--evidence-file', evidence], undefined, env);
+  assert.equal(refreshed.code, 0, refreshed.out); assert.deepEqual(refreshed.json.refresh, { a1: 'refreshed', pi: 'refreshed' });
+  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split(/\r?\n/), ['--list-models', '--list-models']);
+  assert.ok(refreshed.json.models.some(m => m.source === 'harness-list' && m.model === 'pi-model' && m.coordinator === 'coordination-unverified'));
+  assert.equal(refreshed.json.quota[0].remaining, 34);
+  fakeModelAgent(bin, 'a1', script('exit 9'));
+  const failed = f.invoke(['catalog', '--refresh'], undefined, env);
+  assert.equal(failed.code, 0, failed.out); assert.equal(failed.json.refresh.a1, 'unavailable');
+  assert.ok(failed.json.models.some(m => m.saved && m.model === 'saved-model'));
+  assert.ok(failed.json.models.some(m => m.model === 'extra-model'));
+  const count = fs.readFileSync(log, 'utf8');
+  const cached = f.invoke(['catalog'], undefined, env); assert.equal(cached.json.quota[0].observedAt, observedAt);
+  assert.equal(fs.readFileSync(log, 'utf8'), count);
+  const launcher = fakeModelAgent(path.join(f.dir, 'switcher'), 'claude-as.sh', 'exit 9');
+  const migration = path.join(f.dir, 'imported');
+  fs.writeFileSync(path.join(path.dirname(launcher), 'session-dir.js'), `require('node:fs').writeFileSync(${JSON.stringify(migration)}, 'unsafe inventory');`);
+  const accountsDir = path.join(fakeUser, '.claude', 'account-switcher', 'accounts');
+  fs.mkdirSync(accountsDir, { recursive: true }); fs.writeFileSync(path.join(accountsDir, `${account}.json`), 'Not opened or parsed by Crew');
+  const passiveStore = f.invoke(['catalog'], undefined, { ...env, CREW_CLAUDE_ACCOUNTS: undefined, CREW_CLAUDE_LAUNCHER: launcher });
+  assert.equal(passiveStore.json.accounts[0].source, 'switcher');
+  assert.equal(passiveStore.json.accounts[0].label, 'sample-login');
+  assert.equal(fs.existsSync(migration), false, 'Do not invoke the switcher list, which can import legacy credentials');
+};
+
+gapTests['models-desktop-launch'] = () => {
+  const f = desktopModels('coordinator-launch'), owner = 'owner-coordinator-launch', terminal = 'new-coordinator';
+  const bin = path.join(f.dir, 'fake agents'), output = path.join(f.dir, 'launch.log');
+  const launcher = fakeModelAgent(path.join(f.dir, 'switcher'), 'claude-as.sh', `# account-switcher-launch-protocol: 1 (--command executable -- literal arguments)\nprintf '%s\\n' "$@" > ${shq(bashPath(output))}`);
+  for (const name of ['a1', 'claude']) fakeModelAgent(bin, name, `printf '%s\\n' "$@" > ${shq(bashPath(output))}`);
+  const account = 'exact-login@example.test', unapproved = 'unapproved-login@example.test';
+  const env = { CREW_AGENT_PATH: bin, CREW_CLAUDE_LAUNCHER: launcher, CREW_CLAUDE_ACCOUNTS: `${account},${unapproved}` };
+  const api = (action, extra = {}) => {
+    const r = f.call(['coordinator', action, ...f.homeFlags], { ...env, ...extra });
+    assert.equal(r.code, 0, r.out); return JSON.parse(r.stdout);
+  };
+  const start = (rev, intent = ['--new']) => crew(['coordinator', 'launch', '--home', f.home, '--expect', rev, ...intent], { cwd: f.home, terminal, env });
+  assert.equal(api('plan').mode, 'legacy');
+  assert.match(start('f'.repeat(64)).err, /^legacy-launch:/); assert.equal(fs.existsSync(output), false);
+  const a1 = { harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol' }, auto = { harness: 'claude', model: 'sonnet', accountRef: 'auto' };
+  const save = coordinatorLaunch => f.put({ policyVersion: 1, default: 'pi', coordinatorLaunch });
+  const w = readWorld(); w.terminals[terminal] = { address: terminal, state: 'live', status: { app: 'bash', state: 'idle' } }; fs.writeFileSync(world, JSON.stringify(w));
+  setTerminal(owner, { status: { app: 'claude-code', state: 'idle' }, labels: { 'custom.claude.session': 'fixture', 'custom.claude.at': String(Date.now()), 'custom.claude.email': account, 'custom.claude.state': 'ok' } });
+  save({ preferred: auto, backups: [a1], effort: 'high' });
+  const inspectResult = api('inspect'); assert.equal(inspectResult.running.harness, 'claude');
+  assert.equal(inspectResult.running.model, null); assert.equal(inspectResult.running.effort, null);
+  assert.match(inspectResult.running.accountRef, /^acct_/);
+  const live = api('plan'); assert.equal(live.next, 0);
+  assert.equal(live.candidates[0].accountRef, inspectResult.running.accountRef);
+  assert.ok(!JSON.stringify(live).includes(account) && !JSON.stringify(live).includes(unapproved));
+  assert.match(start(live.revision).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
+  setTerminal(owner, { state: 'finished' });
+  const stopped = api('plan'); assert.equal(stopped.candidates[0].reason, 'claude-login-unverified'); assert.equal(stopped.next, 1);
+  assert.match(start('f'.repeat(64)).err, /^stale-revision:/);
+  assert.match(start(stopped.revision, ['--resume', 'specific-session']).err, /^resume-unverified:/);
+  assert.equal(fs.existsSync(output), false);
+  // The initial owner read is inactive; the guarded admission must see the owner that arrived meanwhile.
+  setTerminal(owner, { state: 'finished', steps: [{ state: 'finished' }, { state: 'live' }] });
+  assert.match(start(stopped.revision).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
+  const previous = fs.readFileSync(f.file, 'utf8');
+  setTerminal(owner, { state: 'finished', steps: [{ state: 'finished' }, { writeOnGet: { file: f.file, text: previous + '\n' } }] });
+  assert.match(start(stopped.revision).err, /^stale-revision:/); assert.equal(fs.existsSync(output), false);
+  f.put(previous);
+  const launched = start(stopped.revision); assert.equal(launched.code, 0, launched.out);
+  assert.deepEqual(fs.readFileSync(output, 'utf8').trim().split(/\r?\n/), ['--provider', 'openai-codex', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+  fs.unlinkSync(output);
+  const evidence = path.join(f.dir, 'exhaustion.json');
+  fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ ...a1, observedAt: new Date().toISOString(), status: 'exhausted', remaining: 0 }] }));
+  assert.equal(f.invoke(['catalog', '--refresh', '--evidence-file', evidence], undefined, env).code, 0);
+  const blocked = api('plan'); assert.equal(blocked.candidates[1].reason, 'exhausted'); assert.equal(blocked.blocked.action, 'pick-account');
+  assert.match(start(blocked.revision).err, /^claude-login-unverified: Sign in to Claude again or pick an exact saved account/);
+  assert.equal(fs.existsSync(output), true, 'Only the catalog executed the fake a1 list command'); fs.unlinkSync(output);
+  save({ preferred: { ...auto, accountRef: account }, effort: 'medium' });
+  const pinned = api('plan'), pin = start(pinned.revision);
+  assert.equal(pin.code, 0, pin.out);
+  const args = fs.readFileSync(output, 'utf8').trim().split(/\r?\n/);
+  assert.deepEqual(args.slice(0, 3), ['--as', account, '--command']);
+  assert.deepEqual(args.slice(4), ['--', '--model', 'sonnet', '--effort', 'medium']);
+  assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
+  const ownerFile = path.join(f.home, 'owner.json');
+  fakeModelAgent(bin, 'a1', `cd "$PWD" && ${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(here, 'crew.mjs')))} start`);
+  save({ preferred: a1, effort: 'low' });
+  fs.rmSync(path.join(f.config, 'crew-model-catalog.json'));
+  const claim = start(api('plan').revision);
+  assert.equal(claim.code, 0, claim.out); assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).terminal, terminal);
+  assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
+};
+
 gapTests['fixture-task-publication'] = () => {
   const f = gapFixture('fixture-task-publication'), task = f.spawn('visible', ['--agent', 'pi']);
   const file = path.join(f.home, 'tasks', task.id, 'task.json'), write = fs.writeFileSync;
@@ -5206,6 +5390,7 @@ gapTests['models-windows-acl'] = async () => {
   if (!WINDOWS) return;
 
   const dir = path.join(root, 'windows-dispatch-acl'), config = path.join(dir, 'config'), file = path.join(config, 'crew-dispatch.json');
+  assert.equal(crew(['init', dir]).code, 0);
   fs.mkdirSync(config, { recursive: true }); fs.writeFileSync(file, '{"default":"pi"}\n');
   const h = { dir }, original = previewDispatchMigration(h);
   const { backup, revision } = migrateDispatch(h, { expect: original.revision });
@@ -5222,11 +5407,16 @@ ${add ? '$a.AddAccessRule($r)' : '$a.RemoveAccessRuleSpecific($r)'}
       { encoding: 'utf8', env: { ...process.env, ACL_FIXTURE_DIR: location, ACL_FIXTURE_SIDS: sids.join(',') }, timeout: 20000 });
     assert.equal(result.status, 0, result.stderr);
   };
+  const request = path.join(dir, 'restore.json');
+  fs.writeFileSync(request, JSON.stringify({ expect: revision, backup }));
+  const restore = () => crew(['config', 'dispatch', 'restore', '--input', request, '--home', dir, '--json'], { cwd: dir });
   amend([admin, system, other]);
   assert.throws(() => migrateDispatch(h, { expect: revision, restore: backup }), /Cannot verify private Windows/);
+  const denied = restore(); assert.equal(JSON.parse(denied.stdout).error.code, 'invalid-backup');
   assert.equal(previewDispatchMigration(h).revision, revision);
   amend([other], false);
-  assert.equal(migrateDispatch(h, { expect: revision, restore: backup }).revision, original.revision, 'Extra trusted native ACL entries do not prevent restore');
+  const restored = restore(); assert.equal(restored.code, 0, restored.out);
+  assert.equal(JSON.parse(restored.stdout).revision, original.revision, 'Extra trusted native ACL entries do not prevent restore');
 };
 
 gapTests.chain = () => {

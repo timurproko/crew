@@ -529,6 +529,19 @@ and effective shared-quota preference for unflagged relaunch, quota handover and
 renewal; explicit reselection uses today's policy. Legacy files still work without a write.
 See [Crew model policy format, migration and restore](docs/model-policy.md).
 
+### Models settings and coordinator launch
+
+`crew config dispatch --capabilities --json` advertises the v1 local Models contract.
+An explicit existing Crew home can be read, edited with typed revision-checked changes,
+and restored from a private backup. Passive catalog reads do not refresh logins or call
+models; explicit refresh discovers local A1 and Pi models without erasing saved choices.
+
+`crew coordinator inspect` and `plan` separate live evidence from the next saved choice.
+Without `coordinatorLaunch`, Start Crew keeps its existing profile and arguments. Managed
+launch is an explicit action inside a Core terminal: it rechecks the owner and revision and
+tries only the chosen profile. Claude Auto never starts under an unverified login. Changes
+never restart a coordinator or switch any worker. See [commands, JSON and Herdr wiring](docs/models-contract.md).
+
 ### Policy/content refusals need a person
 
 A policy/content refusal is **not** a transient network error. For a current stopped
@@ -1056,8 +1069,9 @@ Every failed group and its first error/assertion text appear in the final suite 
 selfrepair refusal, independently of later passing output. Custom `CREW_SELFTEST` commands
 without that journal retain their output diagnostics.
 
-Only the tool's own `crew.mjs`, `crew.test.mjs`, `README.md`, and files inside its `bin/`
-and `docs/` may change, with the allowlist relative to the repository root. Repository
+Only the tool's own `crew.mjs`, `crew.test.mjs`, `required-ci.mjs`, `required-ci.test.mjs`,
+`auto-fix.mjs`, `models-contract.mjs`, `README.md`, and files inside its `bin/` and `docs/`
+may change, with the allowlist relative to the repository root. Repository
 infrastructure such as `.github/`, root agent instructions, package metadata, scripts,
 licence, ignore and attribute files, and `openspec/` is excluded. The root `README.md`
 is the tool's README and is included.
