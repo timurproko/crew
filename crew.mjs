@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { evaluateRequiredCi } from './required-ci.mjs';
 import { reviewFindings, fixPacket } from './auto-fix.mjs';
+import { createModelCommands, DISPATCH_WORD as WORD } from './models-contract.mjs';
 
 export const VERSION = '0.12.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -270,6 +271,7 @@ function validateRegistry(dir, config) {
 
 const WORKER_SPACE_MODES = ['combined', 'per-project'];
 function cmdConfig(args) {
+  if (args[0] === 'dispatch') return modelCommands.dispatch(args.slice(1));
   if (args[0] === 'dispatch-migration') return cmdDispatchMigration(args.slice(1));
   if (args[0] === 'context-limit') {
     const value = args[1];
@@ -876,7 +878,7 @@ function detectCoordinatorIdentity(owner, { env = process.env, core, time = Date
   if (['claude', 'claude-code'].includes(app)) result.harness = 'claude';
   const fresh = at => Number.isFinite(at) && time - at <= 60000 && at <= time + 5000;
   const reports = [], labels = seen.t?.labels ?? {}, labelAt = Number(labels['custom.claude.at']);
-  if (seen.state === 'live' && labels['custom.claude.session'] && fresh(labelAt)) {
+  if (labels['custom.claude.session'] && fresh(labelAt)) {
     const state = labels['custom.claude.state'], account = accountEmail(labels['custom.claude.email']);
     reports.push({ at: labelAt, account: ['ok', 'mismatch'].includes(state) ? account : null,
       source: 'owner-terminal', reason: state === 'switching' ? 'account switch is in progress' : 'owner terminal has no verified Claude account' });
@@ -1435,11 +1437,14 @@ function cmdStart() {
       return;
     }
   }
-  const { owner, live, unknown } = ownerState(h);
-  if (owner && unknown && owner.terminal !== mine) refuse(`${CORE_SILENT} the owner terminal ${owner.terminal}, so crew home ${slash(h.dir)} was not taken over. Try again.`, 4);
-  if (owner && live && owner.terminal !== mine) refuse(ownershipRefusal(h, owner, 'take ownership of this home'), 3);
-  const nextOwner = { terminal: mine, since: now(), previous: owner && owner.terminal !== mine ? owner.terminal : undefined };
-  writeJson(h.owner, { ...nextOwner, coordinator: coordinatorIdentity(nextOwner) });
+  withCoordinatorAdmission(h, () => {
+    checkCoordinatorReservation(h, mine);
+    const { owner, live, unknown } = ownerState(h);
+    if (owner && unknown && owner.terminal !== mine) refuse(`${CORE_SILENT} the owner terminal ${owner.terminal}, so crew home ${slash(h.dir)} was not taken over. Try again.`, 4);
+    if (owner && live && owner.terminal !== mine) refuse(ownershipRefusal(h, owner, 'take ownership of this home'), 3);
+    const nextOwner = { terminal: mine, since: now(), previous: owner && owner.terminal !== mine ? owner.terminal : undefined };
+    writeJson(h.owner, { ...nextOwner, coordinator: coordinatorIdentity(nextOwner) });
+  });
   // The rules file belongs to the tool: a newer crew may have changed what a coordinator does.
   const rules = path.join(h.coordinator, 'AGENTS.md');
   if (fs.existsSync(rules) && fs.readFileSync(rules, 'utf8') !== COORDINATOR_RULES) {
@@ -1567,7 +1572,6 @@ function workerLaunch(agent, instruction, pick, env = process.env) {
 // quota is used up or whose login is gone are passed over; when a running worker stops on a
 // limit or a lost login, `crew wait` hands its task to the next one (see relaunch). Work
 // stops only when nobody in the chain can take it, and then crew says why for each.
-const WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,119}$/;
 const QUOTA_FAMILY = { 'openai-codex': 'codex', openai: 'codex', 'github-copilot': 'copilot', anthropic: 'claude', xai: 'grok', zai: 'zai' };
 const ROLES = ['scout', 'ship', 'review', 'fix'];
 const PICK_FLAGS = ['agent', 'model', 'effort', 'account', 'rule', 'level', 'pick'];
@@ -1759,13 +1763,13 @@ function normalizeDispatch(raw, file) {
 function coordinatorLaunchPolicy(raw, fail) {
   const where = 'coordinatorLaunch';
   if (!policyObject(raw)) fail(where, 'must be an object');
-  const checkChoice = (value, at, preferred) => {
+  const checkChoice = (value, at) => {
     if (!policyObject(value) || typeof value.harness !== 'string' || !Object.hasOwn(AGENTS, value.harness)) fail(at, 'must name a1, pi or claude');
     const { harness, provider, model, accountRef } = value;
     if (typeof model !== 'string' || !WORD.test(model)) fail(`${at}.model`, 'must name a model');
     if (harness === 'claude') {
       if (provider !== undefined) fail(`${at}.provider`, 'is implicit for Claude');
-      if (typeof accountRef !== 'string' || !ACCOUNT.test(accountRef) || (!preferred && accountRef === 'auto')) fail(`${at}.accountRef`, 'must name an exact Claude login (only the preferred choice accepts auto)');
+      if (typeof accountRef !== 'string' || !ACCOUNT.test(accountRef)) fail(`${at}.accountRef`, 'must name a Claude account or a saved legacy Auto choice');
       return { harness, model, accountRef };
     }
     if (accountRef !== undefined) fail(`${at}.accountRef`, 'is only supported by Claude');
@@ -1773,29 +1777,21 @@ function coordinatorLaunchPolicy(raw, fail) {
     return { harness, provider, model };
   };
   if (raw.backups !== undefined && !Array.isArray(raw.backups)) fail(`${where}.backups`, 'must be an ordered array');
-  const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`, false));
-  const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`, true);
+  const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`));
+  const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`);
   if (preferred === 'auto' && !backups.length) fail(`${where}.backups`, 'must contain a choice when preferred is auto');
   const effort = raw.effort === undefined || raw.effort === 'auto' ? null : raw.effort;
   if (raw.effort === null || (effort !== null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) fail(`${where}.effort`, 'must be a supported effort or auto');
   return { preferred, backups, effort };
 }
 
-// A passive resolution; verified current identity is optional, never discovered here.
-// A missing accountRef on a resolved Claude row means ordinary unpinned launch,
-// not an invitation to expand saved accounts. Entitlement and launch are separate.
-export function resolveCoordinatorLaunch(config, identity = null) {
+// Retain saved rows in order, even a legacy Claude account Auto row that cannot launch.
+export function resolveCoordinatorLaunch(config) {
   const policy = config.coordinatorLaunch;
   if (!policy) return { mode: 'legacy', candidates: [] };
   const { preferred, backups, effort } = policy;
-  const current = identity?.harness === 'claude' && identity.status === 'known' ? accountEmail(identity.account) : null;
-  let first = preferred === 'auto' ? [] : [preferred];
-  if (preferred !== 'auto' && preferred.harness === 'claude' && preferred.accountRef === 'auto') {
-    const { accountRef: ignored, ...choice } = preferred;
-    first = [current ? { ...choice, accountRef: current } : choice];
-  }
   const seen = new Set(), candidates = [];
-  for (const choice of [...first, ...backups]) {
+  for (const choice of preferred === 'auto' ? backups : [preferred, ...backups]) {
     const key = JSON.stringify([choice.harness, choice.provider, choice.model, choice.accountRef?.toLowerCase()]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1973,17 +1969,104 @@ function dispatchDir(dir) {
   }
   return stat;
 }
-function dispatchBytes(file) {
+const DISPATCH_LIMIT = 256 * 1024;
+function dispatchBytes(file, limit = Infinity, links = 1n) {
   const before = fs.lstatSync(file, { bigint: true });
-  if (!before.isFile() || before.nlink !== 1n) refuse('Dispatch storage must be an ordinary file without links.');
+  if (!before.isFile() || before.nlink !== links) refuse('Dispatch storage must be an ordinary file without unexpected links.');
+  if (before.size > limit) localSettingRefuse('limit-exceeded', 'The model policy or input exceeds its byte limit.');
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
-    if (!sameDispatchStat(before, fs.fstatSync(fd, { bigint: true }))) refuse('Dispatch file changed while opening; preview again.');
-    const bytes = fs.readFileSync(fd), after = fs.lstatSync(file, { bigint: true });
-    if (!sameDispatchStat(before, after)) refuse('Dispatch file changed while reading; preview again.');
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (opened.nlink !== links || !sameDispatchStat(before, opened)) refuse('Dispatch file changed while opening; preview again.');
+    const bytes = Number.isFinite(limit) ? readBounded(fd, limit) : fs.readFileSync(fd), after = fs.lstatSync(file, { bigint: true });
+    if (after.nlink !== links || !sameDispatchStat(before, after)) refuse('Dispatch file changed while reading; preview again.');
     return { bytes, stat: after, revision: dispatchRevision(bytes) };
   } finally { fs.closeSync(fd); }
 }
+
+function readBounded(fd, limit) {
+  const buffer = Buffer.alloc(limit + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+    if (!count) break;
+    length += count;
+  }
+  if (length > limit) localSettingRefuse('limit-exceeded', 'The model policy or input exceeds its byte limit.');
+  return buffer.subarray(0, length);
+}
+function dispatchSource(file, limit, checkInitial = false) {
+  try {
+    if (checkInitial) {
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (stat.isFile() && stat.nlink === 2n) return interruptedDispatchCreation(file, limit, stat);
+    }
+    return dispatchBytes(file, limit);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // Only absence of the destination is missing; a disappearing stage is not.
+    try { fs.lstatSync(file); } catch (statError) {
+      if (statError.code === 'ENOENT') return { bytes: Buffer.alloc(0), stat: null, revision: null };
+      throw statError;
+    }
+    throw error;
+  }
+}
+
+// Creation uses link (no overwrite) followed by unlink. If a process died in
+// between, only the matching private initial-backup stage can be the second
+// name. Both links must be accounted for; arbitrary hard links still refuse.
+const DISPATCH_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const ABSENT_DISPATCH_HASH = dispatchRevision(Buffer.alloc(0));
+function* dispatchEntries(dir, limit) {
+  const handle = fs.opendirSync(dir);
+  try {
+    for (let i = 0; i < limit; i++) {
+      const entry = handle.readSync();
+      if (!entry) return;
+      yield entry;
+    }
+  } finally { handle.closeSync(); }
+}
+function interruptedDispatchCreation(file, limit, stat) {
+  const dir = path.dirname(file), parent = dispatchDir(dir);
+  if (stat.ino !== 0n) for (const entry of dispatchEntries(dir, 4096)) {
+    const id = entry.name.slice('.crew-dispatch-'.length), suffix = `-${ABSENT_DISPATCH_HASH}`;
+    if (!entry.isDirectory() || !entry.name.startsWith('.crew-dispatch-') || !id.endsWith(suffix) || !DISPATCH_UUID.test(id.slice(0, -suffix.length))) continue;
+    const location = path.join(dir, entry.name);
+    try {
+      const before = dispatchDir(location);
+      for (const item of dispatchEntries(location, 64)) {
+        if (!item.isFile() || !item.name.endsWith('.tmp') || !DISPATCH_UUID.test(item.name.slice(0, -4))) continue;
+        const stage = path.join(location, item.name), link = fs.lstatSync(stage, { bigint: true });
+        if (!sameDispatchEntry(stat, link) || link.nlink !== 2n) continue;
+        privateDispatchDir(location);
+        if (dispatchBytes(path.join(location, 'original.json'), limit).revision !== ABSENT_DISPATCH_HASH) break;
+        const source = dispatchBytes(file, limit, 2n), final = fs.lstatSync(stage, { bigint: true });
+        if (final.isFile() && final.nlink === 2n && sameDispatchEntry(stat, source.stat) && sameDispatchStat(source.stat, final) &&
+            sameDispatchEntry(parent, dispatchDir(dir)) && sameDispatchEntry(before, dispatchDir(location))) {
+          return { ...source, initial: { id, stage, directory: before, parent } };
+        }
+      }
+    } catch { /* No recovery without the complete private backup and same-file proof. */ }
+  }
+  // A concurrent healthy publisher may have already dropped the stage link.
+  return dispatchBytes(file, limit);
+}
+function settleDispatchCreation(file, limit, source) {
+  const { stage, directory, parent } = source.initial;
+  const current = fs.lstatSync(file, { bigint: true });
+  const linked = fs.lstatSync(stage, { bigint: true });
+  if (current.nlink !== 2n || !current.isFile() || !linked.isFile() || linked.nlink !== 2n || !sameDispatchStat(source.stat, current) || !sameDispatchStat(current, linked) ||
+      !sameDispatchEntry(parent, dispatchDir(path.dirname(file))) || !sameDispatchEntry(directory, dispatchDir(path.dirname(stage)))) {
+    localSettingRefuse('stale-revision', 'Dispatch creation evidence changed; preview again. No file was replaced.');
+  }
+  fs.unlinkSync(stage); // Only the duplicate private name, never the active file.
+  const settled = dispatchBytes(file, limit);
+  if (settled.revision !== source.revision || !sameDispatchEntry(settled.stat, source.stat)) localSettingRefuse('stale-revision', 'Dispatch changed during recovery; preview again.');
+  return settled;
+}
+const sameDispatchSource = (a, b) => a.revision === b.revision && (a.stat && b.stat ? sameDispatchStat(a.stat, b.stat) : a.stat === b.stat);
 
 // Use well-known SIDs, not localized group names or a particular owner/ACE
 // count. Elevated Windows processes can create Administrators-owned objects.
@@ -2051,34 +2134,48 @@ export function previewDispatchMigration(h) {
 // Called after the command has checked authority for its explicit home. The
 // lock serializes cooperating writers. The final stat+byte check cannot make
 // rename a CAS against an external editor that does not take this lock.
-export function migrateDispatch(h, { expect, restore } = {}) {
-  if (typeof expect !== 'string' || !DISPATCH_REV.test(expect)) refuse('An expected revision from dispatch-migration preview is required.');
+export function migrateDispatch(h, { expect, restore, transform, desktop = false, guardHome } = {}) {
+  if (!(desktop && expect === null) && (typeof expect !== 'string' || !DISPATCH_REV.test(expect))) refuse('An expected revision from dispatch-migration preview is required.');
   if (restore !== undefined && (typeof restore !== 'string' || !DISPATCH_BACKUP.test(restore))) refuse('Use the backup ID returned by dispatch-migration apply or restore.');
   const file = dispatchFile(h), dir = path.dirname(file);
-  const backupPath = id => path.join(dir, `.crew-dispatch-${id}`);
+  const backupPath = id => dispatchBackupPath(h, id);
+  const limit = desktop ? DISPATCH_LIMIT : Infinity;
+  const validate = source => source.revision === null ? null : validateDispatchPolicy(source.bytes, file);
+  const stale = () => localSettingRefuse('stale-revision', 'Stale dispatch revision; preview again. No file was replaced.');
   let backup, phase = 'reading dispatch';
   try {
+    guardHome?.();
+    if (desktop && expect === null && transform) {
+      try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
     const directory = dispatchDir(dir);
     return withOwnedProcessLock(path.join(dir, 'crew-dispatch.lock'), () => {
-      const recheckDir = () => { if (!sameDispatchEntry(directory, dispatchDir(dir))) refuse('Dispatch config directory changed; preview again.'); };
+      const recheckDir = () => {
+        guardHome?.();
+        if (!sameDispatchEntry(directory, dispatchDir(dir))) refuse('Dispatch config directory changed; preview again.');
+      };
       recheckDir();
-      const source = dispatchBytes(file);
-      if (source.revision !== expect) refuse('Stale dispatch revision; preview again. No file was replaced.');
-      const { modern, text, raw } = validateDispatchPolicy(source.bytes, file);
+      let source = desktop ? dispatchSource(file, limit, true) : dispatchBytes(file);
+      if (source.revision !== expect) stale();
+      const document = validate(source);
       let target;
       if (restore !== undefined) {
-        const location = backupPath(restore);
-        privateDispatchDir(location);
-        target = dispatchBytes(path.join(location, 'original.json')).bytes;
-        if (dispatchRevision(target) !== restore.slice(-64)) refuse('Dispatch backup failed byte verification; nothing was replaced.');
+        phase = 'reading backup';
+        target = readDispatchBackup(h, restore, limit).bytes;
+      } else if (transform) {
+        target = transform(document);
       } else {
-        if (modern) refuse('Dispatch policy is already version 1.');
-        const end = text.lastIndexOf('}');
-        target = Buffer.from(`${text.slice(0, end)}${Object.keys(raw).length ? ',' : ''}\n  "policyVersion": 1,\n  "levels": { "hard": {}, "simple": {}, "on-demand": {} }\n${text.slice(end)}`, 'utf8');
+        target = convertedDispatch(document);
       }
-      validateDispatchPolicy(target, file);
+      if (target.length > limit) localSettingRefuse('limit-exceeded', 'The resulting model policy is too large.');
+      if (target.length || !desktop) validateDispatchPolicy(target, file);
+      if (source.initial) {
+        recheckDir();
+        source = settleDispatchCreation(file, limit, source);
+      }
+      if (desktop && source.bytes.equals(target)) return { backup: null, revision: source.revision, changed: false };
       phase = 'saving the private backup';
-      const id = `${randomUUID()}-${source.revision}`, location = backupPath(id), backupFile = path.join(location, 'original.json');
+      const id = `${randomUUID()}-${source.revision ?? dispatchRevision(source.bytes)}`, location = backupPath(id), backupFile = path.join(location, 'original.json');
       privateDispatchDir(location, true);
       writeDispatchBytes(backupFile, source.bytes);
       if (!dispatchBytes(backupFile).bytes.equals(source.bytes)) refuse('Private dispatch backup failed byte verification.');
@@ -2086,13 +2183,19 @@ export function migrateDispatch(h, { expect, restore } = {}) {
       const replace = (bytes, guard) => {
         const stage = path.join(location, `${randomUUID()}.tmp`);
         try {
-          writeDispatchBytes(stage, bytes);
-          const staged = dispatchBytes(stage);
+          if (bytes.length) writeDispatchBytes(stage, bytes);
+          const staged = bytes.length ? dispatchBytes(stage, limit) : { stat: null, bytes };
           if (!staged.bytes.equals(bytes)) refuse('Dispatch staging file failed byte verification.');
           const deadline = Date.now() + 1000;
           for (;;) {
-            recheckDir(); guard();
-            try { fs.renameSync(stage, file); return staged.stat; }
+            recheckDir();
+            const previous = guard();
+            try {
+              if (bytes.length && !previous.stat) fs.linkSync(stage, file); // Create without replacing a racing direct edit.
+              else if (bytes.length) fs.renameSync(stage, file);
+              else fs.unlinkSync(file);
+              return staged.stat;
+            }
             catch (error) {
               if (!WINDOWS || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || Date.now() >= deadline) throw error;
               Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
@@ -2102,30 +2205,55 @@ export function migrateDispatch(h, { expect, restore } = {}) {
       };
       phase = 'replacing dispatch';
       const installed = replace(target, () => {
-        const current = dispatchBytes(file);
-        if (!sameDispatchStat(current.stat, source.stat) || current.revision !== expect) refuse('Stale dispatch revision; preview again. No file was replaced.');
+        const current = dispatchSource(file, limit);
+        if (!sameDispatchSource(current, source)) stale();
+        return current;
       });
+      const ours = current => (installed && current.stat ? sameDispatchEntry(installed, current.stat) : installed === current.stat) && current.bytes.equals(target);
       try {
-        const current = dispatchBytes(file);
-        if (!sameDispatchEntry(installed, current.stat) || !current.bytes.equals(target)) refuse('Published dispatch did not verify.');
-        validateDispatchPolicy(current.bytes, file);
+        const current = dispatchSource(file, limit);
+        if (!ours(current)) refuse('Published dispatch did not verify.');
+        validate(current);
       } catch {
         let restored = false;
         try {
-          replace(source.bytes, () => {
-            const current = dispatchBytes(file);
-            if (!sameDispatchEntry(installed, current.stat) || !current.bytes.equals(target)) refuse('A newer dispatch edit must not be overwritten.');
+          // After removal there is no entry whose identity can authorize rollback.
+          if (installed) replace(source.bytes, () => {
+            const current = dispatchSource(file, limit);
+            if (!ours(current)) refuse('A newer dispatch edit must not be overwritten.');
+            return current;
           });
-          restored = dispatchBytes(file).bytes.equals(source.bytes);
+          restored = installed && dispatchSource(file, limit).bytes.equals(source.bytes);
         } catch { /* retain the backup and report uncertainty */ }
         refuse(restored ? 'Published dispatch did not verify; original bytes restored.' : 'Published dispatch did not verify; no unverified rollback was attempted or confirmed. Inspect before restoring.');
       }
-      return { backup, revision: dispatchRevision(target) };
+      return { backup, revision: target.length ? dispatchRevision(target) : null, ...(desktop ? { changed: true } : {}) };
     }, { reentrant: false, busyMessage: 'Dispatch migration is locked by another writer; retry after it finishes.' });
   } catch (error) {
     const why = error instanceof Refusal ? error.message : `Could not finish ${phase} (${error.code ?? 'unknown error'}).`;
+    if (desktop) {
+      if (error.reason) { error.backup = backup; throw error; }
+      const code = /locked by another writer/.test(why) ? 'dispatch-busy' : phase === 'reading backup' ? 'invalid-backup'
+        : phase === 'replacing dispatch' ? 'verify-storage' : phase === 'saving the private backup' ? 'backup-failed' : 'io-error';
+      const failure = new LocalSettingRefusal(code, `Could not finish ${phase}; ${backup ? 'inspect the current revision before retrying' : 'check policy storage and retry'}.`, 4);
+      failure.backup = backup;
+      throw failure;
+    }
     refuse(`${why}${backup ? ` Private backup: ${backup}.` : ''}`, error instanceof Refusal ? error.exitCode : 2);
   }
+}
+const dispatchBackupPath = (h, id) => path.join(path.dirname(dispatchFile(h)), `.crew-dispatch-${id}`);
+function readDispatchBackup(h, id, limit) {
+  const location = dispatchBackupPath(h, id);
+  privateDispatchDir(location);
+  const backup = dispatchBytes(path.join(location, 'original.json'), limit);
+  if (backup.revision !== id.slice(-64)) refuse('Dispatch backup failed byte verification; nothing was replaced.');
+  return { ...backup, revision: backup.bytes.length ? backup.revision : null };
+}
+function convertedDispatch({ modern, text, raw }) {
+  if (modern) refuse('Dispatch policy is already version 1.');
+  const end = text.lastIndexOf('}');
+  return Buffer.from(`${text.slice(0, end)}${Object.keys(raw).length ? ',' : ''}\n  "policyVersion": 1,\n  "levels": { "hard": {}, "simple": {}, "on-demand": {} }\n${text.slice(end)}`, 'utf8');
 }
 function cmdDispatchMigration(args) {
   const [action, ...rest] = args;
@@ -5597,7 +5725,7 @@ function cmdLand(args) {
 const TOOL_ROOT = slash(path.resolve(process.env.CREW_TOOL_ROOT || HERE));
 // The tool's own folder is the repository root; infrastructure is not a repair target.
 export function repairFile(file) {
-  return ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'README.md'].includes(file) || /^(bin|docs)\/.+/.test(file);
+  return ['crew.mjs', 'crew.test.mjs', 'required-ci.mjs', 'required-ci.test.mjs', 'auto-fix.mjs', 'models-contract.mjs', 'README.md'].includes(file) || /^(bin|docs)\/.+/.test(file);
 }
 // Update and crash records. Before 0.7 they sat directly in ~/.crew; one found there is moved
 // the first time a command uses it.
@@ -5694,9 +5822,9 @@ function cmdFix(args) {
     '', '## The problem, as the coordinator saw it', problem,
     ...(crashes.length ? ['', '## Crash records from this machine (read them)', ...crashes.map(f => `- \`${slash(f)}\``)] : []),
     '', '## What to do',
-    '1. Find the cause in `crew.mjs`, `required-ci.mjs` or `auto-fix.mjs`. Say so in the report if the problem is not a defect in crew.',
+    '1. Find the cause in `crew.mjs`, `required-ci.mjs`, `auto-fix.mjs` or `models-contract.mjs`. Say so in the report if the problem is not a defect in crew.',
     '2. Add a check to `crew.test.mjs` that fails because of the defect, then make the smallest change that fixes it.',
-    '3. Change only `crew.mjs`, `crew.test.mjs`, `required-ci.mjs`, `required-ci.test.mjs`, `auto-fix.mjs`, `README.md`, or files under `bin/` and `docs/`. Repository infrastructure is out of scope.',
+    '3. Change only `crew.mjs`, `crew.test.mjs`, `required-ci.mjs`, `required-ci.test.mjs`, `auto-fix.mjs`, `models-contract.mjs`, `README.md`, or files under `bin/` and `docs/`. Repository infrastructure is out of scope.',
     '4. Run `node crew.test.mjs` and keep going until it exits 0. The fix is published only if the whole suite passes.',
     '5. Commit on this branch and stop. Do not push or open a pull request: after its checks, the coordinator opens the pull request with `crew selfrepair`. The person merges it.',
     '6. In the report give the cause, the change and the new check, each in a line or two.',
@@ -6363,7 +6491,201 @@ function copyWaiting(task) {
   return { worktree: task.worktree, since: task.copyToReturn.since ?? null, why, heldBy: holders?.length ? describeHolders(holders, task.worktree) : null, kept: kept?.text ?? null, pending, free: why === 'free' };
 }
 
-const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus, tidy: cmdTidy,
+// Models commands share the exact byte transaction and owner admission used by
+// Crew. Nothing here consults quotaFacts, which can renew saved credentials.
+function modelsHome(target) {
+  const h = localWorkerSpaceHome(target);
+  dispatchDir(h.dir);
+  const coordinator = path.join(h.dir, 'coordinator');
+  return { ...h, coordinator: fs.existsSync(coordinator) ? coordinator : h.dir, owner: path.join(h.dir, 'owner.json') };
+}
+function modelSource(h) {
+  try { dispatchDir(path.dirname(dispatchFile(h))); }
+  catch (error) {
+    if (error.code === 'ENOENT') return dispatchSource(dispatchFile(h), DISPATCH_LIMIT);
+    localSettingRefuse('invalid-storage', 'Dispatch settings must use a real local config directory.');
+  }
+  try {
+    const source = dispatchSource(dispatchFile(h), DISPATCH_LIMIT, true);
+    return { ...source, observedAt: source.stat ? new Date(Number(source.stat.mtimeNs / 1000000n)).toISOString() : null };
+  } catch (error) {
+    if (error instanceof Refusal && !error.reason) localSettingRefuse('invalid-storage', 'The dispatch policy is linked or changed while being read; reload it locally.');
+    throw error;
+  }
+}
+function modelInput(file) {
+  const bytes = file === '-' ? readBounded(0, DISPATCH_LIMIT) : dispatchBytes(path.resolve(file), DISPATCH_LIMIT).bytes;
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const value = JSON.parse(text);
+  rejectDuplicateDispatchKeys(text, () => localSettingRefuse('invalid-input', 'Duplicate keys in the request are not allowed.'));
+  return value;
+}
+function modelInventory() {
+  const observedAt = now(), launcher = claudeLauncher(process.env);
+  if (process.env.CREW_CLAUDE_ACCOUNTS !== undefined) return claudeAccounts().slice(0, 256).map(account => ({ account, source: 'local-inventory', status: 'saved', observedAt }));
+  if (!fs.existsSync(launcher)) return [];
+  // The switcher's `list` can import old credential stores. Inventory the
+  // documented modern account filenames only; never open a credential file.
+  const location = path.join(os.homedir(), '.claude', 'account-switcher', 'accounts');
+  const rows = [];
+  let directory;
+  try {
+    dispatchDir(location);
+    directory = fs.opendirSync(location);
+    for (let count = 0; count < 1024 && rows.length < 256; count++) {
+      const entry = directory.readSync();
+      if (!entry) break;
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const account = accountEmail(entry.name.slice(0, -5));
+      if (account) rows.push({ account, source: 'switcher', status: 'saved', observedAt });
+    }
+  } catch { /* An absent or unreadable inventory never proves sign-out. */ }
+  finally { directory?.closeSync(); }
+  return rows.sort((a, b) => a.account.localeCompare(b.account));
+}
+function modelsExecutable(harness) {
+  const name = ownEntry(AGENTS, harness)?.command;
+  if (!name) return null;
+  const dirs = String(process.env.CREW_AGENT_PATH ?? process.env.PATH ?? '').split(path.delimiter).filter(d => path.isAbsolute(d));
+  for (const dir of dirs) for (const literal of WINDOWS ? [`${name}.exe`, name] : [name]) {
+    const file = path.join(dir, literal);
+    try {
+      if (!fs.statSync(file).isFile()) continue;
+      if (!WINDOWS) fs.accessSync(file, fs.constants.X_OK);
+      if (WINDOWS && !file.endsWith('.exe')) bashProgram(); // Do not execute a CMD shim or use shell:true.
+      return file;
+    } catch { /* Missing, non-executable or no literal-argv adapter. */ }
+  }
+  return null;
+}
+const nativeModelLaunch = (file, args) => WINDOWS && !file.endsWith('.exe')
+  ? { command: bashProgram(), args: ['--noprofile', '--norc', bashPath(file), ...args] } : { command: file, args };
+function isolatedModelLauncher() {
+  try {
+    const file = claudeLauncher(process.env), { bytes } = dispatchBytes(fs.realpathSync(file), DISPATCH_LIMIT);
+    if (!/^# account-switcher-launch-protocol: 1 \(--command executable -- literal arguments\)\r?$/m.test(bytes.toString('utf8'))) return null;
+    return { file, bash: bashProgram() };
+  } catch { return null; }
+}
+function trustedModelList(harness) {
+  const file = modelsExecutable(harness);
+  if (!file) return null;
+  const { command, args } = nativeModelLaunch(file, ['--list-models']);
+  const env = { ...process.env }; delete env.BASH_ENV; delete env.ENV;
+  const result = run(command, args, { timeout: 2500, maxBuffer: 128 * 1024, cwd: os.homedir(), env });
+  return result.code === 0 && !result.error ? result.stdout : null;
+}
+function modelCatalogCache(h) {
+  try { return JSON.parse(dispatchBytes(path.join(h.dir, 'config', 'crew-model-catalog.json'), DISPATCH_LIMIT).bytes); }
+  catch { return null; } // Rebuildable observations, never policy or authority to add a login.
+}
+function saveModelCatalog(h, value) {
+  const dir = path.join(h.dir, 'config');
+  try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  dispatchDir(dir);
+  if (Buffer.byteLength(JSON.stringify(value, null, 2)) > DISPATCH_LIMIT) localSettingRefuse('limit-exceeded', 'The catalog snapshot is too large.');
+  writeJson(path.join(dir, 'crew-model-catalog.json'), value, { exclusive: true });
+}
+function modelCore(address) {
+  try {
+    const seen = probe(address, { timeout: 2000, maxBuffer: 65536 });
+    if (seen.state === 'live' && seen.t?.address !== address || seen.state === 'finished' && (seen.t?.state !== 'finished' || seen.t?.address !== address)) return { state: 'unknown', t: null };
+    return seen;
+  } catch { return { state: 'unknown', t: null }; }
+}
+const unknownModelOwner = (state, reason) => ({ state, reason, harness: null, account: null, source: null, observedAt: null });
+function inspectModelCoordinator(h, displayIdentity = false) {
+  let owner;
+  try { owner = JSON.parse(dispatchBytes(h.owner, 65536).bytes); }
+  catch (error) { return error.code === 'ENOENT' ? unknownModelOwner('unowned', 'no-owner') : unknownModelOwner('unknown', 'owner-record-unverified'); }
+  if (typeof owner?.terminal !== 'string' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(owner.terminal) || owner.terminal.startsWith('-')) return unknownModelOwner('unknown', 'owner-record-unverified');
+  const core = modelCore(owner.terminal);
+  if (core.state === 'unknown') return unknownModelOwner('unknown', 'core-unavailable');
+  if (core.state !== 'live') return unknownModelOwner('inactive', 'owner-not-live');
+  if (!displayIdentity) return { state: 'live' };
+  const info = coordinatorIdentity(owner, { core });
+  return { ...info, state: 'live', reason: !info.harness ? 'harness-unverified' : info.harness === 'claude' && !info.account ? 'claude-login-unverified' : null };
+}
+function modelLaunchTerminal() {
+  const terminal = me();
+  if (!terminal || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(terminal)) localSettingRefuse('terminal-required', 'Launch from a local interactive Herdr terminal.', 3);
+  const core = modelCore(terminal), app = core.t?.status?.app ?? core.t?.agent;
+  if (core.state !== 'live' || core.t?.address !== terminal) localSettingRefuse('terminal-unverified', 'Core could not verify the launch terminal.', 3);
+  if (core.t?.status?.state === 'working' || core.t?.status?.state === 'blocked' || (app && !/^(?:bash|zsh|fish|pwsh|powershell|cmd|sh)(?:\.exe)?$/i.test(app))) {
+    localSettingRefuse('terminal-busy', 'Use a fresh Herdr shell, not a running agent terminal.', 3);
+  }
+  return terminal;
+}
+const coordinatorReservation = h => path.join(h.dir, 'coordinator-launch.json');
+function withCoordinatorAdmission(h, action) {
+  try { return withOwnedProcessLock(path.join(h.dir, 'coordinator-start.lock'), action, { busyMessage: 'Coordinator launch admission is busy; retry after it settles.' }); }
+  catch (error) {
+    if (error.message.startsWith('Coordinator launch admission is busy;')) localSettingRefuse('coordinator-busy', error.message, 3);
+    throw error;
+  }
+}
+function checkCoordinatorReservation(h, mine = null) {
+  const file = coordinatorReservation(h);
+  let record;
+  try { record = JSON.parse(dispatchBytes(file, 8192).bytes); }
+  catch (error) { if (error.code === 'ENOENT') return; localSettingRefuse('coordinator-busy', 'A coordinator launch reservation cannot be verified; inspect the launch terminal.', 3); }
+  const terminal = record?.terminal;
+  if (typeof terminal === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(terminal)) {
+    const state = spawnerState(record.process);
+    if (state === 'live' && terminal === mine) return; // Its child is claiming ownership through crew start.
+    if (state === 'dead' && ['absent', 'finished'].includes(modelCore(terminal).state)) { fs.unlinkSync(file); return; }
+  }
+  localSettingRefuse('coordinator-busy', 'A coordinator launch is active or unverified; inspect its terminal before retrying.', 3);
+}
+function admitModelLaunch(h, expected, terminal, adapter) {
+  const guard = () => { localWorkerSpaceHome(h.dir, h.identity); dispatchDir(h.coordinator); };
+  const dispatchLock = path.join(path.dirname(dispatchFile(h)), 'crew-dispatch.lock');
+  try { return withCoordinatorAdmission(h, () => {
+    guard(); checkCoordinatorReservation(h);
+    dispatchDir(path.dirname(dispatchFile(h)));
+    return withOwnedProcessLock(dispatchLock, () => {
+      guard();
+      const seen = inspectModelCoordinator(h);
+      if (['live', 'unknown'].includes(seen.state)) localSettingRefuse(seen.state === 'live' ? 'owner-live' : 'owner-unverified', 'The Crew owner must be verifiably stopped before launching.', 3);
+      if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
+      const launch = adapter();
+      if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
+      const record = { terminal, process: spawnerIdentity(), nonce: randomUUID() }, file = coordinatorReservation(h);
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify(record)); } finally { fs.closeSync(fd); }
+      return { ...launch, cwd: h.coordinator, release: () => withCoordinatorAdmission(h, () => {
+        if (readJson(file)?.nonce === record.nonce) fs.unlinkSync(file);
+      }) };
+    }, { reentrant: false, busyMessage: 'Dispatch migration is locked by another writer; retry after it finishes.' });
+  }); } catch (error) {
+    if (error.message.startsWith('Dispatch migration is locked by another writer;')) localSettingRefuse('dispatch-busy', 'Another writer is updating dispatch; plan again.', 3);
+    throw error;
+  }
+}
+const modelCommands = createModelCommands({ home: modelsHome, source: modelSource, input: modelInput,
+  backupSource(h, id) {
+    try {
+      dispatchDir(path.dirname(dispatchFile(h)));
+      const backup = readDispatchBackup(h, id, DISPATCH_LIMIT);
+      return { ...backup, observedAt: new Date(Number(backup.stat.mtimeNs / 1000000n)).toISOString() };
+    } catch (error) {
+      if (error.reason) throw error;
+      localSettingRefuse('invalid-backup', 'The backup is unavailable, modified or not private in this home.', 4);
+    }
+  },
+  validate: (bytes, h) => validateDispatchPolicy(bytes, dispatchFile(h)), convert: convertedDispatch,
+  mutate: (h, flags) => migrateDispatch(h, { ...flags, desktop: true, guardHome: () => localWorkerSpaceHome(h.dir, h.identity) }),
+  projectNameError, cleanProfile, inventory: modelInventory, executable: modelsExecutable, modelList: trustedModelList,
+  catalogCache: modelCatalogCache, saveCatalog: saveModelCatalog, isolation: isolatedModelLauncher,
+  inspect: inspectModelCoordinator, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
+  nativeLaunch: nativeModelLaunch, isolatedLaunch(file, account, args) {
+    const launcher = isolatedModelLauncher();
+    if (!launcher) localSettingRefuse('isolation-unavailable', 'Install the Claude account switcher with literal-argument launch support.', 4);
+    return { command: launcher.bash, args: ['--noprofile', '--norc', bashPath(launcher.file), '--as', account, '--command', bashPath(file), '--', ...args] };
+  },
+});
+
+const COMMANDS = { '_launch-check': cmdLaunchCheck, init: cmdInit, config: cmdConfig, coordinator: modelCommands.coordinator, project: cmdProject, start: cmdStart, end: cmdEnd, spawn: cmdSpawn, done: cmdDone, wait: cmdWait, stop: cmdStop, finish: cmdFinish, keep: cmdKeep, status: cmdStatus, tidy: cmdTidy,
   home: cmdHome, tools: cmdTools, backlog: cmdBacklog, show: cmdShow, tell: cmdTell, review: cmdReview, land: cmdLand, fix: cmdFix, agents: cmdAgents, relaunch: cmdRelaunch, selfrepair: cmdSelfmerge, selfmerge: cmdSelfmerge, update: cmdUpdate, rollback: cmdRollback };
 const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew init [folder]                       create a crew home (default ~/.crew)
@@ -6378,6 +6700,13 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew project remove <name>               forget a project with no unfinished tasks
   crew start | crew end                    take or release the home for this session
   crew config context-limit [positive-percent]   show/change owner-set context renewal limit (default 100)
+  crew config dispatch --capabilities --json
+  crew config dispatch read --home ABSOLUTE_HOME --json [--backup ID]
+  crew config dispatch catalog --home ABSOLUTE_HOME --json [--refresh [--evidence-file FILE]]
+  crew config dispatch preview|apply|restore --home ABSOLUTE_HOME --input FILE|- --json
+  crew coordinator inspect --home ABSOLUTE_HOME --json
+  crew coordinator plan --home ABSOLUTE_HOME --json
+  crew coordinator launch --home ABSOLUTE_HOME --expect REVISION (--new --choice CHOICE_TOKEN | --resume SESSION)
   crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION
       preview is read-only; only owner apply/restore writes a private backup and replaces the file
   crew config worker-space [combined|per-project]   show/change new-task grouping (default combined)
@@ -6465,7 +6794,8 @@ export async function main(argv) {
   // `crew <command> --help` is a question, never an id or a task text.
   const localConfig = name === 'config' && args[0] === 'worker-space' && args.some(a => ['--set-local', '--capabilities', '--home', '--json'].includes(a));
   const projectApi = name === 'project' && (args[0] === 'set-kind' || args.some(a => ['--capabilities', '--json', '--home', '--expected-path'].includes(a)));
-  if (command && name !== 'backlog' && !localConfig && !projectApi && args.some(a => a === '--help' || a === '-h')) { console.log(USAGE); return; }
+  const modelApi = (name === 'config' && args[0] === 'dispatch' || name === 'coordinator') && args.includes('--json');
+  if (command && name !== 'backlog' && !localConfig && !projectApi && !modelApi && args.some(a => a === '--help' || a === '-h')) { console.log(USAGE); return; }
   if (!command) { console.log(USAGE); process.exitCode = name && name !== '--help' && name !== 'help' ? 2 : 0; return; }
   try { await command(args); } catch (error) {
     if (error instanceof Refusal) {
