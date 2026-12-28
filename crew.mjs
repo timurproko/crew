@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { evaluateRequiredCi } from './required-ci.mjs';
 import { reviewFindings, fixPacket } from './auto-fix.mjs';
-import { createModelCommands } from './models-contract.mjs';
+import { createModelCommands, DISPATCH_WORD as WORD } from './models-contract.mjs';
 
 export const VERSION = '0.12.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1572,7 +1572,6 @@ function workerLaunch(agent, instruction, pick, env = process.env) {
 // quota is used up or whose login is gone are passed over; when a running worker stops on a
 // limit or a lost login, `crew wait` hands its task to the next one (see relaunch). Work
 // stops only when nobody in the chain can take it, and then crew says why for each.
-const WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,119}$/;
 const QUOTA_FAMILY = { 'openai-codex': 'codex', openai: 'codex', 'github-copilot': 'copilot', anthropic: 'claude', xai: 'grok', zai: 'zai' };
 const ROLES = ['scout', 'ship', 'review', 'fix'];
 const PICK_FLAGS = ['agent', 'model', 'effort', 'account', 'rule', 'level', 'pick'];
@@ -1979,15 +1978,16 @@ function dispatchDir(dir) {
   return stat;
 }
 const DISPATCH_LIMIT = 256 * 1024;
-function dispatchBytes(file, limit = Infinity) {
+function dispatchBytes(file, limit = Infinity, links = 1n) {
   const before = fs.lstatSync(file, { bigint: true });
-  if (!before.isFile() || before.nlink !== 1n) refuse('Dispatch storage must be an ordinary file without links.');
+  if (!before.isFile() || before.nlink !== links) refuse('Dispatch storage must be an ordinary file without unexpected links.');
   if (before.size > limit) localSettingRefuse('limit-exceeded', 'The model policy or input exceeds its byte limit.');
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
-    if (!sameDispatchStat(before, fs.fstatSync(fd, { bigint: true }))) refuse('Dispatch file changed while opening; preview again.');
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (opened.nlink !== links || !sameDispatchStat(before, opened)) refuse('Dispatch file changed while opening; preview again.');
     const bytes = Number.isFinite(limit) ? readBounded(fd, limit) : fs.readFileSync(fd), after = fs.lstatSync(file, { bigint: true });
-    if (!sameDispatchStat(before, after)) refuse('Dispatch file changed while reading; preview again.');
+    if (after.nlink !== links || !sameDispatchStat(before, after)) refuse('Dispatch file changed while reading; preview again.');
     return { bytes, stat: after, revision: dispatchRevision(bytes) };
   } finally { fs.closeSync(fd); }
 }
@@ -2003,12 +2003,76 @@ function readBounded(fd, limit) {
   if (length > limit) localSettingRefuse('limit-exceeded', 'The model policy or input exceeds its byte limit.');
   return buffer.subarray(0, length);
 }
-function dispatchSource(file, limit) {
-  try { return dispatchBytes(file, limit); }
-  catch (error) {
+function dispatchSource(file, limit, checkInitial = false) {
+  try {
+    if (checkInitial) {
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (stat.isFile() && stat.nlink === 2n) return interruptedDispatchCreation(file, limit, stat);
+    }
+    return dispatchBytes(file, limit);
+  } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    return { bytes: Buffer.alloc(0), stat: null, revision: null };
+    // Only absence of the destination is missing; a disappearing stage is not.
+    try { fs.lstatSync(file); } catch (statError) {
+      if (statError.code === 'ENOENT') return { bytes: Buffer.alloc(0), stat: null, revision: null };
+      throw statError;
+    }
+    throw error;
   }
+}
+
+// Creation uses link (no overwrite) followed by unlink. If a process died in
+// between, only the matching private initial-backup stage can be the second
+// name. Both links must be accounted for; arbitrary hard links still refuse.
+const DISPATCH_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const ABSENT_DISPATCH_HASH = dispatchRevision(Buffer.alloc(0));
+function* dispatchEntries(dir, limit) {
+  const handle = fs.opendirSync(dir);
+  try {
+    for (let i = 0; i < limit; i++) {
+      const entry = handle.readSync();
+      if (!entry) return;
+      yield entry;
+    }
+  } finally { handle.closeSync(); }
+}
+function interruptedDispatchCreation(file, limit, stat) {
+  const dir = path.dirname(file), parent = dispatchDir(dir);
+  if (stat.ino !== 0n) for (const entry of dispatchEntries(dir, 4096)) {
+    const id = entry.name.slice('.crew-dispatch-'.length), suffix = `-${ABSENT_DISPATCH_HASH}`;
+    if (!entry.isDirectory() || !entry.name.startsWith('.crew-dispatch-') || !id.endsWith(suffix) || !DISPATCH_UUID.test(id.slice(0, -suffix.length))) continue;
+    const location = path.join(dir, entry.name);
+    try {
+      const before = dispatchDir(location);
+      for (const item of dispatchEntries(location, 64)) {
+        if (!item.isFile() || !item.name.endsWith('.tmp') || !DISPATCH_UUID.test(item.name.slice(0, -4))) continue;
+        const stage = path.join(location, item.name), link = fs.lstatSync(stage, { bigint: true });
+        if (!sameDispatchEntry(stat, link) || link.nlink !== 2n) continue;
+        privateDispatchDir(location);
+        if (dispatchBytes(path.join(location, 'original.json'), limit).revision !== ABSENT_DISPATCH_HASH) break;
+        const source = dispatchBytes(file, limit, 2n), final = fs.lstatSync(stage, { bigint: true });
+        if (final.isFile() && final.nlink === 2n && sameDispatchEntry(stat, source.stat) && sameDispatchStat(source.stat, final) &&
+            sameDispatchEntry(parent, dispatchDir(dir)) && sameDispatchEntry(before, dispatchDir(location))) {
+          return { ...source, initial: { id, stage, directory: before, parent } };
+        }
+      }
+    } catch { /* No recovery without the complete private backup and same-file proof. */ }
+  }
+  // A concurrent healthy publisher may have already dropped the stage link.
+  return dispatchBytes(file, limit);
+}
+function settleDispatchCreation(file, limit, source) {
+  const { stage, directory, parent } = source.initial;
+  const current = fs.lstatSync(file, { bigint: true });
+  const linked = fs.lstatSync(stage, { bigint: true });
+  if (current.nlink !== 2n || !current.isFile() || !linked.isFile() || linked.nlink !== 2n || !sameDispatchStat(source.stat, current) || !sameDispatchStat(current, linked) ||
+      !sameDispatchEntry(parent, dispatchDir(path.dirname(file))) || !sameDispatchEntry(directory, dispatchDir(path.dirname(stage)))) {
+    localSettingRefuse('stale-revision', 'Dispatch creation evidence changed; preview again. No file was replaced.');
+  }
+  fs.unlinkSync(stage); // Only the duplicate private name, never the active file.
+  const settled = dispatchBytes(file, limit);
+  if (settled.revision !== source.revision || !sameDispatchEntry(settled.stat, source.stat)) localSettingRefuse('stale-revision', 'Dispatch changed during recovery; preview again.');
+  return settled;
 }
 const sameDispatchSource = (a, b) => a.revision === b.revision && (a.stat && b.stat ? sameDispatchStat(a.stat, b.stat) : a.stat === b.stat);
 
@@ -2099,7 +2163,7 @@ export function migrateDispatch(h, { expect, restore, transform, desktop = false
         if (!sameDispatchEntry(directory, dispatchDir(dir))) refuse('Dispatch config directory changed; preview again.');
       };
       recheckDir();
-      const source = desktop ? dispatchSource(file, limit) : dispatchBytes(file);
+      let source = desktop ? dispatchSource(file, limit, true) : dispatchBytes(file);
       if (source.revision !== expect) stale();
       const document = validate(source);
       let target;
@@ -2113,6 +2177,10 @@ export function migrateDispatch(h, { expect, restore, transform, desktop = false
       }
       if (target.length > limit) localSettingRefuse('limit-exceeded', 'The resulting model policy is too large.');
       if (target.length || !desktop) validateDispatchPolicy(target, file);
+      if (source.initial) {
+        recheckDir();
+        source = settleDispatchCreation(file, limit, source);
+      }
       if (desktop && source.bytes.equals(target)) return { backup: null, revision: source.revision, changed: false };
       phase = 'saving the private backup';
       const id = `${randomUUID()}-${source.revision ?? dispatchRevision(source.bytes)}`, location = backupPath(id), backupFile = path.join(location, 'original.json');
@@ -6446,7 +6514,7 @@ function modelSource(h) {
     localSettingRefuse('invalid-storage', 'Dispatch settings must use a real local config directory.');
   }
   try {
-    const source = dispatchSource(dispatchFile(h), DISPATCH_LIMIT);
+    const source = dispatchSource(dispatchFile(h), DISPATCH_LIMIT, true);
     return { ...source, observedAt: source.stat ? new Date(Number(source.stat.mtimeNs / 1000000n)).toISOString() : null };
   } catch (error) {
     if (error instanceof Refusal && !error.reason) localSettingRefuse('invalid-storage', 'The dispatch policy is linked or changed while being read; reload it locally.');
@@ -6553,7 +6621,7 @@ function modelLaunchTerminal() {
   if (core.t?.status?.state === 'working' || core.t?.status?.state === 'blocked' || (app && !/^(?:bash|zsh|fish|pwsh|powershell|cmd|sh)(?:\.exe)?$/i.test(app))) {
     localSettingRefuse('terminal-busy', 'Use a fresh Herdr shell, not a running agent terminal.', 3);
   }
-  return { terminal, identity: coordinatorIdentity({ terminal }, { core }) };
+  return terminal;
 }
 const coordinatorReservation = h => path.join(h.dir, 'coordinator-launch.json');
 function withCoordinatorAdmission(h, action) {
@@ -6584,9 +6652,10 @@ function admitModelLaunch(h, expected, terminal, adapter) {
     dispatchDir(path.dirname(dispatchFile(h)));
     return withOwnedProcessLock(dispatchLock, () => {
       guard();
-      const launch = adapter();
       const seen = inspectModelCoordinator(h);
       if (['live', 'unknown'].includes(seen.state)) localSettingRefuse(seen.state === 'live' ? 'owner-live' : 'owner-unverified', 'The Crew owner must be verifiably stopped before launching.', 3);
+      if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
+      const launch = adapter(seen);
       if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
       const record = { terminal, process: spawnerIdentity(), nonce: randomUUID() }, file = coordinatorReservation(h);
       const fd = fs.openSync(file, 'wx', 0o600);
@@ -6643,7 +6712,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   crew config dispatch catalog --home ABSOLUTE_HOME --json [--refresh [--evidence-file FILE]]
   crew config dispatch preview|apply|restore --home ABSOLUTE_HOME --input FILE|- --json
   crew coordinator inspect|plan --home ABSOLUTE_HOME --json
-  crew coordinator launch --home ABSOLUTE_HOME --expect REVISION (--new | --resume SESSION)
+  crew coordinator launch --home ABSOLUTE_HOME --expect REVISION (--new --choice CHOICE_TOKEN | --resume SESSION)
   crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION
       preview is read-only; only owner apply/restore writes a private backup and replaces the file
   crew config worker-space [combined|per-project]   show/change new-task grouping (default combined)

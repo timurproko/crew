@@ -11,7 +11,8 @@ const HARNESS = ['a1', 'pi', 'claude'];
 const LEVEL = ['hard', 'simple', 'on-demand'];
 const ROLES = ['scout', 'ship', 'review', 'fix'];
 const EFFORT = ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const WORD = /^[A-Za-z0-9][A-Za-z0-9._+:/-]{0,119}$/;
+export const DISPATCH_WORD = /^[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,119}$/;
+const WORD = DISPATCH_WORD;
 const PROVIDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const LOGIN = /^[A-Za-z0-9._@+-]{1,100}$/;
 const EMAIL = /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
@@ -81,7 +82,11 @@ function accountTable(h, raw, inventory = [], current = null) {
   const redact = text => typeof text === 'string' ? text
     .replace(/[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, '[private]')
     .replace(/[A-Za-z0-9._+@-]+/g, word => accounts.has(ref(word)) || accounts.has(ref(word.replace(/\.+$/, ''))) ? '[private]' : word) : text;
-  return { ref, accounts, redact, resolve(value, coordinator = false) {
+  // Keep version suffixes such as model@20250514 as identifiers, not prose.
+  // Mask login-shaped whole values and known account IDs even inside a model ID.
+  const modelText = text => typeof text === 'string' ? text.split('/').map(part =>
+    EMAIL.test(part) || accounts.has(ref(part)) ? '[private]' : part).join('/') : text;
+  return { ref, accounts, redact, modelText, resolve(value, coordinator = false) {
     const found = valid(REF, value) && accounts.get(value);
     if (!found || (coordinator && !valid(EMAIL, found.value))) fail('unknown-account-ref', 'Choose a saved login from the catalog for this home.');
     return found.value;
@@ -108,14 +113,14 @@ function* workerRows(raw) {
 
 function launchView(choice, table) {
   if (!choice || choice === 'auto') return choice ?? null;
-  return { harness: choice.harness, provider: choice.provider ?? null, model: table.redact(choice.model),
+  return { harness: choice.harness, provider: choice.provider ?? null, model: table.modelText(choice.model),
     accountRef: choice.accountRef === 'auto' ? 'auto' : choice.accountRef ? table.ref(choice.accountRef) : null };
 }
 function policyView(raw, table, cleanProfile) {
   const text = table.redact;
   const asList = value => value == null ? null : { effort: text(wrapped(value) ? value.effort ?? 'auto' : 'auto'), profiles: rowsOf(value).map(value => {
     const p = cleanProfile(value);
-    return { harness: p.harness, model: text(p.model) ?? null, effort: text(p.effort) ?? 'auto', floor: p.floor ?? null,
+    return { harness: p.harness, model: table.modelText(p.model) ?? null, effort: text(p.effort) ?? 'auto', floor: p.floor ?? null,
       quotaFamily: text(p.family) ?? null, accountRef: p.account ? table.ref(p.account) : null };
   }) };
   const roles = value => Object.fromEntries(entries(value).map(([key, val]) => [key, asList(val)]));
@@ -173,6 +178,7 @@ function editPolicy(document, changes, table, deps) {
     return raw.coordinators[key];
   };
   const safeWord = value => valid(WORD, value) && table.redact(value) === value;
+  const safeModel = value => valid(WORD, value) && table.modelText(value) === value;
   function editList(value, old) {
     shape(value, ['effort', 'profiles']);
     if (!Array.isArray(value.profiles) || value.profiles.length > 128) invalid('A list needs a profiles array of at most 128 rows.');
@@ -186,7 +192,7 @@ function editPolicy(document, changes, table, deps) {
     }
     const profiles = value.profiles.map(p => {
       shape(p, ['harness', 'model', 'effort', 'accountRef', 'floor', 'quotaFamily']);
-      if (!HARNESS.includes(p.harness) || p.accountRef != null && p.harness !== 'claude' || ['model', 'effort', 'quotaFamily'].some(k => p[k] != null && !safeWord(p[k])) ||
+      if (!HARNESS.includes(p.harness) || p.accountRef != null && p.harness !== 'claude' || p.model != null && !safeModel(p.model) || ['effort', 'quotaFamily'].some(k => p[k] != null && !safeWord(p[k])) ||
           p.floor != null && (!Number.isFinite(p.floor) || p.floor < 0 || p.floor > 100)) invalid('Invalid worker profile.');
       const next = { harness: p.harness, ...(p.model != null ? { model: p.model } : {}), ...(p.effort && p.effort !== 'auto' ? { effort: p.effort } : {}),
         ...(p.accountRef != null ? { account: table.resolve(p.accountRef) } : {}), ...(p.quotaFamily != null ? { provider: p.quotaFamily } : {}), ...(p.floor != null ? { floor: p.floor } : {}) };
@@ -207,7 +213,7 @@ function editPolicy(document, changes, table, deps) {
   function choice(value, previous, preferred) {
     if (preferred && value === 'auto') return value;
     shape(value, ['harness', 'provider', 'model', 'accountRef']);
-    if (!HARNESS.includes(value.harness) || !safeWord(value.model)) invalid('Invalid coordinator harness or model.');
+    if (!HARNESS.includes(value.harness) || !safeModel(value.model)) invalid('Invalid coordinator harness or model.');
     const out = object(previous) ? previous : {};
     for (const key of ['harness', 'provider', 'model', 'accountRef']) delete out[key];
     Object.assign(out, { harness: value.harness, model: value.model });
@@ -346,7 +352,8 @@ export function createModelCommands(deps) {
       if (backup !== undefined && !valid(BACKUP, backup)) fail('invalid-backup', 'Use a private backup ID returned for this home.');
       const h = requireHome(opts['--home']), state = readPolicy(h, backup);
       if (catalog) return respond(catalogView(h, state, tableFor(h, state), opts, deps, input));
-      if (verb === 'read') return respond({ ...view(h, state, tableFor(h, state)), ...(backup ? { historical: true } : {}) });
+      if (verb === 'read') return respond({ ...view(h, state, tableFor(h, state)), ...(backup ? { historical: true } : {}),
+        ...(state.initial ? { recoveryBackup: state.initial.id } : {}) });
       const request = input(opts['--input']);
       shape(request, verb === 'restore' ? ['expect', 'backup'] : verb === 'preview' ? ['changes'] : ['expect', 'changes']);
       if (verb !== 'preview') {
@@ -419,7 +426,7 @@ function quotaEvidence(data, table) {
   return data.observations.map(row => {
     shape(row, ['harness', 'provider', 'model', 'accountRef', 'observedAt', 'status', 'remaining']);
     const { harness, provider, model, observedAt, status, remaining } = row, accountRef = row.accountRef ?? null;
-    if (!HARNESS.includes(harness) || !valid(WORD, model) || table.redact(model) !== model ||
+    if (!HARNESS.includes(harness) || !valid(WORD, model) || table.modelText(model) !== model ||
         (harness === 'claude' ? provider != null && provider !== 'anthropic' || !table.accounts.has(accountRef) : !valid(PROVIDER, provider) || table.redact(provider) !== provider || accountRef !== null) ||
         !dateOf(observedAt) || !['ok', 'exhausted', 'signed-out', 'unavailable'].includes(status) ||
         (status === 'ok' ? !Number.isFinite(remaining) || remaining <= 0 || remaining > 100 : status === 'exhausted' ? remaining !== 0 : remaining != null)) invalid('Invalid exact-choice Usage observation.');
@@ -461,7 +468,7 @@ function catalogView(h, state, table, opts, deps, input) {
   }
   const models = new Map(), raw = state.document?.raw ?? {};
   const add = (c, source, observedAt) => {
-    if (!valid(WORD, c.model) || c.provider != null && !valid(PROVIDER, c.provider) || table.redact(c.model) !== c.model || table.redact(c.provider) !== c.provider) return;
+    if (!valid(WORD, c.model) || c.provider != null && !valid(PROVIDER, c.provider) || table.modelText(c.model) !== c.model || table.redact(c.provider) !== c.provider) return;
     const key = modelKey(c), old = models.get(key);
     if (old) { if (source === 'policy') old.saved = true; return; }
     const present = canRun[c.harness], supported = compatible.has(key);
@@ -508,7 +515,7 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
   const [verb, ...rest] = args, machine = verb !== 'launch';
   try {
     if (!['inspect', 'plan', 'launch'].includes(verb)) fail('invalid-arguments', 'Choose coordinator inspect, plan or launch.');
-    const opts = options(rest, ['--home', ...(machine ? [] : ['--expect', '--resume'])], machine ? ['--json'] : ['--new']);
+    const opts = options(rest, ['--home', ...(machine ? [] : ['--expect', '--choice', '--resume'])], machine ? ['--json'] : ['--new']);
     if (machine && !opts['--json'] || !machine && Boolean(opts['--new']) === Boolean(opts['--resume'])) fail('invalid-arguments', 'Use --json for inspection, or supply exactly one of --new and --resume SESSION to launch.');
     if (opts['--resume'] && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(opts['--resume'])) fail('invalid-arguments', 'Supply an exact session ID, not a path or a selector.');
     const h = requireHome(opts['--home']), current = deps.inspect(h);
@@ -549,9 +556,19 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
       } : { code: 'no-usable-choice', message: 'Review your approved coordinator choices before starting Crew.', action: 'edit-choices' };
       return { rows, selected, blocked };
     };
+    // Both planning and admission use fresh owner-bound evidence. A caller in
+    // a different terminal cannot lend its account to Claude Auto. Bind the
+    // displayed choice (not its index) so refreshed evidence cannot swap it.
+    const selection = identity => {
+      const refs = tableFor(h, state, identity), plan = resolvePlan(identity, refs, deps.catalogCache(h));
+      const choice = plan.selected?.candidate;
+      const choiceToken = choice ? createHash('sha256').update(JSON.stringify([h.dir, h.config.tag, state.revision,
+        routeKey({ ...choice, accountRef: choice.accountRef ? refs.ref(choice.accountRef) : null }), choice.effort ?? null])).digest('hex') : null;
+      return { ...plan, choiceToken };
+    };
     if (verb === 'plan') {
-      const eligible = resolvePlan(current, tableFor(h, state, current), deps.catalogCache(h));
-      return respond({ revision: state.revision, mode: 'managed', running, candidates: eligible.rows, next: eligible.selected?.index ?? null, blocked: eligible.blocked });
+      const { rows, selected, blocked, choiceToken } = selection(current);
+      return respond({ revision: state.revision, mode: 'managed', running, candidates: rows, next: selected?.index ?? null, choiceToken, blocked });
     }
     if (!valid(REV, opts['--expect'])) fail('invalid-revision', 'Use --expect with the revision from coordinator plan.');
     if (opts['--expect'] !== state.revision) fail('stale-revision', 'The coordinator policy changed; plan again.');
@@ -560,13 +577,12 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
     // No supported adapter currently binds a stopped chat, account, and exact
     // store well enough to certify native resume. Never fall back to a new chat.
     if (opts['--resume']) fail('resume-unverified', 'Crew cannot verify that exact session and login in its original store; use the harness’s native resume after checking both.', 6, 'resume-natively');
-    const identity = caller.identity, refs = tableFor(h, state, identity);
-    const eligible = resolvePlan(identity, refs, deps.catalogCache(h));
-    if (eligible.blocked) fail(eligible.blocked.code, eligible.blocked.message, 6, eligible.blocked.action);
-    const result = deps.admit(h, state.revision, caller.terminal, () => {
-      const latest = deps.launchTerminal(), choices = resolvePlan(latest.identity, refs, deps.catalogCache(h));
-      if (choices.blocked) fail(choices.blocked.code, choices.blocked.message, 6, choices.blocked.action);
-      if (JSON.stringify(choices.selected.candidate) !== JSON.stringify(eligible.selected.candidate)) fail('plan-changed', 'The next coordinator choice changed; plan again before launching.', 6);
+    const result = deps.admit(h, state.revision, caller, identity => {
+      if (deps.launchTerminal() !== caller) fail('terminal-unverified', 'The launch terminal changed; inspect it before retrying.', 3);
+      const choices = selection(identity), expected = opts['--choice'];
+      if (!expected && choices.blocked) fail(choices.blocked.code, choices.blocked.message, 6, choices.blocked.action);
+      if (!valid(REV, expected)) fail('invalid-plan', 'Use --choice with choiceToken from coordinator plan.');
+      if (choices.choiceToken !== expected) fail('plan-changed', 'The next coordinator choice changed; plan again before launching.', 6);
       return fixedLaunch(choices.selected.candidate, deps);
     });
     const env = { ...process.env, CREW_HOME: h.dir };

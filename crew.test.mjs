@@ -1163,16 +1163,19 @@ gapTests['models-desktop-dispatch'] = () => {
   assert.equal(created.code, 0, created.out); assert.equal(f.invoke(['read']).json.policyVersion, 1);
   const restoredMissing = f.invoke(['restore'], { expect: created.json.revision, backup: created.json.backup });
   assert.equal(restoredMissing.code, 0, restoredMissing.out); assert.equal(restoredMissing.json.revision, null); assert.equal(fs.existsSync(f.file), false);
-  const original = ` {"default":[{"harness":"claude","model":"sonnet","account":"${account}","hand":1234567890123456789}],"rules":[{"when":"For ${account}","use":"pi"}],"unknown":{"integer":9007199254740993123,"note":"${account}"}}\r\n`;
+  const versionedModel = 'google-vertex/claude-sonnet-4@20250514';
+  const original = ` {"default":[{"harness":"claude","model":"sonnet","account":"${account}","hand":1234567890123456789},{"harness":"pi","model":"${versionedModel}"}],"rules":[{"when":"For ${account}","use":"pi"}],"unknown":{"integer":9007199254740993123,"note":"${account}"}}\r\n`;
   f.put(original);
   const read = f.invoke(['read'], undefined, env);
   assert.equal(read.code, 0, read.out); assert.equal(read.json.policyVersion, 'legacy');
   assert.ok(!read.out.includes(account) && !read.out.includes('fixture-user') && !read.out.includes('unknown"'));
-  const saved = read.json.policy.global.default.profiles[0], ref = saved.accountRef;
+  const [saved, vertex] = read.json.policy.global.default.profiles, ref = saved.accountRef;
+  assert.equal(vertex.model, versionedModel);
+  assert.ok(f.invoke(['catalog'], undefined, env).json.models.some(row => row.saved && `${row.provider}/${row.model}` === versionedModel));
   assert.match(ref, /^acct_[a-f0-9]+$/);
   assert.equal(read.json.policy.global.rules[0].when, 'For [private]');
   const changes = [
-    { ...normal, list: { profiles: [{ ...saved, floor: 42 }, ...normal.list.profiles] } },
+    { ...normal, list: { profiles: [{ ...saved, floor: 42 }, { ...vertex, floor: 25 }, ...normal.list.profiles] } },
     { ...normal, scope: { level: 'hard', project: 'demo', role: 'ship' } },
     { op: 'create-coordinator', accountRef: ref, default: normal.list },
     { op: 'set-rule', number: 2, rule: { when: 'Independent rule', use: normal.list } },
@@ -1181,6 +1184,7 @@ gapTests['models-desktop-dispatch'] = () => {
   const preview = f.invoke(['preview'], { changes }, env);
   assert.equal(preview.code, 0, preview.out); assert.equal(preview.json.revision, read.json.revision);
   assert.equal(preview.json.policy.global.default.profiles[0].floor, 42);
+  assert.deepEqual(preview.json.policy.global.default.profiles[1], { ...vertex, floor: 25 });
   assert.equal(preview.json.policy.coordinators[0].accountRef, ref);
   assert.equal(preview.json.policy.global.levels.hard.projects.demo.roles.ship.profiles[0].harness, 'a1');
   assert.equal(fs.readFileSync(f.file, 'utf8'), original);
@@ -1210,6 +1214,36 @@ gapTests['models-desktop-dispatch'] = () => {
   assert.equal(JSON.parse(duplicate.stdout).error.code, 'invalid-input');
   const malformedHome = f.call(['config', 'dispatch', 'read', '--home', path.join(f.dir, 'missing'), '--json']);
   assert.equal(JSON.parse(malformedHome.stdout).error.code, 'home-not-found');
+};
+
+gapTests['models-interrupted-first-write'] = () => {
+  const f = desktopModels('interrupted-model-write'), request = path.join(f.dir, 'apply.json'), hook = path.join(f.dir, 'interrupt.cjs');
+  fs.writeFileSync(request, JSON.stringify({ expect: null, changes: [{ op: 'set-list', list: { profiles: [{ harness: 'pi' }] } }] }));
+  fs.writeFileSync(hook, `const fs = require('node:fs'), link = fs.linkSync;
+fs.linkSync = (stage, dest) => { link(stage, dest); if (dest === ${JSON.stringify(f.file)}) process.exit(91); };`);
+  const interrupted = f.call(['config', 'dispatch', 'apply', ...f.homeFlags, '--input', request], { NODE_OPTIONS: `--require ${JSON.stringify(hook)}` });
+  assert.equal(interrupted.code, 91, interrupted.out);
+  assert.equal(fs.statSync(f.file).nlink, 2);
+  const snapshot = f.invoke(['read']); assert.equal(snapshot.code, 0, snapshot.out);
+  const { revision, recoveryBackup } = snapshot.json;
+  assert.ok(revision && recoveryBackup);
+  const backup = path.join(f.config, `.crew-dispatch-${recoveryBackup}`);
+  const stage = path.join(backup, fs.readdirSync(backup).find(name => name.endsWith('.tmp')));
+  assert.equal(fs.statSync(f.file).nlink, 2, 'Read does not unlink the recovery stage');
+  assert.equal(f.invoke(['restore'], { expect: 'c'.repeat(64), backup: recoveryBackup }).json.error.code, 'stale-revision');
+  // Two links in an unrecognized location are not recovery evidence.
+  const unrelated = path.join(f.config, 'foreign.tmp');
+  fs.renameSync(stage, unrelated);
+  assert.equal(f.invoke(['read']).json.error.code, 'invalid-storage');
+  assert.equal(f.invoke(['restore'], { expect: revision, backup: recoveryBackup }).json.error.code, 'invalid-storage');
+  assert.equal(fs.statSync(unrelated).nlink, 2);
+  fs.renameSync(unrelated, stage);
+  const restored = f.invoke(['restore'], { expect: revision, backup: recoveryBackup });
+  assert.equal(restored.code, 0, restored.out);
+  assert.equal(restored.json.revision, null);
+  assert.equal(fs.existsSync(stage), false);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(f.invoke(['read', '--backup', restored.json.backup]).json.policy.global.default.profiles[0].harness, 'pi');
 };
 
 function fakeModelAgent(dir, name, body) {
@@ -1267,9 +1301,10 @@ gapTests['models-desktop-launch'] = () => {
     const r = f.call(['coordinator', action, ...f.homeFlags], { ...env, ...extra });
     assert.equal(r.code, 0, r.out); return JSON.parse(r.stdout);
   };
-  const start = (rev, intent = ['--new']) => crew(['coordinator', 'launch', '--home', f.home, '--expect', rev, ...intent], { cwd: f.home, terminal, env });
+  const start = (plan, intent = ['--new']) => crew(['coordinator', 'launch', '--home', f.home, '--expect', plan.revision, ...intent,
+    ...(plan.choiceToken ? ['--choice', plan.choiceToken] : [])], { cwd: f.home, terminal, env });
   assert.equal(api('plan').mode, 'legacy');
-  assert.match(start('f'.repeat(64)).err, /^legacy-launch:/); assert.equal(fs.existsSync(output), false);
+  assert.match(start({ revision: 'f'.repeat(64) }).err, /^legacy-launch:/); assert.equal(fs.existsSync(output), false);
   const a1 = { harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol' }, auto = { harness: 'claude', model: 'sonnet', accountRef: 'auto' };
   const save = coordinatorLaunch => f.put({ policyVersion: 1, default: 'pi', coordinatorLaunch });
   const w = readWorld(); w.terminals[terminal] = { address: terminal, state: 'live', status: { app: 'bash', state: 'idle' } }; fs.writeFileSync(world, JSON.stringify(w));
@@ -1281,30 +1316,38 @@ gapTests['models-desktop-launch'] = () => {
   const live = api('plan'); assert.equal(live.next, 0);
   assert.equal(live.candidates[0].accountRef, inspectResult.running.accountRef);
   assert.ok(!JSON.stringify(live).includes(account) && !JSON.stringify(live).includes(unapproved));
-  assert.match(start(live.revision).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
+  assert.match(start(live).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
   setTerminal(owner, { state: 'finished' });
   const stopped = api('plan'); assert.equal(stopped.candidates[0].reason, 'claude-login-unverified'); assert.equal(stopped.next, 1);
-  assert.match(start('f'.repeat(64)).err, /^stale-revision:/);
-  assert.match(start(stopped.revision, ['--resume', 'specific-session']).err, /^resume-unverified:/);
+  assert.equal(stopped.revision, live.revision);
+  assert.notEqual(stopped.choiceToken, live.choiceToken);
+  assert.match(start(live).err, /^plan-changed:/, 'A verified owner ending cannot silently switch the planned Claude choice to A1');
+  assert.match(start({ revision: stopped.revision }).err, /^invalid-plan:/);
+  assert.match(start({ ...stopped, revision: 'f'.repeat(64) }).err, /^stale-revision:/);
+  assert.match(start(stopped, ['--resume', 'specific-session']).err, /^resume-unverified:/);
   assert.equal(fs.existsSync(output), false);
   // The initial owner read is inactive; the guarded admission must see the owner that arrived meanwhile.
   setTerminal(owner, { state: 'finished', steps: [{ state: 'finished' }, { state: 'live' }] });
-  assert.match(start(stopped.revision).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
+  assert.match(start(stopped).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
   const previous = fs.readFileSync(f.file, 'utf8');
   setTerminal(owner, { state: 'finished', steps: [{ state: 'finished' }, { writeOnGet: { file: f.file, text: previous + '\n' } }] });
-  assert.match(start(stopped.revision).err, /^stale-revision:/); assert.equal(fs.existsSync(output), false);
+  assert.match(start(stopped).err, /^stale-revision:/); assert.equal(fs.existsSync(output), false);
   f.put(previous);
-  const launched = start(stopped.revision); assert.equal(launched.code, 0, launched.out);
+  setTerminal(terminal, { labels: { 'custom.claude.session': 'fresh-shell', 'custom.claude.at': String(Date.now()),
+    'custom.claude.email': unapproved, 'custom.claude.state': 'ok' } });
+  const launched = start(stopped); assert.equal(launched.code, 0, launched.out); // The shell cannot replace the planned A1 with Claude.
   assert.deepEqual(fs.readFileSync(output, 'utf8').trim().split(/\r?\n/), ['--provider', 'openai-codex', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
   fs.unlinkSync(output);
   const evidence = path.join(f.dir, 'exhaustion.json');
   fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ ...a1, observedAt: new Date().toISOString(), status: 'exhausted', remaining: 0 }] }));
   assert.equal(f.invoke(['catalog', '--refresh', '--evidence-file', evidence], undefined, env).code, 0);
   const blocked = api('plan'); assert.equal(blocked.candidates[1].reason, 'exhausted'); assert.equal(blocked.blocked.action, 'pick-account');
-  assert.match(start(blocked.revision).err, /^claude-login-unverified: Sign in to Claude again or pick an exact saved account/);
+  assert.equal(blocked.choiceToken, null);
+  assert.match(start(stopped).err, /^plan-changed:/, 'Changed eligibility forces a fresh plan at the same policy revision');
+  assert.match(start(blocked).err, /^claude-login-unverified: Sign in to Claude again or pick an exact saved account/);
   assert.equal(fs.existsSync(output), true, 'Only the catalog executed the fake a1 list command'); fs.unlinkSync(output);
   save({ preferred: { ...auto, accountRef: account }, effort: 'medium' });
-  const pinned = api('plan'), pin = start(pinned.revision);
+  const pinned = api('plan'), pin = start(pinned);
   assert.equal(pin.code, 0, pin.out);
   const args = fs.readFileSync(output, 'utf8').trim().split(/\r?\n/);
   assert.deepEqual(args.slice(0, 3), ['--as', account, '--command']);
@@ -1314,7 +1357,7 @@ gapTests['models-desktop-launch'] = () => {
   fakeModelAgent(bin, 'a1', `cd "$PWD" && ${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(here, 'crew.mjs')))} start`);
   save({ preferred: a1, effort: 'low' });
   fs.rmSync(path.join(f.config, 'crew-model-catalog.json'));
-  const claim = start(api('plan').revision);
+  const claim = start(api('plan'));
   assert.equal(claim.code, 0, claim.out); assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).terminal, terminal);
   assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
 };
@@ -7287,7 +7330,19 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
     env: { ...f.env, CREW_RECOVERY_SECONDS: '0.01' } });
   try {
     await until(() => fs.existsSync(barrier));
-    setTerminal(next.terminal, { status: { state: 'idle', app: 'pi' } });
+    // The waiter can be in a fake Core get/read that republishes its world
+    // snapshot. Use that same transaction or its snapshot can undo our idle vote.
+    const transaction = `${world}.transaction`, temp = `${world}.idle-fixture`;
+    await until(() => {
+      try { fs.mkdirSync(transaction); return true; }
+      catch (error) { if (!['EEXIST', 'EACCES', 'EPERM', 'EBUSY'].includes(error.code)) throw error; return false; }
+    });
+    try {
+      const snapshot = readWorld();
+      snapshot.terminals[next.terminal].status = { state: 'idle', app: 'pi' };
+      fs.writeFileSync(temp, JSON.stringify(snapshot));
+      fs.renameSync(temp, world);
+    } finally { fs.rmSync(temp, { force: true }); fs.rmdirSync(transaction); }
     const result = await waiter.result; assert.equal(result.code, 124, result.out);
     assert.match(result.out, /auto-finish ship-review-2: finished/); assert.doesNotMatch(result.out, /APPROVE|Deferred cleanup regression/);
     assert.equal(f.task(next.id).state, 'closed'); assert.ok(!readWorld().terminals[next.terminal]); assert.ok(!fs.existsSync(next.worktree));
