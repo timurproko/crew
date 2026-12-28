@@ -1218,16 +1218,20 @@ gapTests['models-desktop-dispatch'] = () => {
 
 gapTests['models-model-id-privacy'] = () => {
   const f = desktopModels('model-id-privacy'), sensitive = `private_${randomUUID().replaceAll('-', '')}`;
-  const env = { CREW_CLAUDE_ACCOUNTS: sensitive }, tagged = 'vendor/model@20250514';
-  const hidden = [':', '/', '+', '.', '-', '@', ''].map(separator => `vendor/publisher${separator}${sensitive.toUpperCase()}`);
+  const bin = path.join(f.dir, 'agents'), env = { CREW_CLAUDE_ACCOUNTS: sensitive, CREW_AGENT_PATH: bin };
+  const publicId = 'openai-codex/gpt-6.2-sol', tagged = 'vendor/model@20250514', hidden = [':', '/', '+', '.', '-', '@'].map(sep => `vendor/publisher${sep}${sensitive.toUpperCase()}`);
+  const a1 = { harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol' };
   const profile = model => ({ harness: 'pi', model });
-  const changes = model => [{ op: 'set-list', list: { profiles: [{ ...profile(model), floor: 20 }] } }];
-  f.put({ default: [tagged, ...hidden].map(profile) });
+  const changes = (...models) => [{ op: 'set-list', list: { profiles: models.map(model => ({ ...profile(model), floor: 20 })) } }];
+  fakeModelAgent(bin, 'a1', 'exit 9');
+  f.put({ policyVersion: 1, default: [...[tagged, publicId, ...hidden].map(profile), { harness: 'claude', account: 'codex' }], coordinatorLaunch: { preferred: a1 } });
+  const plan = JSON.parse(f.call(['coordinator', 'plan', ...f.homeFlags], env).stdout);
+  assert.equal(plan.next, 0); assert.equal(plan.candidates[0].provider, a1.provider);
   const read = f.invoke(['read'], undefined, env), catalog = f.invoke(['catalog'], undefined, env);
   assert.equal(read.code, 0); assert.equal(catalog.code, 0);
-  assert.equal(read.json.policy.global.default.profiles[0].model, tagged);
-  assert.ok(catalog.json.models.some(row => `${row.provider}/${row.model}` === tagged && row.saved));
-  assert.ok(read.json.policy.global.default.profiles.slice(1).every(row => row.model === '[private]'));
+  assert.deepEqual(read.json.policy.global.default.profiles.slice(0, 2).map(row => row.model), [tagged, publicId]);
+  for (const id of [tagged, publicId]) assert.ok(catalog.json.models.some(row => `${row.provider}/${row.model}` === id && row.saved));
+  assert.ok(read.json.policy.global.default.profiles.slice(2, -1).every(row => row.model === '[private]'));
   assert.ok(!read.stdout.toLowerCase().includes(sensitive));
   // Only the explicit account-display label may identify the saved login.
   assert.ok(!JSON.stringify(catalog.json.models).toLowerCase().includes(sensitive));
@@ -1236,11 +1240,11 @@ gapTests['models-model-id-privacy'] = () => {
     assert.equal(preview.json.error.code, 'invalid-change');
     assert.ok(!preview.stdout.toLowerCase().includes(sensitive));
   }
-  const preview = f.invoke(['preview'], { changes: changes(tagged) }, env);
+  const preview = f.invoke(['preview'], { changes: changes(tagged, publicId) }, env);
   assert.equal(preview.code, 0); assert.ok(!preview.stdout.toLowerCase().includes(sensitive));
-  const applied = f.invoke(['apply'], { expect: preview.json.revision, changes: changes(tagged) }, env);
+  const applied = f.invoke(['apply'], { expect: preview.json.revision, changes: changes(tagged, publicId) }, env);
   assert.equal(applied.code, 0);
-  assert.deepEqual(f.invoke(['read'], undefined, env).json.policy.global.default.profiles, [{ ...profile(tagged), effort: 'auto', floor: 20, quotaFamily: null, accountRef: null }]);
+  assert.deepEqual(f.invoke(['read'], undefined, env).json.policy.global.default.profiles.map(({ model, floor }) => [model, floor]), [[tagged, 20], [publicId, 20]]);
 };
 
 gapTests['models-interrupted-first-write'] = () => {
@@ -1325,12 +1329,12 @@ gapTests['models-desktop-launch'] = () => {
   const generatedProofId = () => [randomUUID(), ['example', 'invalid'].join('.')].join(String.fromCharCode(64));
   const account = generatedProofId(), alternate = generatedProofId();
   const env = { CREW_AGENT_PATH: bin, CREW_CLAUDE_LAUNCHER: launcher, CREW_CLAUDE_ACCOUNTS: [account, alternate].join(',') };
-  const api = (action, args = []) => {
-    const r = f.call(['coordinator', action, ...f.homeFlags, ...args], env);
+  const api = action => {
+    const r = f.call(['coordinator', action, ...f.homeFlags], env);
     assert.equal(r.code, 0, r.out); return JSON.parse(r.stdout);
   };
   const start = (plan, intent = ['--new']) => crew(['coordinator', 'launch', '--home', f.home, '--expect', plan.revision, ...intent,
-    ...(plan.choiceToken ? ['--choice', plan.choiceToken] : []), ...(plan.identityTerminal ? ['--identity-terminal', plan.identityTerminal] : [])], { cwd: f.home, terminal, env });
+    ...(plan.choiceToken ? ['--choice', plan.choiceToken] : [])], { cwd: f.home, terminal, env });
   assert.equal(api('plan').mode, 'legacy');
   assert.match(start({ revision: 'f'.repeat(64) }).err, /^legacy-launch:/); assert.equal(fs.existsSync(output), false);
   const a1 = { harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol' }, auto = { harness: 'claude', model: 'sonnet', accountRef: 'auto' };
@@ -1343,7 +1347,19 @@ gapTests['models-desktop-launch'] = () => {
     fs.unlinkSync(output);
     return args[1];
   };
-  setTerminal(owner, { status: { app: 'claude-code', state: 'idle' }, labels: proof(account) });
+  const ownerFile = path.join(f.home, 'owner.json'), session = path.join(f.dir, 'switcher-state');
+  fs.mkdirSync(session);
+  fs.writeFileSync(ownerFile, JSON.stringify({ terminal: owner, coordinator: { configDir: session } }));
+  const marker = path.join(session, 'account-switcher-session.json'), status = path.join(session, 'account-switcher-status.json');
+  const mark = (value, at) => fs.writeFileSync(marker, JSON.stringify({ email: value, at }));
+  const verify = (value, at = Date.now()) => {
+    mark(value, at - 1);
+    fs.writeFileSync(status, JSON.stringify({ isolated: true, state: 'ok', email: value, apiEmail: value, at, expiresAt: at + 600000 }));
+    setTerminal(owner, { status: { app: 'claude-code', state: 'idle' }, labels: proof(value, at) });
+    return at;
+  };
+  const at = verify(account);
+  setTerminal(terminal, { labels: proof(alternate) });
   save({ preferred: auto, backups: [a1], effort: 'high' });
   const inspectResult = api('inspect'); assert.equal(inspectResult.running.harness, 'claude');
   assert.equal(inspectResult.running.model, null); assert.equal(inspectResult.running.effort, null);
@@ -1351,19 +1367,37 @@ gapTests['models-desktop-launch'] = () => {
   const live = api('plan'); assert.equal(live.next, 0);
   assert.equal(live.candidates[0].accountRef, inspectResult.running.accountRef);
   assert.ok(!JSON.stringify(live).includes(account) && !JSON.stringify(live).includes(alternate));
-  assert.equal(live.identityTerminal, owner);
   assert.match(start(live).err, /^owner-live:/); assert.equal(fs.existsSync(output), false);
+  mark(alternate, at + 1);
+  assert.equal(api('plan').next, null, 'A newer switch cancels older proof');
   setTerminal(owner, { state: 'finished' });
-  const retained = api('plan');
-  assert.equal(retained.running.state, 'inactive'); assert.equal(retained.running.accountRef, null);
-  assert.equal(retained.choiceToken, live.choiceToken);
-  const autoLaunch = start(live); assert.equal(autoLaunch.code, 0, autoLaunch.out);
-  assert.ok(launcherWasIsolated() === account, 'Auto launches the exact verified login after the owner ends');
-  setTerminal(owner, { labels: proof(account, Date.now() - 120000) });
-  const stopped = api('plan'); assert.equal(stopped.candidates[0].reason, 'claude-login-unverified'); assert.equal(stopped.next, 1);
-  assert.equal(stopped.revision, live.revision);
-  assert.notEqual(stopped.choiceToken, live.choiceToken);
-  assert.match(start(live).err, /^plan-changed:/, 'Expired evidence does not silently switch the planned Claude choice to A1');
+  const assertPick = plan => {
+    const blocked = api('plan');
+    assert.equal(blocked.next, null); assert.equal(blocked.choiceToken, null);
+    assert.equal(blocked.blocked.action, 'pick-account');
+    assert.match(start(plan).err, /^claude-login-unverified: Pick an exact Claude account before starting Crew\.\s*$/);
+    assert.equal(fs.existsSync(output), false);
+  };
+  assertPick(live);
+  verify(account); fs.unlinkSync(status); // Labels alone, even fresh, cannot start Auto.
+  assertPick(live);
+  verify(account);
+  fs.writeFileSync(status, JSON.stringify({ ...JSON.parse(fs.readFileSync(status, 'utf8')), apiEmail: alternate }));
+  assertPick(live);
+  const freshAt = verify(account);
+  mark(account, freshAt + 1); // Even the same selection needs verification after its marker.
+  assertPick(live);
+  verify(account, Date.now() - 120000);
+  assertPick(live);
+  verify(alternate);
+  assert.match(start(live).err, /^plan-changed:/, 'Even a fully confirmed different choice requires a new plan');
+  assert.equal(fs.existsSync(output), false);
+  verify(account);
+  const stopped = api('plan');
+  assert.equal(stopped.running.state, 'inactive'); assert.equal(stopped.running.accountRef, null);
+  assert.equal(stopped.choiceToken, live.choiceToken);
+  const autoLaunch = start(stopped); assert.equal(autoLaunch.code, 0, autoLaunch.out);
+  assert.ok(launcherWasIsolated() === account, 'Auto uses the owner-bound proof, not another terminal');
   assert.match(start({ revision: stopped.revision }).err, /^invalid-plan:/);
   assert.match(start({ ...stopped, revision: 'f'.repeat(64) }).err, /^stale-revision:/);
   assert.match(start(stopped, ['--resume', 'specific-session']).err, /^resume-unverified:/);
@@ -1375,21 +1409,20 @@ gapTests['models-desktop-launch'] = () => {
   setTerminal(owner, { state: 'finished', steps: [{ state: 'finished' }, { writeOnGet: { file: f.file, text: previous + '\n' } }] });
   assert.match(start(stopped).err, /^stale-revision:/); assert.equal(fs.existsSync(output), false);
   f.put(previous);
-  setTerminal(terminal, { labels: proof(alternate) });
-  const launched = start(stopped); assert.equal(launched.code, 0, launched.out); // The shell cannot replace the planned A1 with Claude.
-  assert.deepEqual(fs.readFileSync(output, 'utf8').trim().split(/\r?\n/), ['--provider', 'openai-codex', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
-  fs.unlinkSync(output);
   const evidence = path.join(f.dir, 'exhaustion.json');
-  fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ ...a1, observedAt: new Date().toISOString(), status: 'exhausted', remaining: 0 }] }));
+  fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ harness: 'claude', provider: 'anthropic', model: 'sonnet',
+    accountRef: stopped.candidates[0].accountRef, observedAt: new Date().toISOString(), status: 'exhausted', remaining: 0 }] }));
   assert.equal(f.invoke(['catalog', '--refresh', '--evidence-file', evidence], undefined, env).code, 0);
-  const blocked = api('plan'); assert.equal(blocked.candidates[1].reason, 'exhausted'); assert.equal(blocked.blocked.action, 'pick-account');
-  assert.equal(blocked.choiceToken, null);
-  assert.match(start(stopped).err, /^plan-changed:/, 'Changed eligibility forces a fresh plan at the same policy revision');
-  assert.match(start(blocked).err, /^claude-login-unverified: Sign in to Claude again or pick an exact saved account/);
-  assert.equal(fs.existsSync(output), true, 'Only the catalog executed the fake a1 list command'); fs.unlinkSync(output);
+  fs.unlinkSync(output); // Fake discovery wrote its argv.
+  const backup = api('plan'); assert.equal(backup.candidates[0].reason, 'exhausted'); assert.equal(backup.next, 1);
+  assert.match(start(stopped).err, /^plan-changed:/, 'The approved backup must not start on an old plan');
+  assert.equal(fs.existsSync(output), false);
+  const launched = start(backup); assert.equal(launched.code, 0, launched.out);
+  assert.deepEqual(fs.readFileSync(output, 'utf8').trim().split(/\r?\n/), ['--provider', 'openai-codex', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+  fs.unlinkSync(output); fs.rmSync(path.join(f.config, 'crew-model-catalog.json'));
   save({ preferred: { ...auto, accountRef: account }, effort: 'medium' });
   setTerminal(owner, { state: 'live', labels: proof(alternate) });
-  const pinned = api('plan'); assert.equal(pinned.identityTerminal, null);
+  const pinned = api('plan');
   assert.match(start(pinned).err, /^owner-live:/);
   setTerminal(owner, { state: 'finished' });
   assert.equal(api('plan').choiceToken, pinned.choiceToken);
@@ -1398,26 +1431,13 @@ gapTests['models-desktop-launch'] = () => {
   assert.deepEqual(args.slice(4), ['--', '--model', 'sonnet', '--effort', 'medium']);
   assert.ok(launcherWasIsolated() === account);
   assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
-  // Clean ownership release can remove owner.json. The plan's explicit evidence
-  // source still works, and an unowned home can plan with a named proof terminal.
-  save({ preferred: auto });
-  setTerminal(owner, { state: 'live', labels: proof(account) });
-  const beforeRelease = api('plan');
-  const ownerFile = path.join(f.home, 'owner.json');
+  save({ preferred: auto, backups: [a1] });
+  verify(account);
+  const beforeRelease = api('plan'); assert.equal(beforeRelease.next, 0);
   fs.unlinkSync(ownerFile);
-  setTerminal(owner, { state: 'finished' });
-  const released = api('plan', ['--identity-terminal', beforeRelease.identityTerminal]);
-  assert.equal(released.running.state, 'unowned'); assert.equal(released.choiceToken, beforeRelease.choiceToken);
-  assert.match(start({ ...beforeRelease, identityTerminal: null }).err, /^plan-changed:/);
-  const resumedAuto = start(beforeRelease); assert.equal(resumedAuto.code, 0, resumedAuto.out); assert.ok(launcherWasIsolated() === account);
-  const explicit = api('plan', ['--identity-terminal', terminal]);
-  assert.equal(explicit.next, 0);
-  const explicitLaunch = start(explicit); assert.equal(explicitLaunch.code, 0, explicitLaunch.out); assert.ok(launcherWasIsolated() === alternate);
-  setTerminal(terminal, { labels: proof(account) });
-  assert.match(start(explicit).err, /^plan-changed:/); assert.equal(fs.existsSync(output), false);
+  assertPick(beforeRelease); // An unowned home cannot use either terminal's account by inference.
   fakeModelAgent(bin, 'a1', `cd "$PWD" && ${shq(bashPath(process.execPath))} ${shq(bashPath(path.join(here, 'crew.mjs')))} start`);
   save({ preferred: a1, effort: 'low' });
-  fs.rmSync(path.join(f.config, 'crew-model-catalog.json'));
   const claim = start(api('plan'));
   assert.equal(claim.code, 0, claim.out); assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).terminal, terminal);
   assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
