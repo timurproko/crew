@@ -38,13 +38,13 @@ Optional root `coordinatorLaunch` never affects worker selection or the running 
 
 ```json
 {
-  "preferred": { "harness": "claude", "model": "sonnet", "accountRef": "auto" },
+  "preferred": { "harness": "a1", "provider": "openai-codex", "model": "gpt-6.2-sol" },
   "effort": "auto",
   "backups": []
 }
 ```
 
-`preferred` is `"auto"` (follow a nonempty backup order) or one choice. Claude choices take `harness: "claude"`, `model` and a private exact saved-login `accountRef`. Only the preferred choice can say `accountRef: "auto"`. That uses the current *verified* Claude login, or one unpinned preferred choice when unknown. Backups are then used as exact choices in their approved order; a backup login is never combined with the preferred model. A Codex-only backup is valid. A1/Pi choices take `harness`, `provider` and a separate `model` (e.g. `{"harness":"a1","provider":"openai-codex","model":"example"}`), without `accountRef`. A pin precedes the backups and duplicate choices are attempted once. `effort` is optional: `auto` omits an override; explicit values are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Syntax alone does not certify coordinator support. Managed Claude account Auto requires the recorded terminal's current verified labels and switcher session files to agree, with verification at least as new as the last switch. Missing or conflicting proof requires an exact account; the launcher starts nothing. See the [Models contract](models-contract.md) for catalog, inspection, planning and launch.
+`preferred` is `"auto"` (follow a nonempty backup order) or one choice. Claude choices take `harness: "claude"`, `model` and a private exact saved-login `accountRef`. A legacy Claude row with `accountRef: "auto"` remains readable but is skipped. Eligible approved backups remain in order; an account is never inferred or combined with another row's model. A Codex-only backup is valid. A1/Pi choices take `harness`, `provider` and a separate `model` (e.g. `{"harness":"a1","provider":"openai-codex","model":"example"}`), without `accountRef`. A pin precedes the backups and duplicate choices are attempted once. `effort` is optional: `auto` omits an override; explicit values are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Syntax alone does not certify coordinator support. Managed launch requires an exact saved Claude account. Worker account selection is unchanged. See the [Models contract](models-contract.md) for catalog, inspection, planning and launch.
 
 ## Explicit conversion and restore
 

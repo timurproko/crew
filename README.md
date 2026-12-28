@@ -539,7 +539,7 @@ models; explicit refresh discovers local A1 and Pi models without erasing saved 
 `crew coordinator inspect` and `plan` separate live evidence from the next saved choice.
 Without `coordinatorLaunch`, Start Crew keeps its existing profile and arguments. Managed
 launch is an explicit action inside a Core terminal: it rechecks the owner and revision and
-tries only the chosen profile. Claude Auto never starts under an unverified login. Changes
+tries only the chosen profile. A managed Claude choice requires an exact saved account. Changes
 never restart a coordinator or switch any worker. See [commands, JSON and Herdr wiring](docs/models-contract.md).
 
 ### Policy/content refusals need a person

@@ -384,7 +384,7 @@ Crew SHALL save the effective shared-quota preference for each new worker chain,
 
 ### Requirement: Coordinator launch policy is separate and passive
 
-Crew SHALL store and resolve optional home-wide `coordinatorLaunch` settings independently of worker dispatch. Unset settings SHALL preserve today's launcher. A configured policy SHALL resolve preferred choice or Auto, optional effort, and only explicitly approved backups. Resolution SHALL NOT start, switch, resume, authenticate or probe a coordinator session.
+Crew SHALL store and resolve optional home-wide `coordinatorLaunch` settings independently of worker dispatch. Unset settings SHALL preserve today's launcher. A configured policy SHALL resolve a preferred choice or the approved list order, plus optional effort. A managed Claude launch SHALL require an exact saved account. Resolution SHALL NOT start, switch, resume, authenticate or probe a coordinator session.
 
 #### Scenario: Preferred choice and ordered backups
 
@@ -394,12 +394,12 @@ Crew SHALL store and resolve optional home-wide `coordinatorLaunch` settings ind
 #### Scenario: Claude login Auto
 
 - **WHEN** the preferred Claude model uses account Auto and backups are configured
-- **THEN** Crew uses the verified current login, or one unpinned preferred choice when unknown, followed by the exact approved backup tuples in order without recombining their logins and models
+- **THEN** Crew shows the saved Auto row as skipped with `Pick a Claude account for the coordinator` and considers the approved backups in order without recombining their accounts and models
 
 #### Scenario: Claude login Auto without backups
 
 - **WHEN** the preferred Claude model uses account Auto and no backups are configured
-- **THEN** it resolves only to the current verified login or, when unknown, an unpinned launch, without error or expansion to other saved accounts
+- **THEN** Crew shows the saved row, asks for an exact Claude account and does not launch
 
 #### Scenario: Legacy home is converted
 
@@ -439,6 +439,11 @@ Crew SHALL advertise contract v1 without opening a home and expose a bounded JSO
 - **WHEN** a local client previews and applies typed edits with the current revision
 - **THEN** the same validation governs both operations, and applying changes only the requested policy and necessary version metadata while preserving unrelated settings
 
+#### Scenario: An identifier looks like a saved login
+
+- **WHEN** a custom model ID contains a known login, even without a separator, or an exact curated public pair coincidentally matches a selector
+- **THEN** Crew masks and refuses the custom identifier but preserves the public pair
+
 #### Scenario: Revision changes after preview
 
 - **WHEN** another writer changes the policy before apply or restore
@@ -460,7 +465,7 @@ Crew SHALL list bounded, sourced and dated harness, provider, model and login ob
 
 ### Requirement: Coordinator inspection distinguishes live evidence from next-start choices
 
-Crew SHALL report only verified current owner identity and launch facts as known. Next-start planning SHALL explain skipped choices without contacting a paid model or renewing credentials. The current verified Claude login SHALL take precedence for Claude account Auto, without introducing any account or provider outside the approved choices.
+Crew SHALL report only verified current owner identity and launch facts as known. Next-start planning SHALL explain skipped choices without contacting a paid model or renewing credentials. Managed plan and launch SHALL use the saved choices, not the current coordinator's account or session evidence.
 
 #### Scenario: Core evidence is stale or conflicting
 
@@ -469,8 +474,8 @@ Crew SHALL report only verified current owner identity and launch facts as known
 
 #### Scenario: A preferred choice cannot start
 
-- **WHEN** a candidate has a proven blocker or Claude account Auto cannot establish the current login
-- **THEN** the plan explains that skip and considers only explicitly approved backups in order; unknown quota alone is not a blocker
+- **WHEN** a saved row is ineligible, including a legacy Claude account Auto row or a known exhausted choice
+- **THEN** the plan shows why, selects the first eligible approved backup in order if one exists, and does not infer a login; unknown quota alone is not a blocker
 
 ### Requirement: Interactive coordinator launch is explicit and guarded
 
@@ -478,8 +483,8 @@ Crew SHALL require explicit new or exact resume intent, recheck owner and expect
 
 #### Scenario: The home is already owned or the revision is stale
 
-- **WHEN** another live coordinator owns the home, ownership cannot be resolved safely, or the expected revision no longer matches
-- **THEN** the managed launcher refuses before starting a harness
+- **WHEN** another live coordinator owns the home, ownership cannot be resolved safely, or the policy revision or exact planned choice no longer matches
+- **THEN** the managed launcher starts nothing, not even a backup
 
 #### Scenario: An exact session cannot be proven resumable
 

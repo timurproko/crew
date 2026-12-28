@@ -1763,13 +1763,13 @@ function normalizeDispatch(raw, file) {
 function coordinatorLaunchPolicy(raw, fail) {
   const where = 'coordinatorLaunch';
   if (!policyObject(raw)) fail(where, 'must be an object');
-  const checkChoice = (value, at, preferred) => {
+  const checkChoice = (value, at) => {
     if (!policyObject(value) || typeof value.harness !== 'string' || !Object.hasOwn(AGENTS, value.harness)) fail(at, 'must name a1, pi or claude');
     const { harness, provider, model, accountRef } = value;
     if (typeof model !== 'string' || !WORD.test(model)) fail(`${at}.model`, 'must name a model');
     if (harness === 'claude') {
       if (provider !== undefined) fail(`${at}.provider`, 'is implicit for Claude');
-      if (typeof accountRef !== 'string' || !ACCOUNT.test(accountRef) || (!preferred && accountRef === 'auto')) fail(`${at}.accountRef`, 'must name an exact Claude login (only the preferred choice accepts auto)');
+      if (typeof accountRef !== 'string' || !ACCOUNT.test(accountRef)) fail(`${at}.accountRef`, 'must name a Claude account or a saved legacy Auto choice');
       return { harness, model, accountRef };
     }
     if (accountRef !== undefined) fail(`${at}.accountRef`, 'is only supported by Claude');
@@ -1777,29 +1777,21 @@ function coordinatorLaunchPolicy(raw, fail) {
     return { harness, provider, model };
   };
   if (raw.backups !== undefined && !Array.isArray(raw.backups)) fail(`${where}.backups`, 'must be an ordered array');
-  const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`, false));
-  const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`, true);
+  const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`));
+  const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`);
   if (preferred === 'auto' && !backups.length) fail(`${where}.backups`, 'must contain a choice when preferred is auto');
   const effort = raw.effort === undefined || raw.effort === 'auto' ? null : raw.effort;
   if (raw.effort === null || (effort !== null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) fail(`${where}.effort`, 'must be a supported effort or auto');
   return { preferred, backups, effort };
 }
 
-// A passive resolution; verified current identity is optional, never discovered here.
-// A missing accountRef on a resolved Claude row means ordinary unpinned launch,
-// not an invitation to expand saved accounts. Entitlement and launch are separate.
-export function resolveCoordinatorLaunch(config, identity = null) {
+// Retain saved rows in order, even a legacy Claude account Auto row that cannot launch.
+export function resolveCoordinatorLaunch(config) {
   const policy = config.coordinatorLaunch;
   if (!policy) return { mode: 'legacy', candidates: [] };
   const { preferred, backups, effort } = policy;
-  const current = identity?.harness === 'claude' && identity.status === 'known' ? accountEmail(identity.account) : null;
-  let first = preferred === 'auto' ? [] : [preferred];
-  if (preferred !== 'auto' && preferred.harness === 'claude' && preferred.accountRef === 'auto') {
-    const { accountRef: ignored, ...choice } = preferred;
-    first = [current ? { ...choice, accountRef: current } : choice];
-  }
   const seen = new Set(), candidates = [];
-  for (const choice of [...first, ...backups]) {
+  for (const choice of preferred === 'auto' ? backups : [preferred, ...backups]) {
     const key = JSON.stringify([choice.harness, choice.provider, choice.model, choice.accountRef?.toLowerCase()]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -6602,33 +6594,17 @@ function modelCore(address) {
   } catch { return { state: 'unknown', t: null }; }
 }
 const unknownModelOwner = (state, reason) => ({ state, reason, harness: null, account: null, source: null, observedAt: null });
-function inspectModelCoordinator(h) {
+function inspectModelCoordinator(h, displayIdentity = false) {
   let owner;
   try { owner = JSON.parse(dispatchBytes(h.owner, 65536).bytes); }
   catch (error) { return error.code === 'ENOENT' ? unknownModelOwner('unowned', 'no-owner') : unknownModelOwner('unknown', 'owner-record-unverified'); }
   if (typeof owner?.terminal !== 'string' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(owner.terminal) || owner.terminal.startsWith('-')) return unknownModelOwner('unknown', 'owner-record-unverified');
-  const core = modelCore(owner.terminal), evidence = { terminal: owner.terminal, core, sessionDir: owner.coordinator?.configDir };
-  if (core.state === 'unknown') return { ...unknownModelOwner('unknown', 'core-unavailable'), ...evidence };
-  if (core.state !== 'live') return { ...unknownModelOwner('inactive', 'owner-not-live'), ...evidence };
+  const core = modelCore(owner.terminal);
+  if (core.state === 'unknown') return unknownModelOwner('unknown', 'core-unavailable');
+  if (core.state !== 'live') return unknownModelOwner('inactive', 'owner-not-live');
+  if (!displayIdentity) return { state: 'live' };
   const info = coordinatorIdentity(owner, { core });
-  return { ...info, ...evidence, state: 'live', reason: !info.harness ? 'harness-unverified' : info.harness === 'claude' && !info.account ? 'claude-login-unverified' : null };
-}
-// Unlike inspection, Auto requires agreement; neither a terminal label nor a
-// saved selection alone can authorize a fresh launch. Read the switch marker last.
-function modelAutoIdentity({ core, sessionDir }) {
-  if (!['live', 'finished'].includes(core?.state) || typeof sessionDir !== 'string' || !path.isAbsolute(sessionDir)) return null;
-  const labels = core.t?.labels, account = accountEmail(labels?.['custom.claude.email']), labelAt = Number(labels?.['custom.claude.at']);
-  if (!account || !labels['custom.claude.session'] || labels['custom.claude.state'] !== 'ok') return null;
-  try {
-    dispatchDir(sessionDir);
-    const read = name => JSON.parse(dispatchBytes(path.join(sessionDir, `account-switcher-${name}.json`), 65536).bytes);
-    const status = read('status'), selection = read('session'), time = Date.now();
-    const fresh = at => Number.isFinite(at) && at >= time - 60000 && at <= time + 5000;
-    if (!fresh(labelAt) || !fresh(status.at) || status.isolated !== true || status.state !== 'ok' || !(status.expiresAt > time) ||
-        !Number.isFinite(selection.at) || selection.at <= 0 || selection.at > Math.min(labelAt, status.at) ||
-        [status.email, status.apiEmail, selection.email].some(value => accountEmail(value) !== account)) return null;
-    return { harness: 'claude', status: 'known', account, observedAt: Math.min(labelAt, status.at), source: 'session-status' };
-  } catch { return null; }
+  return { ...info, state: 'live', reason: !info.harness ? 'harness-unverified' : info.harness === 'claude' && !info.account ? 'claude-login-unverified' : null };
 }
 function modelLaunchTerminal() {
   const terminal = me();
@@ -6672,7 +6648,7 @@ function admitModelLaunch(h, expected, terminal, adapter) {
       const seen = inspectModelCoordinator(h);
       if (['live', 'unknown'].includes(seen.state)) localSettingRefuse(seen.state === 'live' ? 'owner-live' : 'owner-unverified', 'The Crew owner must be verifiably stopped before launching.', 3);
       if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
-      const launch = adapter(seen);
+      const launch = adapter();
       if (modelSource(h).revision !== expected) localSettingRefuse('stale-revision', 'The coordinator policy changed; plan again.');
       const record = { terminal, process: spawnerIdentity(), nonce: randomUUID() }, file = coordinatorReservation(h);
       const fd = fs.openSync(file, 'wx', 0o600);
@@ -6701,7 +6677,7 @@ const modelCommands = createModelCommands({ home: modelsHome, source: modelSourc
   mutate: (h, flags) => migrateDispatch(h, { ...flags, desktop: true, guardHome: () => localWorkerSpaceHome(h.dir, h.identity) }),
   projectNameError, cleanProfile, inventory: modelInventory, executable: modelsExecutable, modelList: trustedModelList,
   catalogCache: modelCatalogCache, saveCatalog: saveModelCatalog, isolation: isolatedModelLauncher,
-  inspect: inspectModelCoordinator, autoIdentity: modelAutoIdentity, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
+  inspect: inspectModelCoordinator, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
   nativeLaunch: nativeModelLaunch, isolatedLaunch(file, account, args) {
     const launcher = isolatedModelLauncher();
     if (!launcher) localSettingRefuse('isolation-unavailable', 'Install the Claude account switcher with literal-argument launch support.', 4);
