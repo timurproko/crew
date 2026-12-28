@@ -71,11 +71,12 @@ crew project set <name> --github-account <login>   pin GitHub credentials withou
 crew project remove <name>               forget a project with no unfinished tasks
 crew start | crew end                    take or release the home for this session
 crew config context-limit [positive-percent]   show/change owner-set context renewal limit (default 100)
+crew config dispatch-migration preview | apply --expect REVISION | restore BACKUP_ID --expect REVISION
 crew config worker-space [combined|per-project]   show/change new-task space grouping (default combined)
 crew config worker-space --capabilities --json   discover local worker-space-only setter v1
 crew config worker-space --set-local <mode> --home <absolute-home> --json   set only this preference without terminal ownership
 crew spawn <id> --project <name> [--kind scout|ship] [--type <type>] [--auto-review] [who] "<task>"
-    who: [--agent a1|pi|claude] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n>] [--no-fallback]
+    who: [--agent a1|pi|claude] [--model <id>] [--effort <level>] [--account <claude account>] [--rule <n> | --level normal|creative|hard|simple | --pick <n>] [--no-fallback]
 crew agents [--role scout|ship|review|fix] [--project <name>] [who] [--json]   candidates and quota now, next choice marked
 crew relaunch <id> [who] ["<why>"]       end the current session and hand over working, reported, stopped or failed work; copy stays
 crew wait <id>... [--all] [--timeout seconds] [--no-fallback]   wake on any task/review/CI event; --all keeps the old report barrier
@@ -508,6 +509,26 @@ Claude profile.
   merged-task automatic finish described above. Only explicit PR discovery may publish
   the verified PR URL as terminal metadata (see below).
 
+### Worker levels and model policy
+
+Normal is the existing default with its role and project overrides; Creative work is rule 1
+in the selected coordinator's policy (or global policy). Crew does not match rule text.
+Hard and Simple use scoped Normal when no nonempty list applies. A configured chain that
+runs out of candidates never borrows from another level or coordinator. On demand is only
+used with `--pick`, which selects one configured row before account expansion and quota
+checks. Do not combine `--level`, `--pick` and `--rule`.
+
+```text
+crew agents --project demo --level creative
+crew spawn inspect --project demo --level hard "Inspect the change."
+crew spawn sample --project demo --pick 2 "Try this variant."
+```
+
+Worker changes affect new selection only. An existing worker keeps its saved candidates
+and effective shared-quota preference for unflagged relaunch, quota handover and context
+renewal; explicit reselection uses today's policy. Legacy files still work without a write.
+See [Crew model policy format, migration and restore](docs/model-policy.md).
+
 ### Policy/content refusals need a person
 
 A policy/content refusal is **not** a transient network error. For a current stopped
@@ -632,7 +653,7 @@ the first profile before override expansion, so add `--account` for one explicit
 keeping stdout valid JSON. Its existing `source` identifies the final list, including the
 coordinator path on a match. JSON represents an unknown account with null and its reason.
 
-Scoped tasks save their complete selected candidates and quota-measurement policy. Quota/login
+Tasks save their complete selected candidates and quota-measurement policy, including for global lists. Quota/login
 loss, a crashed worker and relaunch without selection flags use only that saved chain,
 even after the coordinator changes account or the config changes; its diagnostic says
 `saved task policy` rather than claiming the old account is the current coordinator. A singleton has nobody

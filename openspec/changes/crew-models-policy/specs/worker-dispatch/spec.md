@@ -65,8 +65,13 @@ Crew SHALL store and resolve optional home-wide `coordinatorLaunch` settings ind
 
 #### Scenario: Claude login Auto
 
-- **WHEN** the preferred Claude model uses account Auto
+- **WHEN** the preferred Claude model uses account Auto and backups are configured
 - **THEN** only explicitly listed Claude logins can resolve it, with the verified current login first if it is listed; no unlisted login or provider is invented
+
+#### Scenario: Claude login Auto without backups
+
+- **WHEN** the preferred Claude model uses account Auto and no backups are configured
+- **THEN** it resolves only to the current verified login or, when unknown, an unpinned launch, without error or expansion to other saved accounts
 
 #### Scenario: Legacy home is converted
 

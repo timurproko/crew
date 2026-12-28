@@ -19,7 +19,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crew-test-'));
 const fakeUser = path.join(root, 'user'); fs.mkdirSync(fakeUser);
 process.env.HOME = fakeUser; process.env.USERPROFILE = fakeUser;
-const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState, contextUsage, policyDiagnostic } = await import('./crew.mjs');
+const { validId, projectNameError, shq, bashPath, briefText, agentCommand, cleanProfile, validateDispatchPolicy, resolveCoordinatorLaunch, migrateDispatch, previewDispatchMigration, quotaVerdict, githubOwner, AGENTS, TOOLS, toolPath, autoModeGuard, main, snapshotCopy, repairFile, canonicalPrUrl, discoverTaskPrs, prObservation, rememberTaskPr, fleetTaskVisible, verifiedPrRead, coordinatorIdentity, approvalCovers, spawnerIdentity, spawnerState, contextUsage, policyDiagnostic } = await import('./crew.mjs');
 const slash = p => p.replace(/\\/g, '/');
 const WINDOWS = process.platform === 'win32';
 const githubFixture = name => JSON.parse(fs.readFileSync(path.join(here, 'docs', 'fixtures', 'github', name), 'utf8'));
@@ -544,6 +544,148 @@ gapTests['coordinator-dispatch'] = isolatedCore(() => {
     assert.equal(r.code, 2, JSON.stringify(value) + r.out); assert.ok(r.out.includes('crew-dispatch.json'), r.out); assert.ok(r.out.includes(field), r.out);
   }
 });
+gapTests['models-dispatch'] = isolatedCore(() => {
+  const f = identityFixture('levels'), dir = path.join(f.home, 'config'), file = path.join(dir, 'crew-dispatch.json');
+  const bin = path.join(f.dir, 'bin'), quota = path.join(f.dir, 'quota.mjs');
+  const account = 'scoped@example.test', other = 'other@example.test';
+  fs.mkdirSync(dir); fs.mkdirSync(bin);
+  for (const name of ['a1', 'pi', 'claude']) fs.writeFileSync(path.join(bin, name), '');
+  fs.writeFileSync(quota, `console.log(JSON.stringify({providers:[{provider:'codex',quotaSemantics:{status:'known',effectiveAvailability:[{scope:'all_models',effectivePercentRemaining:25}]}},{provider:'copilot',quotaSemantics:{status:'known',effectiveAvailability:[{scope:'all_models',effectivePercentRemaining:0}]}}]}));`);
+  const env = { CREW_NO_QUOTA: '0', CREW_TOOL_QUOTA_AXI: quota, CREW_AGENT_PATH: bin,
+    CREW_CLAUDE_LAUNCHER: path.join(f.dir, 'fake-claude.sh'), CREW_CLAUDE_ACCOUNTS: 'one@example.test,two@example.test', CREW_CLAUDE_ACCOUNT: 'two@example.test' };
+  const legacy = { default: [{ agent: 'a1', model: 'openai-codex/normal', floor: '50' }, { harness: 'pi', model: 'github-copilot/empty' },
+    { harness: 'claude', model: 'sonnet' }, { harness: 'a1', model: 'openai-codex/normal', effort: 'low' }], roles: { review: 'pi', fix: 'a1' },
+    projects: { demo: { default: 'claude', roles: { ship: { agent: 'pi', model: 'project/ship' } } }, 'crew:self': 'pi' },
+    rules: [{ when: 'Creative work: naming, copy, visuals', use: { agent: 'pi', effort: 'high' } }, { when: 'Second', use: ['a1', 'claude'] }],
+    coordinators: { [account]: { default: { harness: 'claude', model: 'literal' }, roles: { review: 'a1' }, projects: { demo: { default: 'pi', roles: { ship: 'a1' } } },
+      rules: [{ use: 'claude' }, { use: 'pi' }], shared_quota: true } }, custom: { unicode: 'cartes et idées', exact: '  hand edit  ' } };
+  const input = JSON.stringify(legacy, null, 2).replaceAll('\n', '\r\n') + '\r\n';
+  fs.writeFileSync(file, input); f.status(other); assert.equal(f.call(['start']).code, 0);
+  const show = args => { const r = f.call(['agents', '--json', ...args], env); assert.equal(r.code, 0, r.out); return JSON.parse(r.out); };
+  const cases = [[], ['--role', 'ship'], ['--role', 'review'], ['--role', 'fix', '--project', 'crew:self'], ['--project', 'demo', '--role', 'ship'],
+    ['--project', 'demo', '--role', 'review'], ['--rule', '1'], ['--rule', '2', '--project', 'demo'], ['--model', 'forced/model'], ['--effort', 'high'],
+    ['--agent', 'claude'], ['--agent', 'claude', '--account', 'another@example.test', '--no-fallback'], ['--agent', 'claude', '--no-fallback']];
+  const results = () => [other, account].map(email => cases.map(args => { f.status(email); return show(args); }));
+  const before = results();
+  assert.deepEqual(before[0][0].candidates.map(r => [r.status, r.next]), [['low', false], ['exhausted', false], ['unknown', true], ['unknown', false]]);
+  assert.deepEqual(before[0][0].candidates.slice(2).map(p => p.account), ['two@example.test', 'one@example.test']);
+  assert.equal(before[1][0].candidates.length, 1); assert.equal(before[1][0].candidates[0].account, undefined);
+  assert.equal(fs.readFileSync(file, 'utf8'), input, 'Legacy selection is strictly read-only');
+  const preview = f.call(['config', 'dispatch-migration', 'preview'], env, 'inspector');
+  assert.equal(preview.code, 0, preview.out);
+  const revision = /revision: ([a-f0-9]{64})/.exec(preview.out)[1];
+  const apply = ['config', 'dispatch-migration', 'apply', '--expect', revision];
+  assert.notEqual(f.call(apply, env, 'inspector').code, 0, 'Non-owner may preview, but cannot apply');
+  const response = f.call(apply, env); assert.equal(response.code, 0, response.out);
+  const converted = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(converted, { ...legacy, policyVersion: 1, levels: { hard: {}, simple: {}, 'on-demand': {} } });
+  assert.deepEqual(results(), before, 'Existing selection remains byte-for-byte identical as JSON');
+  assert.equal(resolveCoordinatorLaunch(validateDispatchPolicy(fs.readFileSync(file), file).config).mode, 'legacy', 'Conversion cannot add launch backups');
+  f.status(account);
+  assert.deepEqual(show(['--level', 'hard', '--project', 'demo']), show(['--project', 'demo']));
+  assert.deepEqual(show(['--level', 'simple']), show([]));
+  assert.deepEqual(show(['--level', 'creative']), show(['--rule', '1']));
+  converted.levels.hard = { default: 'a1' };
+  converted.coordinators[account].levels = { hard: { projects: { demo: { roles: { ship: { profiles: [{ harness: 'pi', effort: 'auto' }, { harness: 'a1', effort: 'low' }], effort: 'high' } } } } },
+    'on-demand': { default: ['pi', { harness: 'claude', model: 'picked' }] } };
+  fs.writeFileSync(file, JSON.stringify(converted));
+  assert.deepEqual(show(['--level', 'hard', '--role', 'ship', '--project', 'demo']).candidates.map(p => [p.harness, p.effort]), [['pi', 'high'], ['a1', 'low']]);
+  assert.equal(show(['--level', 'hard']).candidates[0].model, 'literal', 'A scoped level does not borrow from the global one');
+  const picked = show(['--pick', '2']).candidates;
+  assert.deepEqual(picked.map(p => [p.harness, p.model, p.account]), [['claude', 'picked', undefined]]);
+  assert.equal(show([]).candidates[0].model, 'literal', 'On demand never displaces scoped Normal');
+  for (const flags of [['--pick', '3'], ['--pick', '0'], ['--pick', '1.0'], ['--pick', '-1'], ['--pick'], ['--pick=1'], ['--level', 'on-demand'],
+    ['--level', 'normal', '--rule', '1'], ['--pick', '1', '--level', 'hard'], ['--pick', '1', '--pick', '2']]) {
+    const r = f.call(['agents', ...flags], env); assert.equal(r.code, 2, r.out);
+  }
+  f.status(other); converted.levels.hard.default = ['pi', { harness: 'pi', model: 'github-copilot/empty' }];
+  fs.rmSync(path.join(bin, 'pi')); fs.writeFileSync(file, JSON.stringify(converted));
+  const unavailable = show(['--level', 'hard']); assert.ok(unavailable.candidates.every(p => p.status === 'missing' && !p.next));
+  assert.ok(unavailable.source.startsWith('levels.hard'), 'Unavailable nonempty chain never borrows Normal');
+});
+
+gapTests['models-coordinator-launch'] = () => {
+  const file = 'fixture.json', claude = (accountRef, model = 'sonnet') => ({ harness: 'claude', model, accountRef });
+  const a1 = { harness: 'a1', provider: 'example-provider', model: 'vendor/demo' }, current = 'current@example.test', second = 'second@example.test';
+  const verified = { harness: 'claude', status: 'known', account: current.toUpperCase() };
+  const parse = raw => validateDispatchPolicy(Buffer.from(JSON.stringify(raw)), file).config;
+  const cfg = policy => parse({ policyVersion: 1, coordinatorLaunch: policy, default: 'pi' });
+  const resolve = (policy, owner) => resolveCoordinatorLaunch(cfg(policy), owner);
+  assert.deepEqual(resolveCoordinatorLaunch(parse({ default: 'pi' }), verified), { mode: 'legacy', candidates: [] });
+  assert.deepEqual(resolve({ preferred: claude('auto') }, verified).candidates, [claude(current)]);
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [] }, { ...verified, status: 'unknown' }).candidates, [{ harness: 'claude', model: 'sonnet' }]);
+  assert.deepEqual(resolve({ preferred: a1, backups: [a1, claude(second)] }).candidates, [a1, claude(second)]);
+  assert.deepEqual(resolve({ preferred: 'auto', backups: [a1, claude(current)], effort: 'medium' }, verified).candidates,
+    [{ ...a1, effort: 'medium' }, { ...claude(current), effort: 'medium' }]);
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [claude(second), a1, claude(current)] }, verified).candidates,
+    [claude(current), claude(second), a1]);
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [claude(second)] }, verified).candidates, [claude(second)], 'An unlisted verified login is not added to a configured approved order');
+  for (const invalid of [null, {}, { preferred: 'auto' }, { preferred: { ...a1, accountRef: current } }, { preferred: a1, effort: 'custom-bad' },
+    { preferred: a1, backups: [claude('auto')] }, { preferred: { harness: 'codex', model: 'demo' } }, { preferred: a1, backups: null }]) assert.throws(() => cfg(invalid), /coordinatorLaunch/);
+  assert.throws(() => parse({ policyVersion: 2, default: 'pi' }), /policyVersion.*unsupported/);
+  assert.throws(() => parse({ policyVersion: 1, default: 'pi', coordinators: { [second]: {
+    default: 'pi', coordinatorLaunch: { preferred: a1 },
+  } } }), /coordinators\[1\].coordinatorLaunch/);
+};
+
+gapTests['models-migration-safety'] = () => {
+  const dir = path.join(root, 'migration-safety'), config = path.join(dir, 'config'), file = path.join(config, 'crew-dispatch.json');
+  const h = { dir }, original = '{"default":"pi", "hand": {"large": 9007199254740993123, "unicode": "\\u00e9"}}\r\n';
+  fs.mkdirSync(config, { recursive: true });
+  const put = text => fs.writeFileSync(file, text);
+  const read = () => fs.readFileSync(file, 'utf8');
+  const apply = () => migrateDispatch(h, { expect: previewDispatchMigration(h).revision });
+  assert.deepEqual(previewDispatchMigration(h), { version: 'missing', revision: null });
+  put(original);
+  const { revision } = previewDispatchMigration(h);
+  put(original + ' ');
+  assert.throws(() => migrateDispatch(h, { expect: revision }), /Stale dispatch revision/); assert.equal(read(), original + ' ');
+  const lock = path.join(config, 'crew-dispatch.lock'); fs.writeFileSync(lock, 'legacy lock');
+  assert.throws(apply, /locked by another writer/); assert.equal(fs.readFileSync(lock, 'utf8'), 'legacy lock'); fs.unlinkSync(lock);
+  for (const [invalid, reason] of [['{"default":"pi","x":{"k":0,"\\u006b":1}}', /duplicate key/], ['{"policyVersion":2}', /unsupported/],
+    ['{"default":"pi","levels":{}}', /reserved/], ['{"default":"pi","projects":{"demo":{"roles":{"ship":{"harness":"oops"}}}}}', /projects\[1\].roles.ship/],
+    ['{"default":"pi","coordinators":{"private@example.test":{"rules":false}}}', /coordinators\[1\].rules/]]) {
+    put(invalid);
+    assert.throws(() => previewDispatchMigration(h), error => reason.test(error.message) && !error.message.includes('private@example.test'));
+    assert.equal(read(), invalid);
+  }
+  put(original);
+  const snapshot = apply(), backup = path.join(config, `.crew-dispatch-${snapshot.backup}`, 'original.json');
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+  assert.ok(read().includes('9007199254740993123')); assert.ok(read().includes('\\u00e9'));
+  if (!WINDOWS) assert.equal(fs.statSync(backup).mode & 0o077, 0);
+  assert.throws(() => migrateDispatch(h, { restore: '../original.json', expect: snapshot.revision }), /backup ID/);
+  fs.appendFileSync(backup, ' ');
+  assert.throws(() => migrateDispatch(h, { restore: snapshot.backup, expect: snapshot.revision }), /backup failed byte verification/);
+  fs.writeFileSync(backup, original);
+  assert.equal(migrateDispatch(h, { restore: snapshot.backup, expect: snapshot.revision }).revision, revision);
+  assert.equal(read(), original, 'Restore reinstates exact bytes, not a reconstruction');
+  // Inject rename and readback faults at the native I/O boundary, not via a
+  // production fault switch. Never touch files outside this temporary home.
+  const rename = fs.renameSync, readFile = fs.readFileSync;
+  try {
+    fs.renameSync = (src, dest) => {
+      if (dest === file) throw Object.assign(new Error('fixture rename refused'), { code: 'EIO' });
+      return rename(src, dest);
+    };
+    assert.throws(apply, /replacing dispatch.*Private backup/); assert.equal(read(), original);
+    let corruptNextRead = false;
+    fs.renameSync = (src, dest) => { rename(src, dest); if (dest === file) corruptNextRead = true; };
+    fs.readFileSync = (src, ...args) => {
+      const result = readFile(src, ...args);
+      if (typeof src === 'number' && corruptNextRead) {
+        corruptNextRead = false;
+        if (Buffer.isBuffer(result) && result.includes('policyVersion')) return Buffer.from('bad readback');
+      }
+      return result;
+    };
+    assert.throws(apply, /did not verify; original bytes restored.*Private backup/); assert.equal(read(), original);
+    fs.readFileSync = readFile;
+    fs.renameSync = (src, dest) => { rename(src, dest); if (dest === file) fs.appendFileSync(file, ' '); };
+    assert.throws(apply, /did not verify.*Private backup/); assert.ok(read().endsWith('\r\n ')); assert.equal(JSON.parse(read()).policyVersion, 1);
+  } finally { fs.renameSync = rename; fs.readFileSync = readFile; }
+};
+
 gapTests['coordinator-harness'] = isolatedCore(() => {
   const f = identityFixture('harness'), malformed = 'bad@example.test', other = 'other@example.test';
   const dispatch = path.join(f.home, 'config', 'crew-dispatch.json');
@@ -4490,6 +4632,44 @@ function contextFixture(name) {
   const spawn = (id, flags = []) => { const result = call(['spawn', id, '--project', 'demo', ...flags, 'Count lines.']); assert.equal(result.code, 0, result.out); return f.task(id); };
   return { ...f, call, high, bin, spawn };
 }
+
+gapTests['models-saved-policy'] = () => {
+  const f = contextFixture('models-saved-policy'), config = path.join(f.home, 'config'), file = path.join(config, 'crew-dispatch.json');
+  const quota = path.join(f.dir, 'quota.mjs'), log = path.join(f.dir, 'reads.log');
+  const env = { CREW_NO_QUOTA: '0', CREW_TOOL_QUOTA_AXI: quota };
+  fs.mkdirSync(config); fs.writeFileSync(quota, `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(log)}, 'read\\n'); console.log('{"providers":[]}');`);
+  const original = { shared_quota: true, default: [{ harness: 'a1', model: 'openai-codex/first' }, { harness: 'pi', model: 'github-copilot/second' }] };
+  const put = value => fs.writeFileSync(file, JSON.stringify(value));
+  put(original);
+  const old = f.spawn('legacy-chain');
+  const h = { dir: f.home }; migrateDispatch(h, { expect: previewDispatchMigration(h).revision });
+  const automatic = f.spawn('converted-auto'), renewal = f.spawn('context'), remembered = f.spawn('remembered'), historical = f.spawn('historical');
+  for (const task of [automatic, renewal, remembered, historical]) {
+    assert.deepEqual(task.candidates, old.candidates);
+    assert.deepEqual(task.chain, old.chain);
+    assert.deepEqual(task.dispatch, old.dispatch);
+  }
+  fs.writeFileSync(file, '{invalid JSON');
+  let r = f.call(['relaunch', remembered.id], env); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(remembered.id).launch.model, 'github-copilot/second');
+  setTerminal(automatic.terminal, { status: { state: 'error', app: 'a1' }, screen: 'usage limit reached' });
+  r = f.call(['wait', automatic.id, '--timeout', '2'], env); assert.equal(r.code, 124, r.out);
+  assert.equal(f.task(automatic.id).launch.model, 'github-copilot/second');
+  f.high(renewal); r = f.call(['wait', renewal.id, '--timeout', '2'], env); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(renewal.id).launch.model, 'openai-codex/first');
+  assert.equal(fs.existsSync(log), false, 'Saved global measurement policy never probes after the config becomes invalid');
+  put({ ...original, policyVersion: 1, shared_quota: false, levels: { hard: { default: [{ harness: 'pi', model: 'github-copilot/new' }] },
+    'on-demand': { default: [{ harness: 'pi', model: 'github-copilot/picked' }] } } });
+  const picked = f.spawn('on-demand', ['--pick', '1']); assert.equal(picked.launch.model, 'github-copilot/picked'); assert.deepEqual(picked.chain, []);
+  r = f.call(['relaunch', remembered.id, '--level', 'hard'], env); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(remembered.id).launch.model, 'github-copilot/new'); assert.equal(f.task(remembered.id).dispatch.sharedQuota, false);
+  assert.ok(fs.existsSync(log), 'Explicit reselection reads the current measurement policy');
+  fs.unlinkSync(log);
+  const { dispatch, ...legacyRecord } = historical; f.save(legacyRecord);
+  r = f.call(['relaunch', historical.id], env); assert.equal(r.code, 0, r.out);
+  assert.equal(f.task(historical.id).launch.model, 'github-copilot/second');
+  assert.ok(fs.existsSync(log), 'An older task without measurement evidence retains its command-specific behavior');
+};
 
 gapTests['context-renewal'] = () => {
   const fixtures = JSON.parse(fs.readFileSync(path.join(here, 'docs/fixtures/context-status.json'), 'utf8'));
