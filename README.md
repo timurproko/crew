@@ -452,8 +452,8 @@ Claude profile.
   temporary folder (`session-dir.js refresh <account> --into <folder>`, which also rotates
   tokens that are about to expire, under the plugin's lock), quota-axi reads exactly that
   folder (`CLAUDE_CONFIG_DIR=<folder> quota-axi --provider claude --profile-only --json`), and
-  the folder is removed. Ordinary initial selection skips quota and installation checks for
-  one candidate; `crew agents` and hand-over check even one. `shared_quota: true` disables
+  the folder is removed. Legacy initial selection skips quota and installation checks for
+  one candidate; `--level`, `--pick`, `crew agents` and hand-over check even one. `shared_quota: true` disables
   quota reads; so do `CREW_NO_QUOTA=1` and a missing quota-axi. Installation checks still apply
   when choosing among candidates or inspecting them.
 - **While work is under way.** `crew wait` looks at a worker that is no longer working: when

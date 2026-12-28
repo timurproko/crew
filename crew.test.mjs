@@ -2,6 +2,7 @@
 // terminal, agent or machine is touched; the live checks are recorded in README.md.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
@@ -555,7 +556,7 @@ gapTests['models-dispatch'] = isolatedCore(() => {
     CREW_CLAUDE_LAUNCHER: path.join(f.dir, 'fake-claude.sh'), CREW_CLAUDE_ACCOUNTS: 'one@example.test,two@example.test', CREW_CLAUDE_ACCOUNT: 'two@example.test' };
   const legacy = { default: [{ agent: 'a1', model: 'openai-codex/normal', floor: '50' }, { harness: 'pi', model: 'github-copilot/empty' },
     { harness: 'claude', model: 'sonnet' }, { harness: 'a1', model: 'openai-codex/normal', effort: 'low' }], roles: { review: 'pi', fix: 'a1' },
-    projects: { demo: { default: 'claude', roles: { ship: { agent: 'pi', model: 'project/ship' } } }, 'crew:self': 'pi' },
+    projects: { demo: { default: 'claude', roles: { ship: { agent: 'pi', model: 'project/ship' } }, custom: { levels: 'uninterpreted note' } }, 'crew:self': 'pi' },
     rules: [{ when: 'Creative work: naming, copy, visuals', use: { agent: 'pi', effort: 'high' } }, { when: 'Second', use: ['a1', 'claude'] }],
     coordinators: { [account]: { default: { harness: 'claude', model: 'literal' }, roles: { review: 'a1' }, projects: { demo: { default: 'pi', roles: { ship: 'a1' } } },
       rules: [{ use: 'claude' }, { use: 'pi' }], shared_quota: true } }, custom: { unicode: 'cartes et idées', exact: '  hand edit  ' } };
@@ -602,6 +603,45 @@ gapTests['models-dispatch'] = isolatedCore(() => {
   fs.rmSync(path.join(bin, 'pi')); fs.writeFileSync(file, JSON.stringify(converted));
   const unavailable = show(['--level', 'hard']); assert.ok(unavailable.candidates.every(p => p.status === 'missing' && !p.next));
   assert.ok(unavailable.source.startsWith('levels.hard'), 'Unavailable nonempty chain never borrows Normal');
+
+  // Ordinary legacy reads preserve the former interpretation, but the same
+  // misplaced setting cannot be converted or silently ignored in a v1 read.
+  const invalidAt = [
+    ['projects.demo.levels', { projects: { demo: { default: 'a1', levels: { hard: { default: 'unsupported' } } } } }],
+    ['projects.demo.coordinatorLaunch', { projects: { demo: { default: 'a1', coordinatorLaunch: { preferred: 42 } } } }],
+    ['projects.demo.policyVersion', { projects: { demo: { default: 'a1', policyVersion: 1 } } }],
+    ['projects.demo.projects', { projects: { demo: { default: 'a1', projects: {} } } }],
+    ['default[0].coordinators', { default: [{ harness: 'a1', coordinators: {} }] }],
+    ['rules[0].shared_quota', { rules: [{ use: 'a1', shared_quota: false }] }],
+  ];
+  const configFiles = fs.readdirSync(dir);
+  for (const [at, shape] of invalidAt) {
+    const raw = { default: 'a1', ...shape }, bytes = JSON.stringify(raw);
+    fs.writeFileSync(file, bytes);
+    assert.equal(show(['--project', 'demo']).candidates[0].harness, 'a1', 'A legacy reader did not interpret the extra key');
+    const check = r => { assert.equal(r.code, 2, r.out); assert.ok(r.out.includes(`${at} is reserved`), r.out); };
+    check(f.call(['config', 'dispatch-migration', 'preview'], env));
+    check(f.call(['config', 'dispatch-migration', 'apply', '--expect', createHash('sha256').update(bytes).digest('hex')], env));
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    fs.writeFileSync(file, JSON.stringify({ ...raw, policyVersion: 1 }));
+    check(f.call(['agents', '--project', 'demo', '--json'], env));
+  }
+  assert.deepEqual(fs.readdirSync(dir), configFiles, 'Refusals made no backups or temporary files');
+  for (const [at, patch] of [
+    ['levels.hard.policyVersion', { levels: { hard: { default: 'a1', policyVersion: 1 } } }],
+    ['levels.hard.projects.demo.levels', { levels: { hard: { projects: { demo: { default: 'a1', levels: {} } } } } }],
+    ['coordinators[1].projects.demo.coordinatorLaunch', { coordinators: { [account]: { default: 'a1', projects: { demo: { default: 'a1', coordinatorLaunch: {} } } } } }],
+    ['default.profiles[0].levels', { default: { profiles: [{ harness: 'a1', levels: {} }] } }],
+    ['coordinatorLaunch.backups[0].levels', { coordinatorLaunch: { preferred: 'auto', backups: [{ harness: 'pi', provider: 'example', model: 'model', levels: {} }] } }],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ policyVersion: 1, default: 'a1', ...patch }));
+    const r = f.call(['agents', '--json'], env); assert.equal(r.code, 2, r.out); assert.ok(r.out.includes(`${at} is reserved`), r.out);
+  }
+  // Unrecognized metadata itself is not a policy scope, even when it contains a familiar key.
+  const scopedMetadata = { default: { harness: 'a1', annotation: { policyVersion: 'note' } }, annotation: { levels: 'note' } };
+  fs.writeFileSync(file, JSON.stringify({ policyVersion: 1, default: 'a1', coordinators: { [account]: scopedMetadata } }));
+  f.status(account);
+  assert.equal(show([]).source, `coordinators.${account}.default`);
 });
 
 gapTests['models-coordinator-launch'] = () => {
@@ -617,9 +657,12 @@ gapTests['models-coordinator-launch'] = () => {
   assert.deepEqual(resolve({ preferred: a1, backups: [a1, claude(second)] }).candidates, [a1, claude(second)]);
   assert.deepEqual(resolve({ preferred: 'auto', backups: [a1, claude(current)], effort: 'medium' }, verified).candidates,
     [{ ...a1, effort: 'medium' }, { ...claude(current), effort: 'medium' }]);
-  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [claude(second), a1, claude(current)] }, verified).candidates,
-    [claude(current), claude(second), a1]);
-  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [claude(second)] }, verified).candidates, [claude(second)], 'An unlisted verified login is not added to a configured approved order');
+  const backups = [a1, claude(second, 'haiku'), claude(current), claude(second, 'opus')];
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups }, verified).candidates,
+    [claude(current), a1, claude(second, 'haiku'), claude(second, 'opus')], 'Only an exact duplicate is removed; backup models, logins and order stay approved');
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups: [a1] }, verified).candidates, [claude(current), a1]);
+  assert.deepEqual(resolve({ preferred: claude('auto'), backups }, { ...verified, status: 'unknown' }).candidates,
+    [{ harness: 'claude', model: 'sonnet' }, ...backups], 'No backup supplies an account to the preferred choice');
   for (const invalid of [null, {}, { preferred: 'auto' }, { preferred: { ...a1, accountRef: current } }, { preferred: a1, effort: 'custom-bad' },
     { preferred: a1, backups: [claude('auto')] }, { preferred: { harness: 'codex', model: 'demo' } }, { preferred: a1, backups: null }]) assert.throws(() => cfg(invalid), /coordinatorLaunch/);
   assert.throws(() => parse({ policyVersion: 2, default: 'pi' }), /policyVersion.*unsupported/);
@@ -643,7 +686,7 @@ gapTests['models-migration-safety'] = () => {
   const lock = path.join(config, 'crew-dispatch.lock'); fs.writeFileSync(lock, 'legacy lock');
   assert.throws(apply, /locked by another writer/); assert.equal(fs.readFileSync(lock, 'utf8'), 'legacy lock'); fs.unlinkSync(lock);
   for (const [invalid, reason] of [['{"default":"pi","x":{"k":0,"\\u006b":1}}', /duplicate key/], ['{"policyVersion":2}', /unsupported/],
-    ['{"default":"pi","levels":{}}', /reserved/], ['{"default":"pi","projects":{"demo":{"roles":{"ship":{"harness":"oops"}}}}}', /projects\[1\].roles.ship/],
+    ['{"default":"pi","levels":{}}', /reserved/], ['{"default":"pi","projects":{"demo":{"roles":{"ship":{"harness":"oops"}}}}}', /projects\.demo\.roles\.ship/],
     ['{"default":"pi","coordinators":{"private@example.test":{"rules":false}}}', /coordinators\[1\].rules/]]) {
     put(invalid);
     assert.throws(() => previewDispatchMigration(h), error => reason.test(error.message) && !error.message.includes('private@example.test'));
@@ -4669,6 +4712,25 @@ gapTests['models-saved-policy'] = () => {
   r = f.call(['relaunch', historical.id], env); assert.equal(r.code, 0, r.out);
   assert.equal(f.task(historical.id).launch.model, 'github-copilot/second');
   assert.ok(fs.existsSync(log), 'An older task without measurement evidence retains its command-specific behavior');
+};
+
+gapTests['models-singleton-eligibility'] = () => {
+  const f = contextFixture('models-singleton'), dir = path.join(f.home, 'config'), file = path.join(dir, 'crew-dispatch.json');
+  fs.mkdirSync(dir); fs.rmSync(path.join(f.bin, 'pi'));
+  const put = raw => fs.writeFileSync(file, JSON.stringify(raw));
+  put({ policyVersion: 1, default: 'a1', rules: [{ use: 'pi' }], levels: { hard: { default: 'pi' }, 'on-demand': { default: 'pi' } } });
+  const launches = () => readWorld().log.filter(a => a[0] === 'run').length, before = launches();
+  for (const [id, ...flags] of [['hard', '--level', 'hard'], ['creative', '--level', 'creative'], ['pick', '--pick', '1']]) {
+    const r = f.call(['spawn', id, '--project', 'demo', ...flags, 'Test.']);
+    assert.equal(r.code, 8, r.out); assert.match(r.out, /pi is not installed/);
+    assert.equal(fs.existsSync(path.join(f.home, 'tasks', id)), false);
+  }
+  assert.equal(launches(), before, 'A refused singleton does not reach admission or Core');
+  const rule = f.spawn('numbered-rule', ['--rule', '1']); assert.equal(rule.agent, 'pi');
+  put({ default: 'pi' });
+  const legacy = f.spawn('unflagged-legacy'); assert.equal(legacy.agent, 'pi');
+  assert.match(Object.values(legacy.candidateChecks.facts)[0].note, /not checked/);
+  assert.equal(launches(), before + 2, 'The legacy singleton shortcut is unchanged');
 };
 
 gapTests['context-renewal'] = () => {

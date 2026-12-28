@@ -342,12 +342,17 @@ Crew spawn and agents SHALL accept Normal, Creative work, Hard and Simple as exp
 #### Scenario: Creative work is requested
 
 - **WHEN** a caller requests Creative work
-- **THEN** Crew resolves it exactly as rule 1 in the selected policy, including refusal if that rule does not exist
+- **THEN** Crew uses the same list as rule 1 in the selected policy, including refusal if that rule does not exist
 
 #### Scenario: Configured level is exhausted
 
 - **WHEN** a nonempty selected level has no usable candidate
 - **THEN** Crew refuses rather than substituting Normal or borrowing from another coordinator policy
+
+#### Scenario: An explicit selector resolves to one candidate
+
+- **WHEN** a launch with `--level` or `--pick` resolves to one candidate
+- **THEN** Crew checks it and refuses known unavailability before admission; legacy launches without either flag retain their singleton shortcut
 
 ### Requirement: On demand requires an explicit pick
 
@@ -389,7 +394,7 @@ Crew SHALL store and resolve optional home-wide `coordinatorLaunch` settings ind
 #### Scenario: Claude login Auto
 
 - **WHEN** the preferred Claude model uses account Auto and backups are configured
-- **THEN** only explicitly listed Claude logins can resolve it, with the verified current login first if it is listed; no unlisted login or provider is invented
+- **THEN** Crew uses the verified current login, or one unpinned preferred choice when unknown, followed by the exact approved backup tuples in order without recombining their logins and models
 
 #### Scenario: Claude login Auto without backups
 
@@ -414,6 +419,11 @@ Crew SHALL read legacy dispatch without writing it. Apply and restore SHALL use 
 
 - **WHEN** the file changed after preview or contains unsupported versions, duplicate keys, conflicting reserved fields or invalid known fields in any scope
 - **THEN** the mutation refuses with a clear location or revision reason without exposing account configuration contents
+
+#### Scenario: A reserved key is misplaced
+
+- **WHEN** conversion or a direct v1 read finds a reserved setting outside its defined scope
+- **THEN** Crew refuses with the field path and does not drop unrelated metadata; ordinary unversioned reads keep their legacy behavior
 
 #### Scenario: Restore is requested or verification fails
 

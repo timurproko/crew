@@ -1643,7 +1643,7 @@ function levelLists(value, where, { list, roles, projects, fail }) {
   return Object.fromEntries(Object.entries(value).map(([name, level]) => {
     const at = `${where}.${name}`;
     if (!WORKER_LEVELS.includes(name)) fail(where, 'contains an unknown worker level');
-    if (!policyObject(level) || ['coordinators', 'coordinatorLaunch', 'rules', 'shared_quota', 'levels'].some(key => Object.hasOwn(level, key))) fail(at, 'must be a worker level with only worker-list settings');
+    if (!policyObject(level)) fail(at, 'must be a worker level object');
     return [name, { default: list(level.default, `${at}.default`), roles: roles(level.roles, `${at}.roles`), projects: projects(level.projects, `${at}.projects`) }];
   }));
 }
@@ -1656,7 +1656,9 @@ function coordinatorSections(raw, file, shared, versioned = false) {
   };
   const object = (value, where, allowed) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) fail(where, 'must be an object');
-    const bad = allowed && Object.keys(value).find(key => !allowed.includes(key));
+    // Legacy owner sections keep their original allowlist. V1 checks reserved
+    // keys in auditDispatch and can carry unrelated metadata like global lists.
+    const bad = allowed && (!versioned || allowed === ROLES) && Object.keys(value).find(key => !allowed.includes(key));
     if (bad) fail(`${where}.${bad}`, 'is not a supported field');
     return value;
   };
@@ -1700,7 +1702,7 @@ function coordinatorSections(raw, file, shared, versioned = false) {
     const where = `coordinators.${key}`, email = accountEmail(key);
     if (!email) fail(where, 'must be keyed by a complete account email');
     if (sections.has(email)) fail(where, `duplicates coordinator ${email} after case normalization`);
-    const section = object(value, where, ['default', 'roles', 'projects', 'rules', 'shared_quota', ...(versioned ? ['levels'] : [])]);
+    const section = object(value, where, ['default', 'roles', 'projects', 'rules', 'shared_quota']);
     if (section.shared_quota !== undefined && typeof section.shared_quota !== 'boolean') fail(`${where}.shared_quota`, 'must be a boolean');
     if (section.rules !== undefined && !Array.isArray(section.rules)) fail(`${where}.rules`, 'must be an array');
     const rules = (section.rules ?? []).map((rule, i) => {
@@ -1774,7 +1776,6 @@ function coordinatorLaunchPolicy(raw, fail) {
   const backups = (raw.backups ?? []).map((p, i) => checkChoice(p, `${where}.backups[${i}]`, false));
   const preferred = raw.preferred === 'auto' ? 'auto' : checkChoice(raw.preferred, `${where}.preferred`, true);
   if (preferred === 'auto' && !backups.length) fail(`${where}.backups`, 'must contain a choice when preferred is auto');
-  if (preferred !== 'auto' && preferred.accountRef === 'auto' && backups.length && !backups.some(p => p.harness === 'claude')) fail(`${where}.backups`, 'must include a listed Claude login for preferred account auto when backups are configured');
   const effort = raw.effort === undefined || raw.effort === 'auto' ? null : raw.effort;
   if (raw.effort === null || (effort !== null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) fail(`${where}.effort`, 'must be a supported effort or auto');
   return { preferred, backups, effort };
@@ -1788,19 +1789,10 @@ export function resolveCoordinatorLaunch(config, identity = null) {
   if (!policy) return { mode: 'legacy', candidates: [] };
   const { preferred, backups, effort } = policy;
   const current = identity?.harness === 'claude' && identity.status === 'known' ? accountEmail(identity.account) : null;
-  let first = [];
-  if (preferred !== 'auto') {
-    if (preferred.harness !== 'claude' || preferred.accountRef !== 'auto') first = [preferred];
-    else {
-      const { accountRef: ignored, ...choice } = preferred;
-      if (!backups.length) first = [current ? { ...choice, accountRef: current } : choice];
-      else {
-        const listed = backups.filter(p => p.harness === 'claude').map(p => p.accountRef);
-        const index = listed.findIndex(a => a.toLowerCase() === current);
-        if (index > 0) listed.unshift(...listed.splice(index, 1));
-        first = listed.map(accountRef => ({ ...choice, accountRef }));
-      }
-    }
+  let first = preferred === 'auto' ? [] : [preferred];
+  if (preferred !== 'auto' && preferred.harness === 'claude' && preferred.accountRef === 'auto') {
+    const { accountRef: ignored, ...choice } = preferred;
+    first = [current ? { ...choice, accountRef: current } : choice];
   }
   const seen = new Set(), candidates = [];
   for (const choice of [...first, ...backups]) {
@@ -1842,19 +1834,25 @@ function rejectDuplicateDispatchKeys(text, fail) {
 // meaning are left to cleanProfile; ambiguous aliases and container shapes refuse.
 function auditDispatch(raw, modern, fail) {
   const record = (value, at) => { if (!policyObject(value)) fail(at, 'must be an object'); };
-  const reserved = (value, at, fields) => { for (const key of fields) if (Object.hasOwn(value, key)) fail(`${at}.${key}`, 'is reserved or ambiguous here'); };
+  const workerLists = ['default', 'roles', 'projects'];
+  const sections = [...workerLists, 'rules', 'shared_quota'];
+  const policyKeys = [...sections, 'policyVersion', 'coordinatorLaunch', 'coordinators', 'levels', 'profiles', 'use', 'preferred', 'backups'];
+  // Walk only recognized policy objects, not arbitrary metadata subtrees.
+  const placement = (value, at, allowed = []) => {
+    for (const key of policyKeys) if (!allowed.includes(key) && Object.hasOwn(value, key)) fail(`${at}.${key}`, 'is reserved or ambiguous here');
+  };
   const list = (value, at) => {
     if (value == null) return;
     if (policyObject(value) && Object.hasOwn(value, 'profiles')) {
-      if (!modern) fail(`${at}.profiles`, 'collides with a versioned list');
-      if (!Array.isArray(value.profiles) || profileShape(value)) fail(at, 'must hold one unambiguous profiles array');
+      placement(value, at, modern ? ['profiles'] : []);
+      if (!Array.isArray(value.profiles) || profileShape(value)) fail(`${at}.profiles`, 'must be an array in an unambiguous list wrapper');
       if (value.effort !== undefined && (typeof value.effort !== 'string' || !WORD.test(value.effort))) fail(`${at}.effort`, 'is not a usable list effort');
       list(value.profiles, `${at}.profiles`); return;
     }
     (Array.isArray(value) ? value : [value]).forEach((row, i) => {
-      const p = `${at}[${i}]`;
+      const p = Array.isArray(value) ? `${at}[${i}]` : at;
       if (typeof row === 'string') { if (!Object.hasOwn(AGENTS, row)) fail(p, 'must name a supported harness'); return; }
-      record(row, p);
+      record(row, p); placement(row, p);
       for (const [a, b] of [['harness', 'agent'], ['provider', 'family']]) {
         if (row[a] != null && row[b] != null && row[a] !== row[b]) fail(p, `has conflicting ${a} and ${b}`);
       }
@@ -1867,7 +1865,7 @@ function auditDispatch(raw, modern, fail) {
   };
   const roles = (value, at) => {
     if (value == null) return;
-    record(value, at);
+    record(value, at); placement(value, at);
     for (const [name, rows] of Object.entries(value)) {
       if (!ROLES.includes(name)) fail(at, 'contains an unknown role');
       list(rows, `${at}.${name}`);
@@ -1878,42 +1876,47 @@ function auditDispatch(raw, modern, fail) {
     if (value.projects == null) return;
     record(value.projects, `${at}.projects`);
     Object.entries(value.projects).forEach(([name, project], i) => {
-      const p = `${at}.projects[${i + 1}]`;
-      if (!modern && policyObject(project)) reserved(project, p, ['profiles']);
-      if (name !== SELF_PROJECT && projectNameError(name)) fail(p, 'has an invalid project name');
-      if (!policyObject(project) || profileShape(project) || Object.hasOwn(project, 'profiles')) {
-        if (policyObject(project)) reserved(project, p, ['default', 'roles']);
-        list(project, p);
-      } else {
+      if (name !== SELF_PROJECT && projectNameError(name)) fail(`${at}.projects[${i + 1}]`, 'has an invalid project name');
+      const p = `${at}.projects.${name}`;
+      if (!policyObject(project) || profileShape(project) || Object.hasOwn(project, 'profiles')) list(project, p);
+      else {
+        placement(project, p, ['default', 'roles']);
         list(project.default, `${p}.default`); roles(project.roles, `${p}.roles`);
       }
     });
   };
   const scope = (value, at, root) => {
     record(value, at);
-    if (!modern) reserved(value, at, ['levels', 'coordinatorLaunch']);
-    if (!root) reserved(value, at, ['policyVersion', 'coordinatorLaunch', 'coordinators']);
+    placement(value, at, [...sections, ...(root ? ['coordinators'] : []), ...(modern ? ['levels'] : []), ...(root && modern ? ['policyVersion', 'coordinatorLaunch'] : [])]);
     if (value.shared_quota !== undefined && typeof value.shared_quota !== 'boolean') fail(`${at}.shared_quota`, 'must be a boolean');
     lists(value, at);
     if (value.rules !== undefined) {
       if (!Array.isArray(value.rules)) fail(`${at}.rules`, 'must be an array');
       value.rules.forEach((rule, i) => {
-        const p = `${at}.rules[${i + 1}]`;
-        record(rule, p);
+        const p = `${at}.rules[${i}]`;
+        record(rule, p); placement(rule, p, ['use']);
         for (const key of ['when', 'why']) if (rule[key] !== undefined && typeof rule[key] !== 'string') fail(`${p}.${key}`, 'must be text');
         list(rule.use, `${p}.use`);
       });
     }
     if (modern && value.levels !== undefined) {
-      record(value.levels, `${at}.levels`);
+      record(value.levels, `${at}.levels`); placement(value.levels, `${at}.levels`);
       for (const [name, level] of Object.entries(value.levels)) {
         if (!WORKER_LEVELS.includes(name)) fail(`${at}.levels`, 'contains an unknown worker level');
         const p = `${at}.levels.${name}`;
-        record(level, p); lists(level, p);
+        record(level, p); placement(level, p, workerLists); lists(level, p);
       }
     }
   };
   scope(raw, 'policy', true);
+  const launch = raw.coordinatorLaunch;
+  if (policyObject(launch)) {
+    placement(launch, 'coordinatorLaunch', ['preferred', 'backups']);
+    if (policyObject(launch.preferred)) placement(launch.preferred, 'coordinatorLaunch.preferred');
+    if (Array.isArray(launch.backups)) launch.backups.forEach((choice, i) => {
+      if (policyObject(choice)) placement(choice, `coordinatorLaunch.backups[${i}]`);
+    });
+  }
   if (raw.coordinators !== undefined) {
     record(raw.coordinators, 'coordinators');
     const accounts = new Set();
@@ -2301,7 +2304,7 @@ function agentInstalled(harness, env = process.env) {
 // each group otherwise keeps the person's preference. Known exclusions apply to this
 // selection, never to the saved original chain. One known to be under its own `floor` is kept but goes behind the
 // others, in order: it is saved for when nobody else can work, so a floor never stops work.
-// Ordinary initial selection skips reads for one candidate; agents and relaunch check it.
+// Legacy singleton launches skip checks; named levels/picks, agents and relaunch check even one.
 function usableCandidates(candidates, { shared = false, always = false, env = process.env } = {}) {
   const check = candidates.length > 1 || always, facts = check ? quotaFacts(candidates, { shared, env }) : new Map();
   if (check) for (const c of candidates) if (!agentInstalled(c.harness, env)) facts.set(pickKey(c), { status: 'missing', note: `${AGENTS[c.harness].command} is not installed on this machine` });
@@ -2317,7 +2320,7 @@ const candidateChecks = rows => ({ checkedAt: now(), facts: Object.fromEntries(r
 function chooseWorker(h, role, flags, legacy, project = null) {
   const { candidates, config, coordinator, source } = workChain(h, role, flags, legacy, project);
   if (config.hasCoordinators) console.log(coordinatorLine(coordinator, source));
-  const { rows, usable } = usableCandidates(candidates, { shared: config.shared });
+  const { rows, usable } = usableCandidates(candidates, { shared: config.shared, always: flags.level !== undefined || flags.pick !== undefined });
   if (!usable.length) refuse(`Nobody can take this work now:\n${candidateLines(rows)}\nAdd another profile to ${slash(config.file)}, or name one: --agent <agent> [--model <id>] [--account <account>].`, 8);
   const taken = rows.find(r => pickKey(r) === pickKey(usable[0]));
   for (const r of rows) { if (r === taken) break; console.log(`passed over ${pickLabel(r)}: ${r.fact.note}`); }
@@ -6434,7 +6437,7 @@ const USAGE = `crew ${VERSION} - a small crew tool on Herdr Core
   Only floors rearrange candidates: normal/unknown before low, order kept within groups.
   Profiles sharing agent/model/account are one attempt even if effort or floor differs.
   Profile provider selects the quota family, not the launch provider; floors use applicable effective availability.
-  Initial selection skips reads for one candidate; agents/hand-over check even one. Shared quota,
+  Legacy singleton launches skip checks; --level, --pick, agents and hand-over check even one. Shared quota,
   CREW_NO_QUOTA=1 or missing quota-axi skips quota reads, not applicable installation checks.
   Legacy gate detection needs both remote and tool; otherwise workflow/plain. An explicit
   project kind wins over legacy detection and refuses if its required tool/remote is unavailable.
