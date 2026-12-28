@@ -26,8 +26,8 @@ The maintainer integration decision accepts these scenarios:
     "Claude account Auto with no backups uses the current verified login or a single unpinned choice when the login is unknown.",
     "Stale or ambiguous conversions refuse; a successful conversion retains a verified private backup of the original bytes for restore."
   ],
-  "archiveDigest": "53b197ccc1469ce713ce97056fe9043a66a2273d0199ce02859aa5ae1d3f5331",
-  "specDigest": "44a726cf4654ca90ab608f0eebc3b0c5f7402e844288ca23b1592e52650924a9",
+  "archiveDigest": "afa78ba18f9d8dc0e79b8d074ef3a3e9da1de03ebc08323f4a8436a8cafac7a1",
+  "specDigest": "b18ad6fbccc41715e00c62a751006054fa20799d962d10966ea34925918b3e55",
   "tasksDigest": "5dfaa91d4fec3b9a305b961e2e97f9782b59c536907baceda2def07b207852ff",
   "evidenceDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "knownGaps": []
