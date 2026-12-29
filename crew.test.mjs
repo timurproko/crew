@@ -3417,6 +3417,61 @@ const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.m
   const recovered = await projectProcess(f, ['done', task.id], { terminal: task.terminal, env: f.env }).result;
   assert.equal(recovered.code, 2, recovered.out); assert.match(recovered.out, /Write your result/); assert.ok(!fs.existsSync(lock));
 };
+gapTests['lock-reclaim-sharing'] = async () => {
+  if (!WINDOWS) return; // Sharing retries are specific to Windows.
+  const f = joinSpaceFixture('reclaim-sharing'), task = f.spawn('working');
+  const gate = path.join(f.home, 'worker-spaces.lock'), registry = path.join(f.home, 'projects.lock');
+  const ownerFile = path.join(gate, `owner-${randomUUID()}.json`), pid = 99999999;
+  const claim = JSON.stringify({ ...spawnerIdentity(), pid, token: randomUUID() });
+  for (const [mode, method, file, error, count, exit, message] of [
+    ['once', 'unlinkSync', ownerFile, 'EPERM', 2, 2, /Write your result/],
+    ['persistent', 'unlinkSync', ownerFile, 'EPERM', 2, 4, /worker-space-busy/],
+    ['observation', 'unlinkSync', ownerFile, 'EPERM', 1, 0, /^$/],
+    ['empty', 'rmdirSync', gate, 'EBUSY', 3, 2, /Write your result/],
+    ['registry-once', 'unlinkSync', registry, 'EPERM', 2, 2, /Write your result/],
+    ['registry-persistent', 'unlinkSync', registry, 'EPERM', 2, 3, /projects\.lock/],
+  ]) {
+    const script = path.join(f.dir, `${mode}.mjs`), proof = path.join(f.dir, `${mode}.json`);
+    const claimFile = file === registry ? registry : ownerFile;
+    if (claimFile === ownerFile) fs.mkdirSync(gate, { recursive: true });
+    fs.writeFileSync(claimFile, claim);
+    fs.writeFileSync(script, `import fs from 'node:fs';import assert from 'node:assert/strict';
+const file=${JSON.stringify(file)}, gate=${JSON.stringify(gate)}, method=${JSON.stringify(method)}, mode=${JSON.stringify(mode)};
+const remove=fs[method], rm=fs.rmSync, rename=fs.renameSync, clock=Date.now, kill=process.kill;
+let attempts=0, checks=0, offset=0;
+Date.now=()=>clock()+offset;
+process.kill=(pid,...args)=>{if(pid===${pid}){checks++;throw Object.assign(Error('dead owner'),{code:'ESRCH'});}return kill(pid,...args);};
+fs.rmSync=(target,...args)=>{assert.notEqual(target,gate,'Never recursively delete the shared gate');return rm(target,...args);};
+fs.renameSync=(from,to,...args)=>{if(mode==='empty' && to===gate && fs.existsSync(gate))throw Object.assign(Error('gate still exists'),{code:'EEXIST'});return rename(from,to,...args);};
+fs[method]=(target,...args)=>{
+  if(target===file){
+    attempts++;
+    if(method==='unlinkSync'){
+      assert.equal(fs.readFileSync(file,'utf8'),${JSON.stringify(claim)});
+      assert.equal(checks,attempts,'Prove death again before every retry');
+    }
+    if(attempts<${count} || mode.includes('persistent') || mode==='observation'){
+      if(mode.includes('persistent'))offset+=mode.startsWith('registry')?600:16000;
+      throw Object.assign(Error('injected reclaim sharing'),{code:${JSON.stringify(error)}});
+    }
+  }
+  return remove(target,...args);
+};
+const {main,rememberTaskPr}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});
+if(mode==='observation')rememberTaskPr(${JSON.stringify({ dir: f.home, tasks: path.join(f.home, 'tasks') })},${JSON.stringify(task)},{url:'https://github.com/acme/demo/pull/42',state:'OPEN'});
+else await main(process.argv.slice(2));
+fs.writeFileSync(${JSON.stringify(proof)},JSON.stringify(attempts));`);
+    const result = await projectProcess(f, ['done', task.id], { script, terminal: task.terminal, env: f.env }).result;
+    assert.equal(result.code, exit, `${mode}: ${result.out}`); assert.match(result.out, message);
+    assert.equal(JSON.parse(fs.readFileSync(proof, 'utf8')), count, `${mode}: reclaim attempts`);
+    if (mode.includes('persistent') || mode === 'observation') {
+      assert.equal(fs.readFileSync(claimFile, 'utf8'), claim, 'An unsuccessful reclaim leaves the original claim intact');
+      fs.unlinkSync(claimFile);
+      if (claimFile === ownerFile) fs.rmdirSync(gate);
+    } else assert.ok(!fs.existsSync(file));
+    assert.equal(f.task(task.id).state, 'working'); assert.equal(f.task(task.id).prFacts, undefined);
+  }
+};
 gapTests['preparation-recovery'] = async () => {
   const before = fs.readFileSync(world, 'utf8');
   try {
@@ -5449,6 +5504,63 @@ gapTests['refusal-network-regression'] = () => {
   f.stopped(quota, 'Error: usage limit reached');
   r = f.call(['wait', quota.id, '--timeout', '0.2']); assert.equal(r.code, 124, r.out);
   assert.equal(f.task(quota.id).agent, 'a1'); assert.equal(f.task(quota.id).policyRefusal, undefined); assert.equal(f.task(quota.id).fallbacks.length, 1);
+};
+
+gapTests['models-windows-acl-retry'] = () => {
+  if (!WINDOWS) return;
+  const f = gapFixture('windows-acl-retry'), config = path.join(f.home, 'config'), file = path.join(config, 'crew-dispatch.json');
+  const script = path.join(f.dir, 'privacy.mjs'), log = path.join(f.dir, 'privacy-attempts.jsonl');
+  const original = '{"default":"pi"}\n', expect = createHash('sha256').update(original).digest('hex');
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(script, `import cp from 'node:child_process';import fs from 'node:fs';import assert from 'node:assert/strict';import {syncBuiltinESMExports} from 'node:module';
+const spawn=cp.spawnSync, mode=process.env.TEST_ACL_FAULT;let attempts=0;
+cp.spawnSync=(command,args,options)=>{
+  const dir=options.env?.CREW_DISPATCH_PRIVATE_DIR;
+  if(command!=='powershell.exe'||!dir)return spawn(command,args,options);
+  assert.equal(options.windowsHide,true);assert.deepEqual(fs.readdirSync(dir),[],'No bytes written before privacy is proven');
+  fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({dir,timeout:options.timeout})+'\\n');
+  attempts++;
+  if(mode==='non-private'){
+    const script=Buffer.from(args.at(-1),'base64').toString('utf16le').replace('SetAccessRuleProtection($true,$false)','SetAccessRuleProtection($false,$false)');
+    const result=spawn(command,[...args.slice(0,-1),Buffer.from(script,'utf16le').toString('base64')],options);
+    assert.equal(result.status,0,result.stderr);assert.equal(JSON.parse(result.stdout).protected,false);
+    return result;
+  }
+  if(attempts===1&&mode==='start-fails')return spawn(command+'-not-installed',args,options);
+  if(attempts===1||mode==='twice'){
+    const result=spawn(command,['-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30'],{...options,timeout:100});
+    assert.equal(result.error?.code,'ETIMEDOUT');assert.equal(result.stdout,'');
+    if(mode==='replaced'){fs.renameSync(dir,dir+'-old');fs.mkdirSync(dir);}
+    return result;
+  }
+  return spawn(command,args,options);
+};syncBuiltinESMExports();
+const {main}=await import(${JSON.stringify(pathToFileURL(path.join(here, 'crew.mjs')).href)});await main(process.argv.slice(2));`);
+  for (const [mode, code, message, count] of [
+    ['once', 0, /converted to version 1/, 2],
+    ['start-fails', 0, /converted to version 1/, 2],
+    ['twice', 2, /Windows did not answer the privacy check in time; nothing was changed, try again/, 2],
+    ['non-private', 2, /Cannot verify private Windows dispatch backup\/staging storage/, 1],
+    ['replaced', 2, /Cannot verify private Windows dispatch backup\/staging storage/, 1],
+  ]) {
+    fs.writeFileSync(file, original); fs.writeFileSync(log, '');
+    const before = fs.readdirSync(config);
+    const result = f.call(['config', 'dispatch-migration', 'apply', '--expect', expect], { TEST_ACL_FAULT: mode }, script);
+    assert.equal(result.code, code, `${mode}: ${result.out}`); assert.match(result.out, message);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(calls.length, count); assert.equal(calls[0].timeout, 20000);
+    if (count === 2) { assert.ok(calls[1].timeout > calls[0].timeout); assert.equal(calls[1].dir, calls[0].dir); }
+    if (code === 0) {
+      assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).policyVersion, 1);
+      assert.equal(fs.readFileSync(path.join(calls[0].dir, 'original.json'), 'utf8'), original);
+    } else {
+      assert.equal(fs.readFileSync(file, 'utf8'), original);
+      if (mode === 'replaced') {
+        assert.deepEqual(fs.readdirSync(calls[0].dir), [], 'A replaced directory is neither used nor removed');
+        assert.deepEqual(fs.readdirSync(`${calls[0].dir}-old`), []);
+      } else assert.deepEqual(fs.readdirSync(config), before, 'Refusal leaves no backup or staging directory');
+    }
+  }
 };
 
 gapTests['models-windows-acl'] = async () => {
