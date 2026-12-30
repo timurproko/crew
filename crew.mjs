@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { evaluateRequiredCi } from './required-ci.mjs';
-import { reviewFindings, fixPacket } from './auto-fix.mjs';
+import { findingLine, reviewFindings, fixPacket } from './auto-fix.mjs';
 import { createModelCommands, DISPATCH_WORD as WORD } from './models-contract.mjs';
 
 export const VERSION = '0.12.1';
@@ -5417,11 +5417,8 @@ function taskReviewContext(task) {
 }
 function blockingFinding(report) {
   const line = report.split(/[\r\n\u2028\u2029]/).find(line => {
-    const text = line.replace(/^\s*(?:[-*+]|\d+[.)]|#{1,6})\s*/, '').replace(/[*_`]/g, '').trim();
-    const classification = /\b(BLOCKING|FOLLOW-UP)\b/i.exec(text);
-    const prefix = classification ? text.slice(0, classification.index).trim() : null;
-    return classification?.[1].toUpperCase() === 'BLOCKING' && (prefix === '' || prefix.endsWith(':'))
-      && !/^BLOCKING(?:\s+findings?)?\s*[:—-]?\s*$/i.test(text);
+    const { text, kind } = findingLine(line);
+    return kind === 'BLOCKING' && !/^BLOCKING(?:\s+findings?)?\s*[:—-]?\s*$/i.test(text);
   });
   return line ? Array.from(line.replace(/\s+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim()).slice(0, 200).join('') || null : null;
 }

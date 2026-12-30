@@ -1,13 +1,19 @@
 // Pure packet formatting: findings are data, never shell arguments. The full
 // original report is retained as well as classified lists, including multiline text.
+// A line opens a finding when its label leads it, behind any stack of Markdown
+// markers: reviewers write `### 1. BLOCKING: ...`.
+export function findingLine(line) {
+  const text = line.replace(/^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s*)*/, '').replace(/[*_`]/g, '').trim();
+  const match = /\b(BLOCKING|FOLLOW-UP)\b/i.exec(text), prefix = match ? text.slice(0, match.index).trim() : null;
+  return { text, kind: match && (prefix === '' || prefix.endsWith(':')) ? match[1].toUpperCase() : null };
+}
 export function reviewFindings(report) {
   const lines = report.split(/\r?\n/), findings = { blocking: [], followup: [] };
   let kind = null, item = [];
   const flush = () => { if (kind) findings[kind].push(item.join('\n')); item = []; };
   for (const line of lines.slice(1)) {
-    const text = line.replace(/^\s*(?:[-*+]|\d+[.)]|#{1,6})\s*/, '').replace(/[*_`]/g, '').trim();
-    const match = /\b(BLOCKING|FOLLOW-UP)\b/i.exec(text), prefix = match ? text.slice(0, match.index).trim() : null;
-    if (match && (prefix === '' || prefix.endsWith(':'))) { flush(); kind = match[1].toUpperCase() === 'BLOCKING' ? 'blocking' : 'followup'; }
+    const label = findingLine(line).kind;
+    if (label) { flush(); kind = label === 'BLOCKING' ? 'blocking' : 'followup'; }
     if (kind) item.push(line);
   }
   flush();
