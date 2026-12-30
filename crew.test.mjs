@@ -7802,6 +7802,17 @@ gapTests['auto-combined-fix'] = () => {
   green.done(approved, 'APPROVE\nFOLLOW-UP docs.md: backlog only.'); green.wait(); assert.equal(green.sends().length, 0);
 };
 
+gapTests['review-numbered-headings'] = () => {
+  // Reviewers number their finding headings, which stacks two Markdown markers.
+  const f = autoFixFixture('numbered-headings'), reviewer = f.start().task; f.ci();
+  assert.equal(f.done(reviewer, 'CHANGES NEEDED\n\n## Findings\n\n### 1. BLOCKING: deleted rule blocks drags\n- **Cause:** stale key.\n\n### 2. FOLLOW-UP: wording\nPolish later.').code, 0);
+  assert.equal(f.task('ship').lastFinding, '### 1. BLOCKING: deleted rule blocks drags');
+  const r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /combined fix requested at/);
+  const packet = fs.readFileSync(f.task('ship').autoFix.action.packet, 'utf8');
+  assert.match(packet, /## BLOCKING\n\n### 1\. BLOCKING: deleted rule blocks drags/);
+  assert.match(packet, /## FOLLOW-UP \(separate backlog\)\n\n### 2\. FOLLOW-UP: wording/);
+};
+
 gapTests['auto-fix-missing-ci'] = () => {
   for (const draft of [true, false]) {
     const f = autoFixFixture(`missing-ci-${draft}`), reviewer = f.start().task;
