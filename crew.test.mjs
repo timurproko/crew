@@ -1281,27 +1281,45 @@ gapTests['models-desktop-catalog'] = () => {
   const account = 'sample-login@example.test', other = 'sample-login@example.invalid';
   const env = { CREW_AGENT_PATH: bin, CREW_CLAUDE_ACCOUNTS: `${account},${other}` };
   const script = name => `printf '%s\\n' "$*" >> ${shq(bashPath(log))}; [ "$1" = --list-models ] || exit 81; ${name}`;
-  fakeModelAgent(bin, 'a1', script("printf '%s\\n' 'custom-vendor/extra-model'"));
-  fakeModelAgent(bin, 'pi', script("printf '%s\\n' 'provider  model    context  max-out  thinking images' 'custom-vendor  pi-model  128K  16K  yes no'"));
+  const init = '{"type":"control_request","request_id":"crew-models","request":{"subtype":"initialize"}}';
+  const reply = (id, values) => JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id,
+    response: { models: values.map(value => ({ value, displayName: `Display ${value}` })), account: { email: 'not-catalog-data@example.test' } } } });
+  fakeModelAgent(bin, 'a1', script("printf '%s\\n' 'custom-vendor/extra-model' 'github-copilot/gpt-6-luna'"));
+  fakeModelAgent(bin, 'pi', script("printf '%s\\n' 'provider  model    context  max-out  thinking images' 'custom-vendor  pi-model  128K  16K  yes no' 'github-copilot  gemini-4-neon  1.0M  65.5K  yes yes'"));
+  fakeModelAgent(bin, 'claude', `
+    printf '%s\\n' 'claude-init' >> ${shq(bashPath(log))}
+    [ "$*" = '--print --safe-mode --strict-mcp-config --no-session-persistence --input-format stream-json --output-format stream-json --verbose' ] || exit 81
+    IFS= read -r message && [ "$message" = ${shq(init)} ] && ! IFS= read -r extra || exit 82
+    printf '%s\\n' ${shq(reply('unrelated-request', ['claude-wrong-reply']))} ${shq(reply('crew-models', ['default', 'opus', 'claude-opus-5-6', 'claude-test-model-99', '<invalid>']))}`);
   f.put({ default: [{ harness: 'pi', model: 'custom-vendor/saved-model', account: undefined }, { harness: 'claude', model: 'sonnet', account }] });
   const passive = f.invoke(['catalog'], undefined, env);
   assert.equal(passive.code, 0, passive.out); assert.equal(fs.existsSync(log), false);
+  const claudeFallbacks = ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'];
+  for (const model of claudeFallbacks) assert.ok(passive.json.models.some(m => m.harness === 'claude' && m.provider === 'anthropic' && m.model === model && m.source === 'builtin'), model);
   assert.ok(passive.json.models.some(m => m.saved && m.model === 'saved-model'));
   assert.ok(passive.json.accounts.every(a => a.label.includes('@') && a.source === 'local-inventory'));
   const evidence = path.join(f.dir, 'evidence.json'), observedAt = new Date().toISOString();
   fs.writeFileSync(evidence, JSON.stringify({ version: 1, observations: [{ harness: 'a1', provider: 'openai-codex', model: 'gpt-6.2-sol', observedAt, status: 'ok', remaining: 34 }] }));
   const refreshed = f.invoke(['catalog', '--refresh', '--evidence-file', evidence], undefined, env);
-  assert.equal(refreshed.code, 0, refreshed.out); assert.deepEqual(refreshed.json.refresh, { a1: 'refreshed', pi: 'refreshed' });
-  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split(/\r?\n/), ['--list-models', '--list-models']);
+  assert.equal(refreshed.code, 0, refreshed.out); assert.deepEqual(refreshed.json.refresh, { a1: 'refreshed', pi: 'refreshed', claude: 'refreshed' });
+  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split(/\r?\n/), ['--list-models', '--list-models', 'claude-init']);
+  for (const [harness, provider, model] of [['a1', 'github-copilot', 'gpt-6-luna'], ['pi', 'github-copilot', 'gemini-4-neon'],
+    ['claude', 'anthropic', 'claude-opus-5-6'], ['claude', 'anthropic', 'claude-test-model-99']]) {
+    assert.ok(refreshed.json.models.some(m => m.harness === harness && m.provider === provider && m.model === model && m.source === 'harness-list' && m.observedAt), model);
+  }
+  assert.equal(refreshed.json.models.find(m => m.model === 'claude-test-model-99').coordinator, 'coordination-unverified');
+  assert.doesNotMatch(JSON.stringify(refreshed.json), /not-catalog-data|invalid>|claude-wrong-reply|"model":"default"/);
   assert.ok(refreshed.json.models.some(m => m.source === 'harness-list' && m.model === 'pi-model' && m.coordinator === 'coordination-unverified'));
   assert.equal(refreshed.json.quota[0].remaining, 34);
   fakeModelAgent(bin, 'a1', script('exit 9'));
+  fakeModelAgent(bin, 'claude', `printf '%s\\n' ${shq(reply('unrelated-request', ['claude-wrong-reply']))}`);
   const failed = f.invoke(['catalog', '--refresh'], undefined, env);
-  assert.equal(failed.code, 0, failed.out); assert.equal(failed.json.refresh.a1, 'unavailable');
+  assert.equal(failed.code, 0, failed.out); assert.deepEqual(failed.json.refresh, { a1: 'unavailable', pi: 'refreshed', claude: 'unavailable' });
   assert.ok(failed.json.models.some(m => m.saved && m.model === 'saved-model'));
   assert.ok(failed.json.models.some(m => m.model === 'extra-model'));
   const count = fs.readFileSync(log, 'utf8');
   const cached = f.invoke(['catalog'], undefined, env); assert.equal(cached.json.quota[0].observedAt, observedAt);
+  assert.deepEqual(cached.json.models.find(m => m.model === 'claude-test-model-99'), refreshed.json.models.find(m => m.model === 'claude-test-model-99'));
   assert.equal(fs.readFileSync(log, 'utf8'), count);
   const launcher = fakeModelAgent(path.join(f.dir, 'switcher'), 'claude-as.sh', 'exit 9');
   const migration = path.join(f.dir, 'imported');

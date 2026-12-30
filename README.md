@@ -534,7 +534,8 @@ See [Crew model policy format, migration and restore](docs/model-policy.md).
 `crew config dispatch --capabilities --json` advertises the v1 local Models contract.
 An explicit existing Crew home can be read, edited with typed revision-checked changes,
 and restored from a private backup. Passive catalog reads do not refresh logins or call
-models; explicit refresh discovers local A1 and Pi models without erasing saved choices.
+models. Explicit refresh discovers models reported by A1, Pi and Claude Code, including
+GitHub Copilot where listed, without sending a prompt or erasing saved choices.
 
 `crew coordinator inspect` and `plan` separate live evidence from the next saved choice.
 Without `coordinatorLaunch`, Start Crew keeps its existing profile and arguments. Managed

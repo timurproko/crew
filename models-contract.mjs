@@ -385,9 +385,10 @@ export function createModelCommands(deps) {
   return { dispatch, coordinator: args => coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, respond }) };
 }
 
-const BUILTIN_AT = '2026-12-28T00:00:00.000Z';
+const BUILTIN_AT = '2026-12-30T00:00:00.000Z';
 const BUILTIN = [
-  ...['opus', 'sonnet', 'haiku', 'claude-opus-5-5'].map(model => ({ harness: 'claude', provider: 'anthropic', model })),
+  ...['opus', 'sonnet', 'haiku', 'fable', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2']
+    .map(model => ({ harness: 'claude', provider: 'anthropic', model })),
   ...['a1', 'pi'].flatMap(harness => [
     ...['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra'].map(model => ({ harness, provider: 'openai-codex', model })),
     { harness, provider: 'github-copilot', model: 'gpt-6.3-astra' },
@@ -407,9 +408,20 @@ const plainModel = (harness, name) => {
     model: harness !== 'claude' && split > 0 ? name.slice(split + 1) : name };
 };
 
-// Only accepted table/ID formats reach catalog output. Ignore descriptions,
-// terminal escapes, diagnostics, dynamic extension fields and provider metadata.
+// Only accepted model IDs reach the catalog; do not retain diagnostic, account,
+// description or other extension metadata from these subprocesses.
 function discoveredModels(harness, out) {
+  if (harness === 'claude') {
+    for (const line of out.split(/\r?\n/)) {
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      const reply = message?.response, choices = reply?.response?.models;
+      if (message?.type !== 'control_response' || reply?.subtype !== 'success' || reply.request_id !== 'crew-models' || !Array.isArray(choices)) continue;
+      // `default` is a picker sentinel, not a model ID to save in policy.
+      return choices.filter(row => valid(WORD, row?.value) && row.value !== 'default').slice(0, 384).map(row => plainModel(harness, row.value));
+    }
+    return [];
+  }
   const lines = out.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').trim().split(/\r?\n/);
   const header = lines.findIndex(line => /^provider\s+model\s+context\s+max-out\s+thinking\s+images\s*$/i.test(line.trim()));
   const models = [];
@@ -458,7 +470,7 @@ function catalogView(h, state, table, opts, deps, input) {
   if (opts['--refresh']) {
     const quota = opts['--evidence-file'] ? quotaEvidence(input(opts['--evidence-file']), table) : cache.quota;
     const old = object(cache.models) ? cache.models : {}, models = {};
-    for (const harness of ['a1', 'pi']) {
+    for (const harness of HARNESS) {
       const found = canRun[harness] ? deps.modelList(harness) : null;
       const rows = found === null ? [] : discoveredModels(harness, found);
       refresh[harness] = rows.length ? 'refreshed' : canRun[harness] ? 'unavailable' : 'missing-harness';
@@ -478,12 +490,12 @@ function catalogView(h, state, table, opts, deps, input) {
       availability: present ? 'unknown' : 'missing-harness', coordinator: !present ? 'missing-harness' : !supported ? 'coordination-unverified' :
         c.harness === 'claude' && !deps.isolation() ? 'isolation-unavailable' : 'supported' });
   };
-  for (const row of BUILTIN) add(row, 'builtin', BUILTIN_AT);
-  for (const harness of ['a1', 'pi']) {
+  for (const harness of HARNESS) {
     const saved = cache.models?.[harness];
     if (!dateOf(saved?.observedAt) || !Array.isArray(saved.rows)) continue;
     for (const c of saved.rows.slice(0, 384)) if (c?.harness === harness) add(c, 'harness-list', saved.observedAt);
   }
+  for (const row of BUILTIN) add(row, 'builtin', BUILTIN_AT);
   for (const item of workerRows(raw)) {
     const p = deps.cleanProfile(item);
     if (p.model) add(plainModel(p.harness, p.model), 'policy', state.observedAt);

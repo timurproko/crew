@@ -6602,9 +6602,14 @@ function isolatedModelLauncher() {
 function trustedModelList(harness) {
   const file = modelsExecutable(harness);
   if (!file) return null;
-  const { command, args } = nativeModelLaunch(file, ['--list-models']);
+  const claude = harness === 'claude';
+  // Claude Code's SDK handshake lists supported models without sending a user turn.
+  const { command, args } = nativeModelLaunch(file, claude ? ['--print', '--safe-mode', '--strict-mcp-config', '--no-session-persistence',
+    '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] : ['--list-models']);
+  const input = claude ? JSON.stringify({ type: 'control_request', request_id: 'crew-models', request: { subtype: 'initialize' } }) + '\n' : undefined;
   const env = { ...process.env }; delete env.BASH_ENV; delete env.ENV;
-  const result = run(command, args, { timeout: 2500, maxBuffer: 128 * 1024, cwd: os.homedir(), env });
+  // A1's cold-start wrapper can spend over 2.5 seconds before listing any provider.
+  const result = run(command, args, { timeout: harness === 'a1' ? 6000 : 2500, maxBuffer: 128 * 1024, cwd: os.homedir(), env, input });
   return result.code === 0 && !result.error ? result.stdout : null;
 }
 function modelCatalogCache(h) {
