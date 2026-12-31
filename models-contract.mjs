@@ -8,6 +8,10 @@ import { spawnSync } from 'node:child_process';
 
 const VERSION = 1, LIMIT = 256 * 1024;
 const HARNESS = ['a1', 'pi', 'claude'];
+// Coordinator-only CLIs. Workers stay on HARNESS; these are listed and judged from
+// what each CLI itself reports, never from a curated model set.
+export const COORDINATOR_ONLY = ['codex', 'opencode', 'copilot'];
+const COORDINATOR = [...HARNESS, ...COORDINATOR_ONLY];
 const LEVEL = ['hard', 'simple', 'on-demand'];
 const ROLES = ['scout', 'ship', 'review', 'fix'];
 const EFFORT = ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -214,7 +218,7 @@ function editPolicy(document, changes, table, deps) {
   function choice(value, previous, preferred) {
     if (preferred && value === 'auto') return value;
     shape(value, ['harness', 'provider', 'model', 'accountRef']);
-    if (!HARNESS.includes(value.harness) || !safeModel(value.model, value)) invalid('Invalid coordinator harness or model.');
+    if (!COORDINATOR.includes(value.harness) || !safeModel(value.model, value)) invalid('Invalid coordinator harness or model.');
     const out = object(previous) ? previous : {};
     for (const key of ['harness', 'provider', 'model', 'accountRef']) delete out[key];
     Object.assign(out, { harness: value.harness, model: value.model });
@@ -308,8 +312,16 @@ function editPolicy(document, changes, table, deps) {
         // Match metadata to the same tuple across reorders, never to its position.
         const identity = c => JSON.stringify([c.harness, c.provider ?? null, c.model, c.accountRef ?? null]);
         const previous = new Map((old.backups ?? []).map(c => [identity(launchView(c, table)), c]));
+        const kept = new Set(previous.keys()), chosen = object(old.preferred) ? identity(launchView(old.preferred, table)) : null;
+        const unchanged = object(preferred) && identity(preferred) === chosen && (old.effort ?? 'auto') === effort;
+        if (chosen) kept.add(chosen);
         old.preferred = choice(preferred, old.preferred, true);
         old.backups = backups.map(c => choice(c, object(c) ? previous.get(identity(c)) : null, false));
+        for (const c of [...(unchanged ? [] : [preferred]), ...backups.filter(c => !kept.has(identity(c)))]) {
+          if (!COORDINATOR_ONLY.includes(c?.harness)) continue;
+          const reason = deps.judge(c, effort);
+          if (reason) fail('unsupported-coordinator', `${c.harness} cannot run this choice: ${REASONS[reason]}`, 2, 'edit-choices');
+        }
         old.effort = effort;
         raw.coordinatorLaunch = old;
         break;
@@ -320,7 +332,14 @@ function editPolicy(document, changes, table, deps) {
   return write();
 }
 
-export function createModelCommands(deps) {
+export function createModelCommands(base) {
+  // Probes are read-only CLI calls; one command asks each CLI at most once.
+  const probes = new Map();
+  const probe = harness => {
+    if (!probes.has(harness)) probes.set(harness, probeCoordinator(harness, base));
+    return probes.get(harness);
+  };
+  const deps = { ...base, probe };
   const requireHome = target => deps.home(target);
   function readPolicy(h, backup = null) {
     const source = backup ? deps.backupSource(h, backup) : deps.source(h);
@@ -345,7 +364,7 @@ export function createModelCommands(deps) {
     try {
       const [verb, ...rest] = args;
       if (verb === '--capabilities' && rest.length === 1 && rest[0] === '--json') return respond({ capability: 'dispatch',
-        actions: ['read', 'catalog', 'preview', 'apply', 'restore'], coordinator: ['inspect', 'plan', 'launch'], explicitHome: true, byteLimit: LIMIT });
+        actions: ['read', 'catalog', 'preview', 'apply', 'restore'], coordinator: ['inspect', 'plan', 'launch'], coordinatorHarnesses: COORDINATOR_ONLY, explicitHome: true, byteLimit: LIMIT });
       const editable = ['preview', 'apply', 'restore'].includes(verb), catalog = verb === 'catalog';
       if (!editable && !catalog && verb !== 'read') fail('invalid-arguments', 'Choose read, catalog, preview, apply or restore.');
       const opts = options(rest, ['--home', ...(editable ? ['--input'] : []), ...(catalog ? ['--evidence-file'] : []), ...(verb === 'read' ? ['--backup'] : [])], ['--json', ...(catalog ? ['--refresh'] : [])]);
@@ -367,6 +386,7 @@ export function createModelCommands(deps) {
         return respond(deps.mutate(h, { expect: request.expect, restore: request.backup }));
       }
       const table = tableFor(h, state);
+      deps.judge = (c, effort) => judge(c, effort, deps, h);
       const edit = document => {
         const bytes = editPolicy(document, request.changes, table, deps);
         if (bytes.length > LIMIT) fail('limit-exceeded', 'The resulting model policy is too large.');
@@ -378,7 +398,16 @@ export function createModelCommands(deps) {
       // Validate before a new home needs a config directory or lock. Publication
       // still regenerates against the fresh, revision-checked source under lock.
       const target = validate(edit(state.document), h);
-      if (verb === 'apply') return respond(deps.mutate(h, { expect: request.expect, transform: edit }));
+      if (verb === 'apply') {
+        const result = deps.mutate(h, { expect: request.expect, transform: edit });
+        // Keep the lists this choice was accepted against, so the next catalog agrees.
+        if (probes.size) try {
+          const cache = deps.catalogCache(h) ?? { models: {}, quota: [] };
+          storeCoordinator(cache, Object.fromEntries(probes), launchChoices(target.raw), iso(), name => Boolean(deps.executable(name)));
+          deps.saveCatalog(h, cache);
+        } catch { /* The policy is saved; an unwritable snapshot only leaves the choice unknown. */ }
+        return respond(result);
+      }
       return respond({ ...view(h, { revision: state.revision, document: target }, table), changed: !state.bytes.equals(Buffer.from(target.text)) });
     } catch (error) { reportError(error, true); }
   }
@@ -407,6 +436,124 @@ const plainModel = (harness, name) => {
   return { harness, provider: harness === 'claude' ? 'anthropic' : split > 0 ? name.slice(0, split) : null,
     model: harness !== 'claude' && split > 0 ? name.slice(split + 1) : name };
 };
+
+const COPILOT_EFFORT = EFFORT;
+const CODEX_EFFORT = EFFORT.filter(e => !['off', 'minimal'].includes(e));
+const COORDINATOR_EFFORT = { codex: CODEX_EFFORT, copilot: COPILOT_EFFORT, opencode: ['auto'] };
+const NO_EFFORT = { opencode: 'OpenCode has no effort option for an interactive start.' };
+const REASONS = {
+  'missing-harness': 'it is not installed on this machine.',
+  'signed-out': 'it is not signed in for this provider.',
+  'model-not-listed': 'it does not list this model; refresh models.',
+  'model-list-unavailable': 'its model list could not be read; refresh models.',
+  'unsupported-effort': 'it cannot use this effort; choose one it lists, or Auto.',
+};
+const plain = text => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+
+// The whole list, never cut: verdicts need it. null means the CLI could not be read,
+// an empty array that it listed nothing.
+function coordinatorRows(harness, out) {
+  const row = (provider, model, efforts = COORDINATOR_EFFORT[harness]) => ({ harness, provider, model, efforts });
+  const rows = [];
+  if (harness === 'codex') {
+    let data;
+    try { data = JSON.parse(out); } catch { return null; }
+    if (!Array.isArray(data?.models)) return null;
+    for (const m of data.models) {
+      if (!object(m) || m.visibility === 'hide' || typeof m.slug !== 'string') continue;
+      const reported = list(m.supported_reasoning_levels).map(level => level?.effort);
+      rows.push(row('openai-codex', m.slug, reported.length ? CODEX_EFFORT.filter(e => e === 'auto' || reported.includes(e)) : CODEX_EFFORT));
+    }
+  } else if (harness === 'copilot') {
+    let inside = false, found = false;
+    for (const line of plain(out).split(/\r?\n/)) {
+      const item = inside && /^\s*-\s*"([^"]+)"/.exec(line);
+      if (item) rows.push(row('github-copilot', item[1]));
+      else if (inside && line.trim()) break;
+      else if (/^\s*`model`:/.test(line)) inside = found = true;
+    }
+    if (!found) return null;
+  } else {
+    for (const line of plain(out).split(/\r?\n/)) {
+      const id = line.trim(), split = id.indexOf('/');
+      // OpenCode calls the OpenAI login "openai"; Crew names that provider openai-codex.
+      if (split > 0 && !/\s/.test(id)) rows.push(row(id.slice(0, split) === 'openai' ? 'openai-codex' : id.slice(0, split), id.slice(split + 1)));
+    }
+  }
+  return rows.filter(c => valid(PROVIDER, c.provider) && valid(WORD, c.model));
+}
+// signedOut only on the CLI's own evidence.
+function probeCoordinator(harness, deps) {
+  if (!deps.executable(harness)) return { rows: null, signedOut: false };
+  const args = { codex: ['debug', 'models'], copilot: ['help', 'config'], opencode: ['models', '--standalone'] }[harness];
+  const listed = deps.toolOutput(harness, args);
+  const rows = listed?.code === 0 ? coordinatorRows(harness, listed.stdout) : null;
+  let signedOut = false;
+  if (harness === 'codex') {
+    const login = deps.toolOutput(harness, ['login', 'status']);
+    signedOut = Boolean(login) && login.code !== 0 && /not logged in/i.test(`${login.stdout}\n${login.stderr}`);
+  } else if (harness === 'copilot') signedOut = deps.copilotSignedOut();
+  return { rows, signedOut };
+}
+// The snapshot keeps one string per model, efforts only where they differ from the CLI's.
+const rowId = row => `${row.provider}/${row.model}`;
+function cachedRows(harness, entry) {
+  if (!Array.isArray(entry?.rows)) return null;
+  return entry.rows.filter(id => typeof id === 'string' && id.indexOf('/') > 0).map(id => {
+    const split = id.indexOf('/'), efforts = entry.efforts && own(entry.efforts, id);
+    return { harness, provider: id.slice(0, split), model: id.slice(split + 1),
+      efforts: list(efforts ?? COORDINATOR_EFFORT[harness]).filter(e => COORDINATOR_EFFORT[harness].includes(e)) };
+  });
+}
+// Take from each queue in turn while the bytes last, so one long list cannot push out another.
+function fill(queues, budget, cost, take) {
+  for (let i = 0; queues.some(queue => i < queue.length); i++) {
+    for (const queue of queues) {
+      if (i >= queue.length) continue;
+      const bytes = cost(queue[i]);
+      if (bytes <= budget) { budget -= bytes; take(queue[i]); }
+    }
+  }
+}
+// Add the coordinator lists to the snapshot within what the rest of it leaves free.
+// Saved choices go first; an entry that lost rows is marked and never proves absence.
+function storeCoordinator(cache, found, saved, at, installed) {
+  const before = object(cache.coordinator) ? cache.coordinator : {}, entries_ = {}, queues = [];
+  for (const harness of COORDINATOR_ONLY) {
+    const live = found[harness], old = before[harness], rows = live?.rows ?? cachedRows(harness, old);
+    if (!installed(harness) || !live && !old) continue;
+    const entry = { signedOut: live ? live.signedOut : old.signedOut === true };
+    if (rows) {
+      Object.assign(entry, { observedAt: live?.rows ? at : old.observedAt, rows: [], efforts: {} });
+      if (!live?.rows && old.truncated) entry.truncated = true;
+      const wanted = new Set(saved.filter(c => c.harness === harness).map(rowId));
+      queues.push([...rows.filter(row => wanted.has(rowId(row))), ...rows.filter(row => !wanted.has(rowId(row)))].map(row => ({ entry, row })));
+    }
+    entries_[harness] = entry;
+  }
+  cache.coordinator = entries_;
+  const size = () => Buffer.byteLength(JSON.stringify(cache, null, 2));
+  if (size() > LIMIT - 1024) { delete cache.coordinator; return; }
+  const total = queues.map(queue => [queue[0]?.entry, queue.length]);
+  const special = row => row.efforts.join() !== COORDINATOR_EFFORT[row.harness].join();
+  fill(queues, LIMIT - size() - 1024,
+    ({ row }) => Buffer.byteLength(JSON.stringify(rowId(row))) + 12 + (special(row) ? Buffer.byteLength(JSON.stringify(rowId(row))) + 40 + row.efforts.length * 24 : 0),
+    ({ entry, row }) => { entry.rows.push(rowId(row)); if (special(row)) entry.efforts[rowId(row)] = row.efforts; });
+  for (const [entry, count] of total) if (entry && entry.rows.length < count) entry.truncated = true;
+}
+function judge(c, effort, deps, h) {
+  if (!deps.executable(c.harness)) return 'missing-harness';
+  const live = deps.probe(c.harness);
+  if (live.signedOut) return 'signed-out';
+  const entry = live.rows ? null : deps.catalogCache(h)?.coordinator?.[c.harness];
+  const rows = live.rows ?? cachedRows(c.harness, entry);
+  if (!rows) return 'model-list-unavailable';
+  const match = rows.find(row => row.provider === c.provider && row.model === c.model)
+    ?? (entry?.truncated ? { efforts: COORDINATOR_EFFORT[c.harness] } : null);
+  // OpenCode lists only providers it can reach, so a missing provider is a missing login.
+  if (!match) return c.harness === 'opencode' && !rows.some(row => row.provider === c.provider) ? 'signed-out' : 'model-not-listed';
+  return list(match.efforts).includes(effort ?? 'auto') ? null : 'unsupported-effort';
+}
 
 // Only accepted model IDs reach the catalog; do not retain diagnostic, account,
 // description or other extension metadata from these subprocesses.
@@ -440,7 +587,7 @@ function quotaEvidence(data, table) {
   return data.observations.map(row => {
     shape(row, ['harness', 'provider', 'model', 'accountRef', 'observedAt', 'status', 'remaining']);
     const { harness, provider, model, observedAt, status, remaining } = row, accountRef = row.accountRef ?? null;
-    if (!HARNESS.includes(harness) || !valid(WORD, model) || table.modelText(model, row) !== model ||
+    if (!COORDINATOR.includes(harness) || !valid(WORD, model) || table.modelText(model, row) !== model ||
         (harness === 'claude' ? provider != null && provider !== 'anthropic' || !table.accounts.has(accountRef) : !valid(PROVIDER, provider) || table.modelText(provider, row) !== provider || accountRef !== null) ||
         !dateOf(observedAt) || !['ok', 'exhausted', 'signed-out', 'unavailable'].includes(status) ||
         (status === 'ok' ? !Number.isFinite(remaining) || remaining <= 0 || remaining > 100 : status === 'exhausted' ? remaining !== 0 : remaining != null)) invalid('Invalid exact-choice Usage observation.');
@@ -464,9 +611,10 @@ function quotaMap(cache, table) {
   }
   return facts;
 }
+const launchChoices = raw => [raw?.coordinatorLaunch?.preferred, ...(raw?.coordinatorLaunch?.backups ?? [])].filter(object);
 function catalogView(h, state, table, opts, deps, input) {
   const at = iso(), canRun = Object.fromEntries(HARNESS.map(name => [name, Boolean(deps.executable(name))]));
-  const cache = deps.catalogCache(h) ?? { models: {}, quota: [] }, refresh = {};
+  const cache = deps.catalogCache(h) ?? { models: {}, quota: [] }, refresh = {}, coordinatorRefresh = {};
   if (opts['--refresh']) {
     const quota = opts['--evidence-file'] ? quotaEvidence(input(opts['--evidence-file']), table) : cache.quota;
     const old = object(cache.models) ? cache.models : {}, models = {};
@@ -477,7 +625,13 @@ function catalogView(h, state, table, opts, deps, input) {
       if (rows.length) models[harness] = { observedAt: at, rows };
       else if (object(old[harness])) models[harness] = old[harness];
     }
+    const found = {};
+    for (const harness of COORDINATOR_ONLY) {
+      found[harness] = deps.probe(harness);
+      coordinatorRefresh[harness] = found[harness].rows ? 'refreshed' : deps.executable(harness) ? 'unavailable' : 'missing-harness';
+    }
     Object.assign(cache, { models, quota });
+    storeCoordinator(cache, found, launchChoices(state.document?.raw), at, name => Boolean(deps.executable(name)));
     deps.saveCatalog(h, cache);
   }
   const models = new Map(), raw = state.document?.raw ?? {};
@@ -500,8 +654,30 @@ function catalogView(h, state, table, opts, deps, input) {
     const p = deps.cleanProfile(item);
     if (p.model) add(plainModel(p.harness, p.model), 'policy', state.observedAt);
   }
-  for (const c of [raw.coordinatorLaunch?.preferred, ...(raw.coordinatorLaunch?.backups ?? [])]) {
-    if (object(c)) add({ ...c, provider: c.provider ?? 'anthropic' }, 'policy', state.observedAt);
+  const saved = launchChoices(raw);
+  for (const c of saved) if (!COORDINATOR_ONLY.includes(c.harness)) add({ ...c, provider: c.provider ?? 'anthropic' }, 'policy', state.observedAt);
+  // Separate from `models`, which clients also offer to workers. Rows carry only what
+  // differs from their CLI's entry, so long lists stay small.
+  const own = new Map(), installed = Object.fromEntries(COORDINATOR_ONLY.map(name => [name, Boolean(deps.executable(name))]));
+  for (const harness of COORDINATOR_ONLY) {
+    const entry = cache.coordinator?.[harness], present = installed[harness], rows = present ? cachedRows(harness, entry) : null;
+    const signedOut = present && (harness === 'copilot' ? deps.copilotSignedOut() : entry?.signedOut === true);
+    const put = (c, isSaved) => {
+      if (!valid(WORD, c.model) || !valid(PROVIDER, c.provider) || table.modelText(c.model, c) !== c.model || table.modelText(c.provider, c) !== c.provider) return;
+      const key = modelKey(c), old = own.get(key);
+      if (old) { if (isSaved) old.saved = true; return; }
+      // With no list, or a cut one, a saved choice cannot be judged either way.
+      const absent = !isSaved ? null : !rows || entry.truncated ? 'model-list-unavailable'
+        : harness === 'opencode' && !rows.some(row => row.provider === c.provider) ? 'signed-out' : 'model-not-listed';
+      const efforts = c.efforts ?? COORDINATOR_EFFORT[harness];
+      own.set(key, { harness, provider: c.provider, model: c.model, coordinator: !present ? 'missing-harness' : signedOut ? 'signed-out' : absent ?? 'supported',
+        ...(isSaved ? { saved: true } : {}), ...(efforts.join() !== COORDINATOR_EFFORT[harness].join() ? { efforts } : {}) });
+    };
+    for (const c of rows ?? []) put(c, false);
+    for (const c of saved) if (c.harness === harness) {
+      if (own.has(modelKey(c))) own.get(modelKey(c)).saved = true;
+      else put({ harness, provider: c.provider, model: c.model }, true);
+    }
   }
   const logins = [...table.accounts.values()], parts = new Map();
   for (const a of logins) {
@@ -516,13 +692,32 @@ function catalogView(h, state, table, opts, deps, input) {
   const providers = new Map();
   for (const c of models.values()) if (c.provider && !providers.has(c.provider)) providers.set(c.provider,
     { provider: c.provider, source: c.source, observedAt: c.observedAt, login: c.provider === 'anthropic' ? 'saved-claude' : 'provider-managed' });
-  return { revision: state.revision, harnesses: HARNESS.map(harness => ({ harness, available: canRun[harness], source: 'local-path', observedAt: at, efforts: allowedEffort(harness) })),
+  const reply = { revision: state.revision, harnesses: HARNESS.map(harness => ({ harness, available: canRun[harness], source: 'local-path', observedAt: at, efforts: allowedEffort(harness) })),
     providers: [...providers.values()], models: [...models.values()], accounts,
+    coordinatorHarnesses: COORDINATOR_ONLY.map(harness => ({ harness, available: installed[harness], source: 'local-path', observedAt: at,
+      efforts: COORDINATOR_EFFORT[harness], ...(NO_EFFORT[harness] ? { effortReason: NO_EFFORT[harness] } : {}) })),
+    coordinatorReasons: Object.fromEntries(Object.entries(REASONS).filter(([code]) => [...own.values()].some(row => row.coordinator === code))),
+    coordinatorModels: [], coordinatorOmitted: {},
     quota: [...quota].map(([key, value]) => {
       const [modelId, accountRef] = JSON.parse(key), [harness, provider, model] = JSON.parse(modelId);
       return { harness, provider, model, accountRef, ...value };
     }),
-    refresh: opts['--refresh'] ? refresh : null };
+    refresh: opts['--refresh'] ? refresh : null, coordinatorRefresh: opts['--refresh'] ? coordinatorRefresh : null };
+  return fitCoordinator(reply, [...own.values()]);
+}
+// The coordinator lists take only what the existing catalog leaves of the reply limit.
+function fitCoordinator(reply, rows) {
+  const room = LIMIT - 1024 - Buffer.byteLength(JSON.stringify({ version: VERSION, ok: true, ...reply }));
+  if (room < 0) {
+    for (const key of ['coordinatorHarnesses', 'coordinatorReasons', 'coordinatorModels', 'coordinatorOmitted', 'coordinatorRefresh']) delete reply[key];
+    return reply;
+  }
+  const kept = new Set();
+  const queues = [rows.filter(row => row.saved), ...COORDINATOR_ONLY.map(harness => rows.filter(row => !row.saved && row.harness === harness))];
+  fill(queues, room, row => Buffer.byteLength(JSON.stringify(row)) + 1, row => kept.add(row));
+  reply.coordinatorModels = rows.filter(row => kept.has(row));
+  for (const row of rows) if (!kept.has(row)) reply.coordinatorOmitted[row.harness] = (reply.coordinatorOmitted[row.harness] ?? 0) + 1;
+  return reply;
 }
 
 const PICK_CLAUDE = { code: 'claude-account-required', message: 'Pick a Claude account for the coordinator', action: 'pick-account' };
@@ -556,6 +751,7 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
         const login = choice.accountRef && refs.accounts.get(choice.accountRef);
         if (c.harness === 'claude' && !valid(EMAIL, c.accountRef)) reason = PICK_CLAUDE.message;
         else if (!deps.executable(c.harness)) reason = 'missing-harness';
+        else if (COORDINATOR_ONLY.includes(c.harness)) reason = judge(c, c.effort, deps, h) ?? (['exhausted', 'signed-out', 'unavailable'].includes(fact.status) ? fact.status : null);
         else if (!compatible.has(modelKey(c)) || choice.model !== c.model || c.provider && choice.provider !== c.provider) reason = 'coordination-unverified';
         else if (!allowedEffort(c.harness).includes(c.effort ?? 'auto')) reason = 'unsupported-effort';
         else if (c.harness === 'claude' && !deps.isolation()) reason = 'isolation-unavailable';
@@ -589,10 +785,12 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
       if (!expected && choices.blocked) fail(choices.blocked.code, choices.blocked.message, 6, choices.blocked.action);
       if (!valid(REV, expected)) fail('invalid-plan', 'Use --choice with choiceToken from coordinator plan.');
       if (choices.choiceToken !== expected) fail('plan-changed', 'The next coordinator choice changed; plan again before launching.', 6);
-      return fixedLaunch(choices.selected.candidate, deps);
+      return { ...fixedLaunch(choices.selected.candidate, deps), harness: choices.selected.candidate.harness };
     });
     const env = { ...process.env, CREW_HOME: h.dir };
     for (const k of ['BASH_ENV', 'ENV', 'CREW_CLAUDE_ACCOUNT', 'CLAUDE_ACCOUNT_SWITCHER_SHARED', 'CLAUDE_CONFIG_DIR', 'CLAUDE_ACCOUNT_SWITCHER_SESSION_DIR']) delete env[k];
+    // A custom endpoint, model or blanket approval must not replace the approved choice.
+    if (result.harness === 'copilot') for (const k of Object.keys(env)) if (/^COPILOT_(PROVIDER_.*|MODEL|ALLOW_ALL)$/i.test(k)) delete env[k];
     try {
       const run = spawnSync(result.command, result.args, { cwd: result.cwd, env, stdio: 'inherit', shell: false });
       if (run.error) fail('launch-failed', 'The selected coordinator could not start; inspect the terminal before retrying.', 4);
@@ -604,6 +802,12 @@ function coordinatorCommand(args, { deps, requireHome, readPolicy, tableFor, res
 function fixedLaunch(choice, deps) {
   const exe = deps.executable(choice.harness);
   if (!exe) fail('missing-harness', 'The selected coordinator harness is not installed.', 4);
+  const { effort, model, provider } = choice;
+  // Codex and OpenCode otherwise run commands in a shared background server, which
+  // does not carry this terminal's identity to `crew start`.
+  if (choice.harness === 'codex') return deps.nativeLaunch(exe, ['--no-daemon', '-c', 'model_provider=openai', '-m', model, ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : [])]);
+  if (choice.harness === 'opencode') return deps.nativeLaunch(exe, ['mini', '--standalone', '--model', `${provider === 'openai-codex' ? 'openai' : provider}/${model}`]);
+  if (choice.harness === 'copilot') return deps.nativeLaunch(exe, ['--model', model, ...(effort ? ['--reasoning-effort', effort === 'off' ? 'none' : effort] : [])]);
   const tune = [...(choice.provider ? ['--provider', choice.provider] : []), '--model', choice.model];
   if (choice.effort) tune.push(choice.harness === 'claude' ? '--effort' : '--thinking', choice.effort);
   if (choice.harness === 'claude') return deps.isolatedLaunch(exe, choice.accountRef, tune);

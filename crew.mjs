@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { evaluateRequiredCi } from './required-ci.mjs';
 import { findingLine, reviewFindings, fixPacket } from './auto-fix.mjs';
-import { createModelCommands, DISPATCH_WORD as WORD } from './models-contract.mjs';
+import { createModelCommands, COORDINATOR_ONLY, DISPATCH_WORD as WORD } from './models-contract.mjs';
 
 export const VERSION = '0.12.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -889,7 +889,7 @@ function detectCoordinatorIdentity(owner, { env = process.env, core, time = Date
   if (['absent', 'finished'].includes(seen.state)) return unknown('owner terminal is not live');
   if (seen.state !== 'live') return unknown('Core owner-session metadata is unavailable');
   const app = String(seen.t?.status?.app ?? seen.t?.agent ?? '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
-  if (['a1', 'pi', 'codex'].includes(app)) return { ...result, harness: app, status: 'non-claude', source: 'core', reason: `${app} is not a Claude coordinator`, configDir: null };
+  if (['a1', 'pi', ...COORDINATOR_ONLY].includes(app)) return { ...result, harness: app, status: 'non-claude', source: 'core', reason: `${app} is not a Claude coordinator`, configDir: null };
   if (['claude', 'claude-code'].includes(app)) result.harness = 'claude';
   const fresh = at => Number.isFinite(at) && time - at <= 60000 && at <= time + 5000;
   const reports = [], labels = seen.t?.labels ?? {}, labelAt = Number(labels['custom.claude.at']);
@@ -1779,7 +1779,7 @@ function coordinatorLaunchPolicy(raw, fail) {
   const where = 'coordinatorLaunch';
   if (!policyObject(raw)) fail(where, 'must be an object');
   const checkChoice = (value, at) => {
-    if (!policyObject(value) || typeof value.harness !== 'string' || !Object.hasOwn(AGENTS, value.harness)) fail(at, 'must name a1, pi or claude');
+    if (!policyObject(value) || typeof value.harness !== 'string' || !(Object.hasOwn(AGENTS, value.harness) || COORDINATOR_ONLY.includes(value.harness))) fail(at, `must name a1, pi, claude, ${COORDINATOR_ONLY.join(', ')}`);
     const { harness, provider, model, accountRef } = value;
     if (typeof model !== 'string' || !WORD.test(model)) fail(`${at}.model`, 'must name a model');
     if (harness === 'claude') {
@@ -6573,8 +6573,10 @@ function modelInventory() {
   return rows.sort((a, b) => a.account.localeCompare(b.account));
 }
 function modelsExecutable(harness) {
-  const name = ownEntry(AGENTS, harness)?.command;
-  if (!name) return null;
+  const name = ownEntry(AGENTS, harness)?.command ?? (COORDINATOR_ONLY.includes(harness) ? harness : null);
+  return name ? pathExecutable(name) : null;
+}
+function pathExecutable(name) {
   const dirs = String(process.env.CREW_AGENT_PATH ?? process.env.PATH ?? '').split(path.delimiter).filter(d => path.isAbsolute(d));
   for (const dir of dirs) for (const literal of WINDOWS ? [`${name}.exe`, name] : [name]) {
     const file = path.join(dir, literal);
@@ -6608,6 +6610,32 @@ function trustedModelList(harness) {
   // A1's cold-start wrapper can spend over 2.5 seconds before listing any provider.
   const result = run(command, args, { timeout: harness === 'a1' ? 6000 : 2500, maxBuffer: 128 * 1024, cwd: os.homedir(), env, input });
   return result.code === 0 && !result.error ? result.stdout : null;
+}
+// Model lists and login status of the coordinator-only CLIs; no prompt is sent.
+function coordinatorToolOutput(harness, args) {
+  const file = modelsExecutable(harness);
+  if (!file) return null;
+  const launch = nativeModelLaunch(file, args), env = { ...process.env };
+  delete env.BASH_ENV; delete env.ENV;
+  const result = run(launch.command, launch.args, { timeout: 8000, maxBuffer: 4 * 1024 * 1024, cwd: os.homedir(), env });
+  return result.error ? null : result;
+}
+function copilotSignedOut() {
+  if (['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'].some(k => process.env[k])) return false;
+  try {
+    const text = fs.readFileSync(path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'config.json'), 'utf8');
+    const users = JSON.parse(text.replace(/^\s*\/\/.*$/gm, '')).loggedInUsers;
+    // Only an explicit logout; unknown stays usable.
+    return Array.isArray(users) && users.length === 0 && !ghSignedIn();
+  } catch { return false; }
+}
+// Copilot falls back to the GitHub CLI login. Only the exit status is read: the token
+// this command prints is discarded by the system and never enters Crew.
+function ghSignedIn() {
+  const file = pathExecutable('gh');
+  if (!file) return false;
+  const launch = nativeModelLaunch(file, ['auth', 'token', '--hostname', process.env.COPILOT_GH_HOST || process.env.GH_HOST || 'github.com']);
+  return spawnSync(launch.command, launch.args, { stdio: 'ignore', timeout: 3000, windowsHide: true, cwd: os.homedir() }).status === 0;
 }
 function modelCatalogCache(h) {
   try { return JSON.parse(dispatchBytes(path.join(h.dir, 'config', 'crew-model-catalog.json'), DISPATCH_LIMIT).bytes); }
@@ -6710,7 +6738,7 @@ const modelCommands = createModelCommands({ home: modelsHome, source: modelSourc
   validate: (bytes, h) => validateDispatchPolicy(bytes, dispatchFile(h)), convert: convertedDispatch,
   mutate: (h, flags) => migrateDispatch(h, { ...flags, desktop: true, guardHome: () => localWorkerSpaceHome(h.dir, h.identity) }),
   projectNameError, cleanProfile, inventory: modelInventory, executable: modelsExecutable, modelList: trustedModelList,
-  catalogCache: modelCatalogCache, saveCatalog: saveModelCatalog, isolation: isolatedModelLauncher,
+  catalogCache: modelCatalogCache, saveCatalog: saveModelCatalog, toolOutput: coordinatorToolOutput, copilotSignedOut, isolation: isolatedModelLauncher,
   inspect: inspectModelCoordinator, launchTerminal: modelLaunchTerminal, resolve: resolveCoordinatorLaunch, admit: admitModelLaunch,
   nativeLaunch: nativeModelLaunch, isolatedLaunch(file, account, args) {
     const launcher = isolatedModelLauncher();

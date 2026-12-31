@@ -387,6 +387,9 @@ See [worker-space identity, inheritance and companion requirements](docs/worker-
 
 Adding one is a line in `AGENTS` in `crew.mjs`.
 
+The coordinator itself can also run on Codex CLI, OpenCode or GitHub Copilot CLI, with any model that CLI lists;
+workers cannot. See [coordinator-only CLIs](docs/models-contract.md#coordinator-only-clis).
+
 ## Who does the work
 
 Every Claude worker (scout, ship, review, fix, and after a hand-over or relaunch) runs in
