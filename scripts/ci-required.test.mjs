@@ -42,8 +42,8 @@ test('workflow ignores metadata edits and labels but preserves code-change super
   assert.deepEqual(types[1].split(',').map(type => type.trim()), [
     'opened', 'synchronize', 'reopened', 'ready_for_review', 'converted_to_draft',
   ]);
-  assert.match(workflow, /group: \$\{\{ github\.event_name == 'pull_request' && format\('ci-pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('ci-run-\{0\}', github\.run_id\) \}\}/);
-  assert.match(workflow, /cancel-in-progress: true/);
+  assert.match(workflow, /group: ci-\$\{\{ github\.head_ref \|\| github\.run_id \}\}/);
+  assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' && github\.run_attempt == '1' \}\}/);
 });
 
 test('crew has no review labels caller and its callers stay free of label events', () => {
