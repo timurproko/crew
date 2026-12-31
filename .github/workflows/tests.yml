@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# A newer push cancels the older run of the same pull request. A rerun of a pull request run waits in that group
+# instead of cancelling. Every other run, a manual dispatch on the pull request's branch included, has a group of its own.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: true
+  group: ci-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 jobs:
   readiness:
