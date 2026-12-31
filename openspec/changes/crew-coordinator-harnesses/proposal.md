@@ -6,7 +6,7 @@ Crew starts a managed coordinator only through Claude Code, A1 and Pi. A person 
 
 - Accept `codex`, `opencode` and `copilot` as coordinator harnesses in `coordinatorLaunch`. Workers stay on `a1`, `pi` and `claude`.
 - List their models and support verdicts in new catalog fields, leaving the existing `harnesses` and `models` fields unchanged.
-- Judge each (model, harness, effort, login) in preview, plan and launch, and start a supported choice with fixed interactive arguments.
+- Offer every model each CLI lists, excluding a choice only when the CLI cannot run it, and start it with fixed interactive arguments.
 - Keep existing Claude, A1 and Pi behaviour unchanged.
 
 ## Capabilities

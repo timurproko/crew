@@ -445,7 +445,7 @@ gapTests['coordinator-identity'] = isolatedCore(() => {
   const detect = (patch = {}, env = {}) => coordinatorIdentity(owner, { time, env, core: patch });
   assert.equal(coordinatorIdentity(owner, { time, env: { CREW_TERMINAL: 'other', CLAUDE_CONFIG_DIR: f.inspector }, core }).account, 'two@example.test');
   assert.equal(coordinatorIdentity(null, { time, env: f.env, core }).status, 'unknown');
-  for (const app of ['a1', 'pi', 'codex']) assert.equal(detect({ ...core, t: { status: { app }, labels: f.labels('one@example.test') } }).status, 'non-claude');
+  for (const app of ['a1', 'pi', 'codex', 'opencode', 'copilot']) assert.equal(detect({ ...core, t: { status: { app }, labels: f.labels('one@example.test') } }).status, 'non-claude');
   for (const state of ['absent', 'finished']) assert.equal(detect({ state }).status, 'unknown');
   for (const patch of [{ at: time - 60001 }, { at: time + 5001 }, { state: 'unknown' }, { state: 'unavailable' }, { isolated: false }, { apiEmail: 'not an email' }, { expiresAt: time - 1 }]) {
     f.status('one@example.test', { at: time, ...patch });
@@ -1410,6 +1410,93 @@ gapTests['models-desktop-launch'] = () => {
   const claim = start(api('plan'));
   assert.equal(claim.code, 0, claim.out); assert.equal(JSON.parse(fs.readFileSync(ownerFile, 'utf8')).terminal, terminal);
   assert.equal(fs.existsSync(path.join(f.home, 'coordinator-launch.json')), false);
+};
+
+gapTests['models-coordinator-harnesses'] = () => {
+  const f = desktopModels('coordinator-harnesses'), bin = path.join(f.dir, 'fake agents'), output = path.join(f.dir, 'launch.log');
+  const terminal = 'new-cli-coordinator', copilotHome = path.join(f.dir, 'copilot-home'), signedOut = path.join(f.dir, 'codex-signed-out');
+  const env = { CREW_AGENT_PATH: bin, COPILOT_HOME: copilotHome, COPILOT_GITHUB_TOKEN: '', GH_TOKEN: '', GITHUB_TOKEN: '',
+    COPILOT_PROVIDER_BASE_URL: 'http://example.invalid', COPILOT_ALLOW_ALL: 'true', COPILOT_MODEL: 'other' };
+  const record = `printf '%s\\n' "$@" > ${shq(bashPath(output))}; env | grep -c -E '^COPILOT_(PROVIDER_|MODEL=|ALLOW_ALL=)' >> ${shq(bashPath(output))} || true`;
+  const catalogJson = JSON.stringify({ models: [
+    { slug: 'gpt-new', visibility: 'list', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'ultra' }] },
+    { slug: 'internal', visibility: 'hide', supported_reasoning_levels: [] }] });
+  fakeModelAgent(bin, 'codex', `case "$1 $2" in 'debug models') printf '%s\\n' ${shq(catalogJson)};;
+    'login status') if [ -e ${shq(bashPath(signedOut))} ]; then echo 'Not logged in' >&2; exit 1; fi; echo 'Logged in using an API key';;
+    *) ${record};; esac`);
+  fakeModelAgent(bin, 'opencode', `case "$1" in models) [ "$2" = --standalone ] || exit 81; printf '%s\\n' openai/gpt-new github-copilot/claude-x openrouter/vendor/model;;
+    *) ${record};; esac`);
+  fakeModelAgent(bin, 'copilot', `case "$1" in help) printf '%s\\n' '  \`theme\`: colour.' '    - "dark"' '' '  \`model\`: AI model to use.' '    - "claude-x"' '    - "gpt-new"' '' '  \`mouse\`: on.' '    - "off"';;
+    *) ${record};; esac`);
+  const change = value => [{ op: 'set-coordinator-launch', value }];
+  const apply = value => {
+    const preview = f.invoke(['preview'], { changes: change(value) }, env);
+    return preview.json.ok ? f.invoke(['apply'], { expect: preview.json.revision, changes: change(value) }, env) : preview;
+  };
+  const api = action => {
+    const r = f.call(['coordinator', action, ...f.homeFlags], env);
+    assert.equal(r.code, 0, r.out); return JSON.parse(r.stdout);
+  };
+  const start = plan => crew(['coordinator', 'launch', '--home', f.home, '--expect', plan.revision, '--new', '--choice', plan.choiceToken], { cwd: f.home, terminal, env });
+  const args = () => { const result = fs.readFileSync(output, 'utf8').trim().split(/\r?\n/); fs.unlinkSync(output); return result; };
+
+  const capabilities = JSON.parse(f.call(['config', 'dispatch', '--capabilities', '--json'], env).stdout);
+  assert.deepEqual(capabilities.coordinatorHarnesses, ['codex', 'opencode', 'copilot']);
+  const passive = f.invoke(['catalog'], undefined, env).json;
+  assert.deepEqual(passive.coordinatorModels, []);
+  const catalog = f.invoke(['catalog', '--refresh'], undefined, env).json;
+  assert.deepEqual(catalog.coordinatorRefresh, { codex: 'refreshed', opencode: 'refreshed', copilot: 'refreshed' });
+  assert.deepEqual(Object.keys(catalog.refresh), ['a1', 'pi', 'claude']);
+  assert.deepEqual(catalog.harnesses.map(h => h.harness), ['a1', 'pi', 'claude']);
+  assert.ok(catalog.models.every(m => ['a1', 'pi', 'claude'].includes(m.harness)), 'Coordinator-only rows never reach worker choices');
+  assert.deepEqual(catalog.coordinatorModels.map(m => [m.harness, m.provider, m.model, m.coordinator]), [
+    ['codex', 'openai-codex', 'gpt-new', 'supported'],
+    ['opencode', 'openai-codex', 'gpt-new', 'supported'], ['opencode', 'github-copilot', 'claude-x', 'supported'], ['opencode', 'openrouter', 'vendor/model', 'supported'],
+    ['copilot', 'github-copilot', 'claude-x', 'supported'], ['copilot', 'github-copilot', 'gpt-new', 'supported']]);
+  assert.deepEqual(catalog.coordinatorModels[0].efforts, ['auto', 'low', 'high']);
+  const opencode = catalog.coordinatorHarnesses.find(h => h.harness === 'opencode');
+  assert.deepEqual(opencode.efforts, ['auto']); assert.match(opencode.effortReason, /no effort option/);
+
+  assert.equal(f.invoke(['preview'], { changes: [{ op: 'set-list', list: { profiles: [{ harness: 'codex' }] } }] }, env).json.error.code, 'invalid-change');
+  const codex = { harness: 'codex', provider: 'openai-codex', model: 'gpt-new' }, open = { harness: 'opencode', provider: 'openai-codex', model: 'gpt-new' };
+  const copilot = { harness: 'copilot', provider: 'github-copilot', model: 'claude-x' };
+  for (const [value, pattern] of [
+    [{ preferred: { ...codex, model: 'internal' } }, /does not list this model/],
+    [{ preferred: codex, effort: 'medium' }, /cannot use this effort/],
+    [{ preferred: open, effort: 'high' }, /cannot use this effort/],
+    [{ preferred: { ...open, provider: 'anthropic' } }, /not signed in/],
+  ]) {
+    const refused = apply(value);
+    assert.equal(refused.json.error.code, 'unsupported-coordinator'); assert.match(refused.json.error.message, pattern);
+  }
+  assert.equal(fs.existsSync(f.file), false);
+
+  const w = readWorld(); w.terminals[terminal] = { address: terminal, state: 'live', status: { app: 'bash', state: 'idle' } }; fs.writeFileSync(world, JSON.stringify(w));
+  assert.equal(f.call(['end'], env).code, 0);
+  for (const [value, expected] of [
+    [{ preferred: codex, effort: 'high' }, ['--no-daemon', '-c', 'model_provider=openai', '-m', 'gpt-new', '-c', 'model_reasoning_effort=high']],
+    [{ preferred: open }, ['mini', '--standalone', '--model', 'openai/gpt-new']],
+    [{ preferred: copilot, effort: 'off' }, ['--model', 'claude-x', '--reasoning-effort', 'none']],
+  ]) {
+    assert.equal(apply(value).json.ok, true);
+    const plan = api('plan'); assert.equal(plan.next, 0, JSON.stringify(plan));
+    const launched = start(plan); assert.equal(launched.code, 0, launched.out);
+    const got = args(), leaked = got.pop();
+    assert.deepEqual(got, expected);
+    assert.equal(leaked, value.preferred.harness === 'copilot' ? '0' : '3', 'Only Copilot drops its endpoint, model and approval variables');
+  }
+
+  // A saved login that stops working is skipped, and only the saved backup follows.
+  assert.equal(apply({ preferred: codex, backups: [copilot] }).json.ok, true);
+  fs.writeFileSync(signedOut, '');
+  const backup = api('plan'); assert.equal(backup.next, 1); assert.equal(backup.candidates[0].reason, 'signed-out');
+  assert.equal(apply({ preferred: copilot, backups: [codex] }).json.ok, true, 'A saved backup that stopped working stays editable');
+  assert.equal(apply({ preferred: codex }).json.error.code, 'unsupported-coordinator');
+  fs.mkdirSync(copilotHome); fs.writeFileSync(path.join(copilotHome, 'config.json'), '// comment\n{"loggedInUsers":[]}');
+  const blocked = api('plan'); assert.equal(blocked.next, null); assert.deepEqual(blocked.candidates.map(c => c.reason), ['signed-out', 'signed-out']);
+  fs.rmSync(path.join(bin, 'copilot'));
+  assert.equal(api('plan').candidates[0].reason, 'missing-harness');
+  assert.equal(fs.existsSync(output), false);
 };
 
 gapTests['fixture-task-publication'] = () => {

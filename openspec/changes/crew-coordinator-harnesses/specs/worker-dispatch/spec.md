@@ -16,7 +16,7 @@ Crew SHALL accept Codex CLI, OpenCode and GitHub Copilot CLI as coordinator harn
 
 ### Requirement: New coordinator choices are judged before they are saved
 
-For Codex CLI, OpenCode and Copilot CLI, Crew SHALL report a choice as supported only when the CLI is installed, its provider login is present, the model is curated for it and the effort can be passed. Preview, apply, plan and launch SHALL refuse or skip anything else with a stated reason.
+For Codex CLI, OpenCode and Copilot CLI, Crew SHALL offer every model the CLI itself lists, and exclude a choice only when the CLI is missing or signed out, does not list the model or cannot take the effort. Preview and apply SHALL refuse a new such choice, and plan and launch SHALL skip it, with the reason.
 
 #### Scenario: A profile cannot run the model
 
@@ -27,6 +27,11 @@ For Codex CLI, OpenCode and Copilot CLI, Crew SHALL report a choice as supported
 
 - **WHEN** plan finds the saved CLI signed out
 - **THEN** that choice is skipped and only the saved backups are considered in order
+
+#### Scenario: A CLI reports a model Crew has never seen
+
+- **WHEN** a refreshed list includes it
+- **THEN** it can be chosen and started on that CLI
 
 ### Requirement: New coordinator starts stay attached to the launch terminal
 
