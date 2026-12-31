@@ -1444,6 +1444,14 @@ gapTests['models-coordinator-harnesses'] = () => {
   assert.deepEqual(capabilities.coordinatorHarnesses, ['codex', 'opencode', 'copilot']);
   const passive = f.invoke(['catalog'], undefined, env).json;
   assert.deepEqual(passive.coordinatorModels, []);
+  // A choice Apply accepted agrees with the next catalog, without a refresh.
+  const fresh = [{ op: 'set-coordinator-launch', value: { preferred: { harness: 'codex', provider: 'openai-codex', model: 'gpt-new' } } }];
+  assert.equal(f.invoke(['apply'], { expect: null, changes: fresh }, env).json.ok, true);
+  assert.deepEqual(f.invoke(['catalog'], undefined, env).json.coordinatorModels, [{ harness: 'codex', provider: 'openai-codex', model: 'gpt-new', coordinator: 'supported', saved: true, efforts: ['auto', 'low', 'high'] }]);
+  // With no list at all, a saved choice is not called unlisted.
+  fs.rmSync(path.join(f.config, 'crew-model-catalog.json'));
+  assert.equal(f.invoke(['catalog'], undefined, env).json.coordinatorModels[0].coordinator, 'model-list-unavailable');
+  fs.rmSync(f.file);
   const catalog = f.invoke(['catalog', '--refresh'], undefined, env).json;
   assert.deepEqual(catalog.coordinatorRefresh, { codex: 'refreshed', opencode: 'refreshed', copilot: 'refreshed' });
   assert.deepEqual(Object.keys(catalog.refresh), ['a1', 'pi', 'claude']);
@@ -1492,11 +1500,72 @@ gapTests['models-coordinator-harnesses'] = () => {
   const backup = api('plan'); assert.equal(backup.next, 1); assert.equal(backup.candidates[0].reason, 'signed-out');
   assert.equal(apply({ preferred: copilot, backups: [codex] }).json.ok, true, 'A saved backup that stopped working stays editable');
   assert.equal(apply({ preferred: codex }).json.error.code, 'unsupported-coordinator');
+  // With the saved preferred login broken, backups can still be added; a new effort is judged.
+  assert.equal(apply({ preferred: codex, backups: [copilot] }).json.error.code, 'unsupported-coordinator');
+  f.put({ policyVersion: 1, coordinatorLaunch: { preferred: codex } });
+  assert.equal(apply({ preferred: codex, backups: [copilot] }).json.ok, true, 'An unchanged preferred choice is not judged again');
+  assert.equal(apply({ preferred: codex, backups: [copilot], effort: 'high' }).json.error.code, 'unsupported-coordinator');
+  assert.equal(apply({ preferred: copilot, backups: [codex] }).json.ok, true);
   fs.mkdirSync(copilotHome); fs.writeFileSync(path.join(copilotHome, 'config.json'), '// comment\n{"loggedInUsers":[]}');
+  fakeModelAgent(bin, 'gh', `[ "$*" = 'auth token --hostname github.com' ] || exit 81; echo fixture-token`);
+  assert.equal(api('plan').next, 0, 'Copilot falls back to the GitHub CLI login');
+  fakeModelAgent(bin, 'gh', 'exit 1');
   const blocked = api('plan'); assert.equal(blocked.next, null); assert.deepEqual(blocked.candidates.map(c => c.reason), ['signed-out', 'signed-out']);
+  assert.equal(apply({ preferred: copilot, backups: [{ ...open, provider: 'github-copilot', model: 'claude-x' }] }).json.ok, true, 'A working backup can be added');
+  // A listing that succeeds with nothing is not replaced by the older list.
+  fs.unlinkSync(signedOut);
+  f.put({ policyVersion: 1, coordinatorLaunch: { preferred: open } });
+  assert.equal(f.invoke(['catalog', '--refresh'], undefined, env).json.coordinatorRefresh.opencode, 'refreshed');
+  fakeModelAgent(bin, 'opencode', 'exit 0');
+  assert.equal(api('plan').candidates[0].reason, 'signed-out');
   fs.rmSync(path.join(bin, 'copilot'));
+  f.put({ policyVersion: 1, coordinatorLaunch: { preferred: copilot } });
   assert.equal(api('plan').candidates[0].reason, 'missing-harness');
   assert.equal(fs.existsSync(output), false);
+};
+
+gapTests['models-coordinator-list-size'] = () => {
+  const f = desktopModels('coordinator-list-size'), bin = path.join(f.dir, 'fake agents'), lists = path.join(f.dir, 'lists');
+  const env = { CREW_AGENT_PATH: bin, COPILOT_HOME: path.join(f.dir, 'copilot-home') };
+  const ids = Array.from({ length: 384 }, (_, i) => `openrouter/some-vendor/some-model-name-${i}`);
+  fs.mkdirSync(lists);
+  const file = (name, text) => { fs.writeFileSync(path.join(lists, name), text); return `cat ${shq(bashPath(path.join(lists, name)))}`; };
+  fakeModelAgent(bin, 'a1', file('a1', `${ids.join('\n')}\n`));
+  fakeModelAgent(bin, 'pi', file('pi', ['provider model context max-out thinking images', ...ids.map(id => `openrouter ${id.slice(11)} 128K 16K yes no`)].join('\n')));
+  // The OpenAI model sits past row 384.
+  fakeModelAgent(bin, 'opencode', file('opencode', `${[...ids, 'openai/last-model'].join('\n')}\n`));
+  fakeModelAgent(bin, 'copilot', file('copilot', ['  `model`: AI model.', ...ids.map((_, i) => `    - "copilot-model-with-a-long-name-${i}"`)].join('\n')));
+  fakeModelAgent(bin, 'codex', `case "$1" in debug) ${file('codex', JSON.stringify({ models: ids.map((_, i) => ({ slug: `codex-model-with-a-long-name-${i}`, supported_reasoning_levels: [{ effort: 'low' }] })) }))};; esac`);
+  const last = { harness: 'opencode', provider: 'openai-codex', model: 'last-model' };
+  const check = reply => {
+    assert.equal(reply.json.ok, true, reply.out);
+    assert.ok(Buffer.byteLength(reply.stdout) <= 262144);
+    assert.equal(reply.json.models.filter(m => ['a1', 'pi'].includes(m.harness) && m.provider === 'openrouter').length, 768, 'Existing rows are never dropped');
+    return reply.json;
+  };
+  const refreshed = check(f.invoke(['catalog', '--refresh'], undefined, env));
+  for (const harness of ['codex', 'opencode', 'copilot']) assert.ok(refreshed.coordinatorModels.some(m => m.harness === harness), harness);
+  assert.ok(Object.values(refreshed.coordinatorOmitted).reduce((a, b) => a + b, 0) > 0);
+  const snapshot = path.join(f.config, 'crew-model-catalog.json');
+  assert.ok(fs.statSync(snapshot).size <= 262144);
+  const change = [{ op: 'set-coordinator-launch', value: { preferred: last } }];
+  assert.equal(f.invoke(['apply'], { expect: null, changes: change }, env).json.ok, true, 'A model past the cap is still listed');
+  assert.ok(fs.statSync(snapshot).size <= 262144);
+  const after = check(f.invoke(['catalog'], undefined, env));
+  assert.equal(after.coordinatorModels.find(m => m.saved).coordinator, 'supported');
+  // When the CLI cannot be read, a cut snapshot does not prove a model is gone.
+  fakeModelAgent(bin, 'opencode', 'exit 9');
+  const cache = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
+  cache.coordinator.opencode = { ...cache.coordinator.opencode, rows: ['openrouter/kept'], truncated: true };
+  fs.writeFileSync(snapshot, JSON.stringify(cache));
+  assert.equal(JSON.parse(f.call(['coordinator', 'plan', ...f.homeFlags], env).stdout).next, 0);
+  assert.equal(check(f.invoke(['catalog', '--refresh'], undefined, env)).coordinatorModels.find(m => m.saved).coordinator, 'model-list-unavailable');
+  // An uninstalled CLI keeps only its saved choice, in the reply and then in the snapshot.
+  fs.rmSync(path.join(bin, 'opencode'));
+  const removed = check(f.invoke(['catalog'], undefined, env)).coordinatorModels.filter(m => m.harness === 'opencode');
+  assert.deepEqual(removed.map(m => [m.model, m.coordinator, m.saved]), [['last-model', 'missing-harness', true]]);
+  check(f.invoke(['catalog', '--refresh'], undefined, env));
+  assert.equal(JSON.parse(fs.readFileSync(snapshot, 'utf8')).coordinator.opencode, undefined);
 };
 
 gapTests['fixture-task-publication'] = () => {

@@ -28,15 +28,18 @@ All commands except interactive launch return one UTF-8 JSON object on stdout. E
 Codex CLI (`codex`), OpenCode (`opencode`) and GitHub Copilot CLI (`copilot`) can be coordinators, never workers. `--capabilities` names them in `coordinatorHarnesses`. The catalog keeps their rows out of `harnesses` and `models`, which clients also use for workers:
 
 - `coordinatorHarnesses`: `{harness, available, efforts}`, plus `effortReason` where the CLI has no effort control. A client's full coordinator list is `models` rows plus `coordinatorModels`.
-- `coordinatorModels`: `{harness, provider, model, coordinator, efforts}`, with `reason` (a sentence) when `coordinator` is not `supported`. `efforts` is per model. `coordinatorRefresh` reports discovery like `refresh`.
+- `coordinatorModels`: `{harness, provider, model, coordinator}`, plus `saved: true` on a saved choice and `efforts` only where the model's differ from its CLI's. `coordinatorReasons` maps each `coordinator` code that is not `supported` to one sentence. `model-list-unavailable` on a saved choice means there is no full list to judge it against.
+- `coordinatorRefresh` reports discovery like `refresh`.
 
-Every model the CLI reports is offered; Crew adds no curated set. Listing needs an explicit `--refresh`, sends no prompt, and keeps the last list when it fails. At most 384 models per CLI are kept.
+Every model the CLI reports is offered; Crew adds no curated set. Listing needs an explicit `--refresh` or an apply of a choice on that CLI, sends no prompt, and keeps the last list when it fails. A listing that succeeds with no models replaces it. An uninstalled CLI's list is dropped; only its saved choices stay, as `missing-harness`.
+
+The coordinator lists take only the room the rest of the reply and of the 256 KiB snapshot leaves, so they can never break either. Saved choices go first, then each CLI in turn; `coordinatorOmitted` counts rows left out of a reply per harness. Verdicts use the full live list, and a cut snapshot never proves a model absent.
 
 | CLI | Models from | Provider | Effort | Signed out when | Start |
 | --- | --- | --- | --- | --- | --- |
 | `codex` | `codex debug models`, hidden entries excluded | `openai-codex` | what each model reports, `low` to `max` | `codex login status` says not logged in | `codex --no-daemon -c model_provider=openai -m ID [-c model_reasoning_effort=E]` |
 | `opencode` | `opencode models --standalone` | as listed, `openai` named `openai-codex` | Auto only: no effort option for an interactive start | it lists no model of that provider | `opencode mini --standalone --model PROVIDER/ID` |
-| `copilot` | the model list in `copilot help config` | `github-copilot` | `off` (sent as `none`) to `max` | no GitHub token variable and an empty `loggedInUsers` | `copilot --model ID [--reasoning-effort E]` |
+| `copilot` | the model list in `copilot help config` | `github-copilot` | `off` (sent as `none`) to `max` | no GitHub token variable, an empty `loggedInUsers` and no `gh` CLI login (`gh auth token` exit status; its output is discarded) | `copilot --model ID [--reasoning-effort E]` |
 
 - **Billing.** Codex and OpenCode use their own OpenAI login, which may be a ChatGPT subscription or an API key billed per use. Crew does not choose or check which.
 - **OpenCode** starts its minimal `mini` interface, the interactive one that takes a model.
@@ -44,7 +47,7 @@ Every model the CLI reports is offered; Crew adds no curated set. Listing needs 
 - `--no-daemon` and `--standalone` keep commands in a process that has the launch terminal's identity.
 - Crew adds no approval, sandbox or trust flags; the CLI asks the person, including before `crew` writes outside the coordinator folder.
 
-Preview and apply refuse a newly chosen preferred choice or new backup that cannot run, with `unsupported-coordinator`. An already saved backup stays editable, and `plan` skips it with `missing-harness`, `signed-out`, `model-not-listed`, `model-list-unavailable` or `unsupported-effort`. Preview, apply, plan and launch run the listing commands above for the saved new CLIs, falling back to the last refreshed list. An older Crew refuses a whole policy that names one of these CLIs, so clear the coordinator choice before rolling back.
+Preview and apply refuse a newly chosen preferred choice (or a kept one whose effort changes) or a new backup that cannot run, with `unsupported-coordinator`. Other saved choices stay editable, and `plan` skips it with `missing-harness`, `signed-out`, `model-not-listed`, `model-list-unavailable` or `unsupported-effort`. Preview, apply, plan and launch run the listing commands above for the saved new CLIs, falling back to the last refreshed list. An older Crew refuses a whole policy that names one of these CLIs, so clear the coordinator choice before rolling back.
 
 ## Typed edits
 

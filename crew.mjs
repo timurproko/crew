@@ -6574,7 +6574,9 @@ function modelInventory() {
 }
 function modelsExecutable(harness) {
   const name = ownEntry(AGENTS, harness)?.command ?? (COORDINATOR_ONLY.includes(harness) ? harness : null);
-  if (!name) return null;
+  return name ? pathExecutable(name) : null;
+}
+function pathExecutable(name) {
   const dirs = String(process.env.CREW_AGENT_PATH ?? process.env.PATH ?? '').split(path.delimiter).filter(d => path.isAbsolute(d));
   for (const dir of dirs) for (const literal of WINDOWS ? [`${name}.exe`, name] : [name]) {
     const file = path.join(dir, literal);
@@ -6623,8 +6625,17 @@ function copilotSignedOut() {
   try {
     const text = fs.readFileSync(path.join(process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'config.json'), 'utf8');
     const users = JSON.parse(text.replace(/^\s*\/\/.*$/gm, '')).loggedInUsers;
-    return Array.isArray(users) && users.length === 0; // Only an explicit logout; unknown stays usable.
+    // Only an explicit logout; unknown stays usable.
+    return Array.isArray(users) && users.length === 0 && !ghSignedIn();
   } catch { return false; }
+}
+// Copilot falls back to the GitHub CLI login. Only the exit status is read: the token
+// this command prints is discarded by the system and never enters Crew.
+function ghSignedIn() {
+  const file = pathExecutable('gh');
+  if (!file) return false;
+  const launch = nativeModelLaunch(file, ['auth', 'token', '--hostname', process.env.COPILOT_GH_HOST || process.env.GH_HOST || 'github.com']);
+  return spawnSync(launch.command, launch.args, { stdio: 'ignore', timeout: 3000, windowsHide: true, cwd: os.homedir() }).status === 0;
 }
 function modelCatalogCache(h) {
   try { return JSON.parse(dispatchBytes(path.join(h.dir, 'config', 'crew-model-catalog.json'), DISPATCH_LIMIT).bytes); }
