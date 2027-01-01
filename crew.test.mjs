@@ -7006,6 +7006,7 @@ else if(method==='GET' && endpoint.includes('/check-runs?')) {
   if(s.moveAfterChecks) { s.head=s.moveAfterChecks; s.moveAfterChecks=null; fs.writeFileSync(file,JSON.stringify(s)); }
   if(s.moveAtPublication) { s.readsAfterChecks=0; fs.writeFileSync(file,JSON.stringify(s)); }
 }
+else if(method==='GET' && endpoint.includes('/actions/runs?')) console.log(JSON.stringify({workflow_runs:s.runs??[]}));
 else if(method==='GET' && endpoint.includes('/statuses?')) console.log(JSON.stringify(s.statuses ?? []));
 else if(method==='GET' && endpoint.includes('/commits/')) console.log(JSON.stringify(s.commits?.[endpoint.split('/').at(-1)] ?? {}));
 else if(endpoint.endsWith('/pulls/42/reviews')) {
@@ -8067,6 +8068,20 @@ gapTests['required-ci-ruleset-any-producer'] = () => {
   f.control({ classicNone: true, rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'suite' }] } }] });
   const r = f.wait(); assert.equal(r.code, 0, r.out); assert.match(r.out, /required CI green at/);
   assert.equal(f.task('ship').autoFix.ci.rows[0].app, 42, 'The observed producer still needs exact-head verification');
+};
+
+gapTests['required-ci-superseded-run'] = () => {
+  const f = autoFixFixture('superseded-run'), reviewer = f.start().task;
+  f.done(reviewer, 'APPROVE\nFOLLOW-UP docs.md: separate work.');
+  // The superseded run cancelled its aggregate job; the newer run has not created that job yet.
+  const run = (id, patch) => ({ id, workflow_id: 7, event: 'pull_request', check_suite_id: id * 10, status: 'completed', ...patch });
+  f.control({ requiredChecks: [{ context: 'CI required', app: 42 }], checks: [{ id: 2, app: { id: 42 }, name: 'CI required', status: 'completed', conclusion: 'cancelled', check_suite: { id: 10 } }],
+    runs: [run(2, { status: 'in_progress' }), run(1, { conclusion: 'cancelled' })] });
+  let r = f.wait(); assert.equal(f.task('ship').autoFix.ci.state, 'pending', r.out);
+  assert.equal(f.task('ship').autoFix.failedRounds, 0); assert.equal(f.sends().length, 0);
+  // With no unfinished successor, the cancellation is a real failure.
+  f.control({ runs: [run(2, { conclusion: 'success' }), run(1, { conclusion: 'cancelled' })] });
+  r = f.wait(); assert.equal(f.task('ship').autoFix.ci.state, 'failed', r.out);
 };
 
 gapTests['required-ci-unavailable-before-head'] = () => {

@@ -797,7 +797,8 @@ Opt in at admission with `crew spawn <id> --project <name> --kind ship --auto-re
 New opt-ins save `autoFix.enabled=true`; historical `autoReview` tasks lacking that consent
 remain review-only. For opted-in ships, wait evaluates effective classic/ruleset required
 checks and GitHub requiredness for the exact PR head using the project's GitHub account.
-Required producer identities and latest attempts must agree. Optional failures do not count;
+Required producer identities and latest attempts must agree. A cancelled check is pending while
+a newer run of the same workflow and event on that head is unfinished. Optional failures do not count;
 unknown/denied/incomplete policy is unavailable, never an empty green allowlist. Proven zero
 requirements is `none`, not a green-CI claim. Reads share a ten-second budget, two seconds per
 request; status only shows saved facts and fleet v1 is unchanged.
