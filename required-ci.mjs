@@ -113,6 +113,24 @@ export function evaluateRequiredCi(context) {
       if (!node.isRequired) fail('current attempt requiredness unverified');
       requiredNodes.push(node);
     }
+    // Concurrency cancels an older workflow run before its successor has created
+    // every job, so a cancelled check can still be the newest of its name.
+    let runs;
+    const superseded = check => {
+      if (!runs) {
+        const found = [];
+        let complete = false;
+        for (let page = 1; page <= 5; page++) {
+          const items = array(context.get(`actions/runs?head_sha=${head}&per_page=100&page=${page}`)?.workflow_runs, 'workflow runs');
+          found.push(...items);
+          if (items.length < 100) { complete = true; break; }
+        }
+        if (!complete) fail('workflow runs pagination incomplete');
+        runs = found;
+      }
+      const own = runs.find(r => id(r.check_suite_id) && r.check_suite_id === check.check_suite?.id);
+      return !!own && runs.some(r => r.workflow_id === own.workflow_id && r.event === own.event && r.id > own.id && r.status !== 'completed');
+    };
     const rows = [], covered = new Set();
     for (const node of requiredNodes) {
       const check = node.__typename === 'CheckRun', name = check ? node.name : node.context;
@@ -125,7 +143,7 @@ export function evaluateRequiredCi(context) {
       if (!current || check && (node.databaseId !== current.id || node.status.toLowerCase() !== current.status || (node.conclusion?.toLowerCase() ?? null) !== current.conclusion)
           || !check && node.state?.toLowerCase() !== current.state) fail('required attempt mismatch');
       const value = check ? current.conclusion : current.state;
-      const state = check && current.status !== 'completed' || !check && value === 'pending' ? 'pending'
+      const state = check && current.status !== 'completed' || !check && value === 'pending' || check && value === 'cancelled' && superseded(current) ? 'pending'
         : (check ? ['success', 'skipped', 'neutral'] : ['success']).includes(value) ? 'green'
         : (check ? ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'] : ['failure', 'error']).includes(value) ? 'failed' : fail('required result unreadable');
       rows.push({ name, app, id: current.id, state, link: check ? current.html_url : current.target_url });
